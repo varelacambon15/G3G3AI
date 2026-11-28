@@ -64,3 +64,43 @@ con todo centralizado en OpenCode y con Claude como director del proyecto.
 
 - `python -m pytest -q tests` desde la raíz del repo (venv en `.venv/`, creado con `uv`).
 - Arrancar G3G3AI y abrir `http://100.79.12.46:8800` desde otro dispositivo con Tailscale.
+
+---
+
+## 2026-11-29 · OpenCode — Pulido de G3G3AI: CSRF, túnel y medidor de contexto (trabajo de G3G3AI integrado en el PR #1)
+
+**Objetivo:** traer al PR #1 la tanda `pulido-csrf-y-tests` (commit `2fcbc4d`) sin duplicar la
+comprobación de Host que ya tenía el PR.
+
+**Hecho:**
+
+- **CSRF cerrado:** `cross_site()` en el middleware `auth_mw`. En peticiones que no son
+  `GET/HEAD/OPTIONS` se compara `Origin` con el `Host` (y con `X-Forwarded-Host`, para un proxy
+  inverso legítimo); `Origin: null` (iframe, `file://`) se bloquea y, si no hay `Origin`, se mira
+  `Sec-Fetch-Site`. Responde 403 sin tocar la ruta. No afecta a `curl`, MCP ni a la app Android.
+- **Un túnel ya no salta la contraseña:** se unificó en una sola función, `local_host(request)`
+  (basada en `request.url.hostname`, acepta `localhost`, `127.0.0.1` y `::1`). Se eliminó
+  `is_local_host`, que además aceptaba Host vacío y el nombre del equipo (más débil frente a DNS
+  rebinding). Se usa en `authorized()`, `/api/status` (token), `/api/shutdown` y `/api/files/open`
+  (ahí se mantiene la excepción `testserver` del TestClient).
+- **Medidor de contexto honesto:** `HistoryBuilder.usage(..., system)` mide el prompt real y ya no
+  suma `max_tokens` ni usa 1800 tokens fijos; el chat, `/context` y `/compact` construyen el mismo
+  prompt con `compose_system()`.
+- **Lista de funciones corta:** `APP_FEATURES_SHORT` + `features_for()` para modelos locales con
+  contexto menor de 8192 (la completa son ~600 tokens, una cuarta parte de un contexto de 4096).
+- **Pruebas:** `test_cross_site_post_is_rejected` y `test_tunnel_cannot_skip_password` (servidor
+  uvicorn real en 127.0.0.1, porque el `TestClient` simula el cliente `testclient`); el fake de
+  créditos baja el umbral a 256 para que vuelva a probar el reintento; `cv2`/`numpy` con
+  `pytest.importorskip`; y `test_context_meter_and_compact` carga el modelo con 16384 de contexto.
+- No se toca `requirements.txt`. El contenido de `ESTADO.md` (borrado) queda resumido aquí.
+
+**Pendiente (heredado de la tanda):**
+
+- Límite de intentos en `/api/login` y tope de tamaño en `/api/files/upload`.
+- Verificar el hash de los GGUF que descarga `hub.py`.
+- Registro persistente (sólo `updater.py` usa `logging`; un fallo real no deja rastro).
+- La carpeta `undo/` crece sin límite hasta borrar la conversación.
+
+**Cómo verificar:** `python -m pytest -q tests` (0 fallos esperados). La fusión revisa sólo
+`g3g3ai/server.py`, `g3g3ai/context.py`, `tests/test_app.py`, `tests/fake_llama_server.py` y este
+archivo.

@@ -6,6 +6,7 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 
@@ -921,7 +922,7 @@ def test_cut_off_reasons_are_visible_and_recoverable(env):
     # el proveedor rechaza max_tokens por créditos: se reintenta con el máximo que admite
     evs = sse(client.post("/api/chat", headers=h, json={"message": "tope tokens"}))
     assert "".join(e["text"] for e in evs if e["type"] == "content") == "respuesta con tope"
-    assert any(e["type"] == "status" and "3000" in e["text"] for e in evs)
+    assert any(e["type"] == "status" and "256" in e["text"] for e in evs)
     cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
     last = client.get(f"/api/conversations/{cid}", headers=h).json()["messages"][-1]
     assert last["meta"]["usage"] == {"in": 120, "out": 7, "cost": 0.0}     # uso registrado por respuesta
@@ -1559,6 +1560,14 @@ def test_context_meter_and_compact(env):
     client, cfg, home, tmp = env
     h = auth(cfg)
     load_model(client, h)
+    # Contexto de un equipo normal. Con 4096 (el mínimo con el que arranca la prueba) el prompt de sistema ya ocupa
+    # casi todo el presupuesto y la conversación se resume sola: eso es real, pero no es lo que prueba este test.
+    client.post("/api/llama/load", headers=h, json={"path": [m for m in client.get("/api/models/local", headers=h).json()
+                                                               if not m["mmproj"]][0]["path"], "ctx": 16384})
+    for _ in range(50):
+        if client.get("/api/llama/status", headers=h).json()["state"] == "ready":
+            break
+        time.sleep(0.2)
     cid = None
     for i in range(4):
         evs = sse(client.post("/api/chat", headers=h, json={"message": f"mensaje número {i} " + "relleno " * 200,
@@ -1566,6 +1575,9 @@ def test_context_meter_and_compact(env):
         cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
     c = client.get(f"/api/conversations/{cid}/context?provider=local", headers=h).json()
     assert c["used"] > 1000 and c["budget"] > c["used"] and not c["summarized"]
+    # El medidor no puede decir «cabe» cuando el historial + el prompt real ya no caben (el fallo era contar
+    # max_tokens (8192) dentro del presupuesto y dar 10854 con un contexto de 4096).
+    assert c["budget"] <= 16384, c
     r = client.post(f"/api/conversations/{cid}/compact", headers=h, json={"provider": "local", "model": "local"})
     assert r.status_code == 200, r.text
     r = r.json()
@@ -2852,7 +2864,8 @@ def test_attach_file_and_open_from_this_pc(env):
     assert "attach_file" in ctx.names()
     out = asyncio.run(ctx.run("attach_file", {"paths": [str(root / "original.pdf"), "/etc/shadow"]}))
     assert "original.pdf" in out and "No se pudieron" in out and ctx.files_out == [str(root / "original.pdf")]
-    # Abrir con su programa: sólo desde este equipo y dentro de las carpetas visibles
+    # Abrir con su programa: sólo desde este equipo (IP y Host locales) y dentro de las carpetas visibles
+    local = {"Host": "127.0.0.1"}
     import g3g3ai.server as S
     opened = []
     import os
@@ -2861,9 +2874,13 @@ def test_attach_file_and_open_from_this_pc(env):
     subprocess.Popen = lambda *a, **k: opened.append(a[0])
     os.startfile = lambda p: opened.append(p)          # en Windows se abre con os.startfile
     try:
-        r = client.post("/api/files/open", headers=h, json={"path": str(root / "original.pdf")})
+        r = client.post("/api/files/open", headers={**h, **local}, json={"path": str(root / "original.pdf")})
         assert r.status_code == 200 and opened
-        assert client.post("/api/files/open", headers=h, json={"path": "/etc/passwd"}).status_code in (400, 403)
+        # Por un túnel el Host no es el de este equipo: no se abre nada en la pantalla del PC
+        assert client.post("/api/files/open", headers={**h, "Host": "abc.trycloudflare.com"},
+                           json={"path": str(root / "original.pdf")}).status_code == 403
+        assert client.post("/api/files/open", headers={**h, **local},
+                           json={"path": "/etc/passwd"}).status_code in (400, 403)
     finally:
         subprocess.Popen = orig
         if orig_start:
@@ -3336,8 +3353,10 @@ def test_self_update_windows_swap_script(tmp_path, monkeypatch):
 
 
 def test_qr_encodes_a_scannable_pairing_link():
-    import cv2
-    import numpy as np
+    # Para comprobar que el QR se lee de verdad hacen falta opencv y numpy (no van en requirements.txt, que es lo
+    # que instala quien usa la app). Sin ellos se omite; el resto de la prueba (el SVG) se hace igual.
+    cv2 = pytest.importorskip("cv2", reason="falta opencv (pip install opencv-python-headless) para decodificar el QR")
+    np = pytest.importorskip("numpy", reason="falta numpy para decodificar el QR")
     from g3g3ai import qr
     link = "http://192.168.1.50:8800/m?c=483920"
     m = qr.make(link)
@@ -3462,3 +3481,98 @@ def test_github_tool_reads_ci_logs_and_dispatches_workflow(monkeypatch):
     assert "v0.44.0" in run(action="release") and "G3G3AI.exe (3 MB)" in run(action="release")
     assert "lanzado" in run(action="dispatch", workflow="build.yml") and ("POST", "/repos/o/r/actions/workflows/build.yml/dispatches") in seen
     assert {"runs", "run", "job_log", "release"} <= GH.READ_ACTIONS and "dispatch" in GH.WRITE_ACTIONS
+
+
+# --- El navegador no puede mandar órdenes a G3G3AI desde otra web (CSRF) ------------------------
+def _local_server(tmp_path, monkeypatch, tokenless=True):
+    """Levanta un G3G3AI de verdad en 127.0.0.1 (el TestClient simula un cliente «testclient», no una IP) y
+    devuelve (base, cfg, home, apagar)."""
+    import threading
+
+    import uvicorn
+
+    monkeypatch.setenv("G3G3AI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("G3G3AI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("G3G3AI_NO_UPDATE_CHECK", "1")
+    for m in [m for m in sys.modules if m.startswith("g3g3ai")]:
+        del sys.modules[m]
+    from g3g3ai.config import Config
+    from g3g3ai.server import create_app
+
+    home = tmp_path / "home"; home.mkdir()
+    cfg = Config(tmp_path / "cfg" / "config.json")
+    cfg.data.update({"file_roots": [str(home)], "write_roots": [str(home)], "models_dir": str(tmp_path / "m"),
+                     "llama_port": free_port(), "autoload_last_model": False, "localhost_without_token": tokenless})
+    cfg.save()
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+
+    def shutdown():
+        server.should_exit = True
+        th.join(timeout=10)
+
+    return f"http://127.0.0.1:{port}", cfg, home, shutdown
+
+
+def test_cross_site_post_is_rejected(tmp_path, monkeypatch):
+    """Una página abierta en el navegador puede hacer un POST a localhost (multipart no dispara CORS).
+    Si el Origin no es el de esta app, se bloquea aunque venga de 127.0.0.1 y sin contraseña.
+    Se usa un servidor real en 127.0.0.1: el TestClient de Starlette simula un cliente «testclient»."""
+    base, cfg, home, shutdown = _local_server(tmp_path, monkeypatch)
+    try:
+        evil = {"Origin": "https://sitio-cualquiera.example"}
+        # Sin cabecera Origin la petición pasa (curl, Claude Code, la app Android): el navegador siempre la manda.
+        assert httpx.post(base + "/api/files/upload", data={"dir": str(home)},
+                          files={"file": ("ok.txt", b"hola")}).status_code == 200
+        # Desde otra web, ni escribir ni subir ni mandar mensajes
+        r = httpx.post(base + "/api/files/write", json={"path": str(home / "csrf.txt"), "content": "x"},
+                       headers=evil)
+        assert r.status_code == 403 and not (home / "csrf.txt").exists(), r.text
+        assert httpx.post(base + "/api/files/upload", data={"dir": str(home)},
+                          files={"file": ("arranque.bat", b"del /q *")}, headers=evil).status_code == 403
+        assert not (home / "arranque.bat").exists()
+        assert httpx.post(base + "/api/chat", json={"message": "hola"}, headers=evil).status_code == 403
+        # Un iframe en sandbox o file:// manda Origin: null
+        assert httpx.post(base + "/api/chat", json={"message": "hola"},
+                          headers={"Origin": "null"}).status_code == 403
+        # Sec-Fetch-Site: en las peticiones simples el navegador siempre lo manda
+        assert httpx.post(base + "/api/chat", json={"message": "hola"},
+                          headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+        # El Origin propio sí pasa, y la lectura (GET) no se toca
+        assert httpx.post(base + "/api/files/write", json={"path": str(home / "ok.txt"), "content": "x"},
+                          headers={"Origin": base}).status_code == 200
+        assert (home / "ok.txt").read_text() == "x"
+        assert httpx.get(base + "/api/settings", headers={"Origin": "https://otro.example"}).status_code == 200
+        # Un proxy inverso delante (p.ej. Caddy con dominio propio) sí pasa: su Host viene en X-Forwarded-Host
+        assert httpx.post(base + "/api/files/write", json={"path": str(home / "proxy.txt"), "content": "x"},
+                          headers={"Origin": "https://miapp.ejemplo.org",
+                                   "X-Forwarded-Host": "miapp.ejemplo.org"}).status_code == 200
+    finally:
+        shutdown()
+
+
+def test_tunnel_cannot_skip_password(tmp_path, monkeypatch):
+    """Detrás de un túnel o un proxy inverso todas las peticiones llegan desde 127.0.0.1: el Host dice si de
+    verdad es el propio equipo. Sin esto, un túnel publicado a internet entraba sin contraseña."""
+    base, cfg, home, shutdown = _local_server(tmp_path, monkeypatch, tokenless=True)
+    try:
+        # Host normal del propio equipo: entra sin contraseña y puede ver el token
+        st = httpx.get(base + "/api/status").json()
+        assert st["is_local"] is True and st["token"] == cfg["token"]
+        # Mismo 127.0.0.1, pero con el Host de un túnel: ni estado ni token
+        tun = {"Host": "abc123.trycloudflare.com"}
+        assert httpx.get(base + "/api/status", headers=tun).status_code == 401
+        assert httpx.get(base + "/api/settings", headers=tun).status_code == 401
+        assert httpx.post(base + "/api/shutdown", headers=tun).status_code in (401, 403)
+        # Con la contraseña sí entra, pero fuera del equipo no se le muestra el token
+        r = httpx.get(base + "/api/status", headers=auth(cfg) | tun)
+        assert r.status_code == 200 and r.json()["token"] is None
+    finally:
+        shutdown()
+

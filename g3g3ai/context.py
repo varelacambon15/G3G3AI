@@ -280,16 +280,20 @@ class HistoryBuilder:
             yield {"type": "compacted", "messages": len(old)}
         yield {"type": "_history", "messages": summary_msg + history}
 
-    def usage(self, conv: dict, pid: str, max_tokens: int) -> dict:
-        """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir."""
+    def usage(self, conv: dict, pid: str, max_tokens: int, system: str = "") -> dict:
+        """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir.
+        Es lo mismo que mira `build` para decidir si resume: prompt de sistema real + historial, contra el
+        presupuesto. Antes se sumaba `max_tokens` al presupuesto y se usaba un overhead fijo de 1800: el
+        indicador decía «21 %» justo en el turno en que se resumía, y con un modelo local pequeño mentía."""
         upto = conv.get("summary_upto") or 0
         msgs = [{"role": m["role"], "content": m["content"] or ""} for m in conv["messages"]
                 if m["id"] > upto and m["role"] in ("user", "assistant")]
         if conv.get("summary"):
             msgs.append({"role": "user", "content": conv["summary"]})
-        used = estimate_tokens(msgs) + SYSTEM_OVERHEAD
-        budget = self.budget(pid, max_tokens) + max_tokens if pid == "local" else self.budget(pid, max_tokens)
-        return {"used": int(used), "budget": int(budget), "summarized": bool(conv.get("summary"))}
+        sys_msg = [{"role": "system", "content": system}] if system else []
+        used = max(estimate_tokens(sys_msg + msgs), estimate_tokens(msgs) + SYSTEM_OVERHEAD)
+        return {"used": int(used), "budget": int(self.budget(pid, max_tokens)),
+                "summarized": bool(conv.get("summary"))}
 
     def local_ctx(self) -> int:
         return int((self.llama.params or {}).get("ctx") or self.cfg["llama_ctx"] or 8192)
