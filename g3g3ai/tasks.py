@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 """
 
 
+LEVELS = ("manual", "semi", "auto")   # permisos propios de la tarea (ver ToolContext.task_level)
+
+
 class TaskError(Exception):
     pass
 
@@ -50,7 +53,18 @@ def validate_schedule(s) -> dict:
         m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(s.get("time", "")))
         if not m:
             raise TaskError("La hora debe ser HH:MM")
-        return {"kind": "daily", "time": f"{int(m.group(1)):02d}:{m.group(2)}"}
+        out = {"kind": "daily", "time": f"{int(m.group(1)):02d}:{m.group(2)}"}
+        days = s.get("days")
+        if days:                                   # días de la semana: 0 = lunes … 6 = domingo
+            try:
+                d = sorted({int(x) for x in days})
+            except (TypeError, ValueError):
+                raise TaskError("Días de la semana no válidos")
+            if not d or any(x < 0 or x > 6 for x in d):
+                raise TaskError("Días de la semana no válidos")
+            if len(d) < 7:
+                out["days"] = d
+        return out
     if kind == "once":
         try:
             at = float(s.get("at"))
@@ -68,17 +82,25 @@ def next_run(s: dict, after: float) -> float | None:
         return s["at"] if s["at"] > after else None
     hh, mm = (int(x) for x in s["time"].split(":"))
     t = time.localtime(after)
-    cand = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hh, mm, 0, 0, 0, -1))
-    if cand <= after:
-        cand = time.mktime((t.tm_year, t.tm_mon, t.tm_mday + 1, hh, mm, 0, 0, 0, -1))
-    return cand
+    days = set(s.get("days") or range(7))
+    for add in range(0, 8):
+        cand = time.mktime((t.tm_year, t.tm_mon, t.tm_mday + add, hh, mm, 0, 0, 0, -1))
+        if cand > after and time.localtime(cand).tm_wday in days:
+            return cand
+    return None
 
 
 def describe(s: dict) -> str:
     if s["kind"] == "interval":
         return f"cada {s['minutes']} min"
     if s["kind"] == "daily":
-        return f"cada día a las {s['time']}"
+        d = s.get("days")
+        if not d:
+            return f"cada día a las {s['time']}"
+        names = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+        which = "de lunes a viernes" if d == [0, 1, 2, 3, 4] else "los fines de semana" if d == [5, 6] else \
+            "los " + ", ".join(names[x] for x in d)
+        return f"{which} a las {s['time']}"
     return "una vez, " + time.strftime("%d/%m/%Y %H:%M", time.localtime(s["at"]))
 
 
@@ -88,6 +110,10 @@ class TaskStore:
         for stmt in SCHEMA.strip().split(";"):
             if stmt.strip():
                 db._q(stmt)
+        try:   # nivel de permisos propio de cada tarea (manual | semi | auto); vacío = el del chat
+            db._q("ALTER TABLE tasks ADD COLUMN level TEXT")
+        except Exception:  # noqa: BLE001  (ya existe)
+            pass
 
     def _row(self, r) -> dict:
         d = dict(r)
@@ -104,7 +130,7 @@ class TaskStore:
         return self._row(r) if r else None
 
     def create(self, name: str, prompt: str, schedule, provider: str | None, model: str | None,
-               workdir: str | None, mode: str) -> dict:
+               workdir: str | None, mode: str, level: str | None = None) -> dict:
         if not name.strip() or not prompt.strip():
             raise TaskError("Falta el nombre o el encargo")
         sch = validate_schedule(schedule)
@@ -116,6 +142,8 @@ class TaskStore:
                    "VALUES (?,?,?,?,?,?,?,?,1,?,?)",
                    (tid, name.strip()[:80], prompt.strip(), json.dumps(sch), provider, model, workdir or None,
                     mode if mode in ("plan", "edits") else "plan", nxt, time.time()))
+        if level in LEVELS:
+            self.db._q("UPDATE tasks SET level=? WHERE id=?", (level, tid))
         return self.get(tid)
 
     def update(self, tid: str, **f) -> dict | None:
@@ -127,6 +155,9 @@ class TaskStore:
             if k in f:
                 sets.append(f"{k}=?")
                 args.append(f[k])
+        if "level" in f:
+            sets.append("level=?")
+            args.append(f["level"] if f["level"] in LEVELS else None)
         if "schedule" in f:
             sch = validate_schedule(f["schedule"])
             sets += ["schedule=?", "next_run=?"]

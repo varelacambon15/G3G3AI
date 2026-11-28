@@ -3,19 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<title>G3G3AI · Chat directo</title>
+<title>G3G3AI</title>
 <link rel="stylesheet" href="direct.css">
 </head>
 <body>
 <header class="top">
-  <button id="menu" class="icon" aria-label="Conversaciones">☰</button>
-  <div class="title"><b>Chat directo</b><small id="subtitle">sin equipo · con tus claves API</small></div>
-  <button id="settings-btn" class="icon" aria-label="Ajustes">⚙</button>
+  <button id="menu" class="icon" aria-label="Conversaciones" data-icon="menu"></button>
+  <div class="title"><b>G3G3AI</b><small id="subtitle">Chat directo con tus APIs</small></div>
+  <button id="usage-chip" class="usage-chip hidden" aria-label="Uso del plan"></button>
+  <button id="export-btn" class="icon hidden" aria-label="Copiar la conversación" data-icon="download"></button>
+  <button id="settings-btn" class="icon" aria-label="Ajustes" data-icon="gear"></button>
 </header>
 
 <aside id="drawer" class="drawer">
-  <button id="new-chat" class="new"><span>＋</span> Nueva conversación</button>
+  <button id="new-chat" class="new"><span data-icon="plus"></span> Nueva conversación</button>
+  <div class="side-search"><input id="conv-search" type="search" placeholder="Buscar conversaciones…">
+    <button id="fav-filter" class="icon" aria-label="Ver sólo las favoritas" aria-pressed="false" data-icon="star"></button></div>
   <div id="convs"></div>
+  <button id="to-pc" class="ghost to-pc"><span data-icon="plug"></span> Conectar con mi PC</button>
   <p class="foot">Las conversaciones se guardan sólo en este móvil.</p>
 </aside>
 <div id="scrim" class="scrim"></div>
@@ -27,26 +32,40 @@
     <div id="attachments" class="chips"></div>
     <textarea id="input" rows="1" placeholder="Escribe un mensaje…"></textarea>
     <div class="row">
-      <button id="photo" class="round" title="Añadir foto" aria-label="Añadir foto">📷</button>
+      <button id="photo" class="round" title="Añadir foto" aria-label="Añadir foto" data-icon="camera"></button>
       <input id="photo-input" type="file" accept="image/*" hidden>
       <select id="model" aria-label="Modelo"></select>
-      <button id="send" class="send" aria-label="Enviar">↑</button>
+      <button id="model-info" class="round hidden" aria-label="Información del modelo" data-icon="info"></button>
+      <button id="send" class="send" aria-label="Enviar" data-icon="arrowUp"></button>
     </div>
   </div>
 </div>
 
 <section id="settings" class="panel hidden">
-  <div class="panel-head"><b>Ajustes del chat directo</b><button id="settings-close" class="icon">✕</button></div>
+  <div class="panel-head"><b>Ajustes</b><button id="settings-close" class="icon" aria-label="Cerrar" data-icon="x"></button></div>
   <div class="panel-body">
+    <div class="card">
+      <h3>Controlar el chat de tu PC</h3>
+      <p class="muted">Conecta la app con G3G3AI en tu ordenador para usar sus modelos locales, el agente, los archivos y tus conversaciones. Se busca solo en la Wi-Fi o se empareja con un código.</p>
+      <button id="to-pc-2" class="primary">Conectar con mi PC</button>
+    </div>
     <div class="card">
       <h3>Importar APIs de un equipo</h3>
       <p class="muted">Copia los proveedores y sus claves desde tu PC (deben estar encendidos y en la misma red).</p>
       <div id="servers"></div>
     </div>
     <div class="card">
-      <h3>Proveedores</h3>
+      <h3>Importar desde tu nube</h3>
+      <p class="muted">Si activaste «Tus datos en la nube» en el PC, elige el archivo <b>g3g3ai-nube.g3bak</b> de tu OneDrive o Google Drive (carpeta G3G3AI) y escribe su contraseña. Se descifra aquí, en el móvil.</p>
+      <div class="row"><input id="cloud-pass" type="password" placeholder="Contraseña de la copia" autocomplete="current-password"><button id="cloud-import" class="ghost">Elegir archivo…</button></div>
+      <input id="cloud-file" type="file" hidden>
+    </div>
+    <div class="card">
+      <h3>Proveedores de IA</h3>
+      <p class="muted small">Elige uno, pega tu clave y pruébala. Puedes activar varios.</p>
+      <input id="prov-search" type="search" placeholder="Buscar proveedor…">
       <div id="providers"></div>
-      <button id="add-provider" class="ghost">+ Añadir API compatible con OpenAI</button>
+      <button id="add-provider" class="ghost">+ Otro compatible con OpenAI</button>
     </div>
     <div class="card">
       <h3>General</h3>
@@ -60,6 +79,7 @@
 </section>
 
 <div id="toast"></div>
+<script src="catalog.js"></script>
 <script src="direct.js"></script>
 </body>
 </html>

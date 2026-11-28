@@ -51,6 +51,23 @@ class H(BaseHTTPRequestHandler):
             self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c2", "function": {
                 "name": "run_command", "arguments": json.dumps({"command": "echo hola-g3"})}}]}}]})
             self.wfile.write(b"data: [DONE]\n\n"); return
+        if "create_document" in names and last["role"] == "user" and "hazme un excel" in str(last["content"]):
+            content = json.dumps({"sheets": [{"name": "Nómina", "rows": [["Nombre", "Total"], ["Ana", 100]]}]})
+            self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "d1", "function": {
+                "name": "create_document", "arguments": json.dumps({"path": "nomina.xlsx", "content": content})}}]}}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        first_u = next((m for m in msgs if m["role"] == "user"), {})
+        if "suggest_team" in names and "sugiere un equipo" in str(first_u.get("content")):
+            if last["role"] == "user" or (last["role"] == "tool" and str(last["content"]).startswith("Error")):
+                good = last["role"] == "tool"
+                args = {"name": "Juego 3D", "purpose": "Programar y revisar el juego", "members": [
+                    {"name": "Programador", "role": "Escribe el código", "model": "local", "tools": "read", "why": "gratis"},
+                    {"name": "Revisor", "role": "Revisa la geometría", "model": "local" if good else "modelo-que-no-existe"}]}
+                self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t%d" % len(msgs), "function": {
+                    "name": "suggest_team", "arguments": json.dumps(args)}}]}, "finish_reason": "tool_calls"}]})
+            else:
+                self.chunk({"choices": [{"delta": {"content": "Te propongo este equipo de dos miembros."}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
         if "generate_image" in names and last["role"] == "user" and "dibuja" in str(last["content"]):
             self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "g1", "function": {
                 "name": "generate_image", "arguments": json.dumps({"prompt": "a cat on a desk"})}}]}}]})
@@ -133,6 +150,17 @@ class H(BaseHTTPRequestHandler):
             note = "Agente" if "Herramientas del equipo desactivadas" in (msgs[0]["content"] if msgs[0]["role"] == "system" else "") else "ninguna nota"
             self.chunk({"choices": [{"delta": {"content": "Nota: " + note}, "finish_reason": "stop"}]})
             self.wfile.write(b"data: [DONE]\n\n"); return
+        if "miembro del equipo de G3G3AI" in sysmsg0 and last["role"] == "user":   # un miembro del equipo
+            self.chunk({"choices": [{"delta": {"content": "INFORME EQUIPO: dato-42"}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "team_delegate" in names and last["role"] == "user" and "pregunta al equipo" in str(last["content"]):
+            self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t1", "function": {
+                "name": "team_delegate", "arguments": json.dumps({"member": "Investigador", "task": "busca el dato"})}}]},
+                "finish_reason": "tool_calls"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if last["role"] == "tool" and "dato-42" in str(last["content"]):
+            self.chunk({"choices": [{"delta": {"content": "El equipo dice: dato-42"}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
         if "vacio tras herramienta" in str(first_user) and req.get("tools"):  # termina sin texto tras usar una herramienta
             if last["role"] == "user" and "No has escrito ninguna respuesta" in str(last["content"]):
                 self.chunk({"choices": [{"delta": {"content": "Ahora sí: he visto la carpeta."}, "finish_reason": "stop"}]})
@@ -154,6 +182,63 @@ class H(BaseHTTPRequestHandler):
         if "error a mitad" in str(first_user):  # el proveedor falla después de haber enviado texto
             self.chunk({"choices": [{"delta": {"content": "empiezo bien… "}}]})
             self.chunk({"error": {"message": "upstream exploded", "code": 502}})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "haz una pagina" in str(first_user):  # responde con una página HTML grande y un diagrama
+            page = "\n".join(["<!doctype html>", "<html><head><title>Calculadora de horas</title></head><body>"]
+                             + [f"<p>Fila {i}</p>" for i in range(18)] + ["</body></html>"])
+            text = f"Aquí la tienes:\n\n```html\n{page}\n```\n\nY el flujo:\n\n```mermaid\nflowchart TD\n  A[Inicio] --> B[Fin]\n```\n"
+            self.chunk({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "piensa demasiado" in str(first_user):  # razona hasta agotar el límite salvo que se le dé mucho margen
+            if req.get("max_tokens", 0) >= 16384:
+                self.chunk({"choices": [{"delta": {"reasoning_content": "pienso…"}}]})
+                self.chunk({"choices": [{"delta": {"content": "respuesta tras pensar"}, "finish_reason": "stop"}]})
+            else:
+                self.chunk({"choices": [{"delta": {"reasoning_content": "pienso y pienso…"}, "finish_reason": "length"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "manda al usuario" in str(first_user):  # nombra la herramienta en vez de llamarla
+            if "No le pidas al usuario" in str(last["content"]):
+                self.chunk({"choices": [{"delta": {"content": "Ya lo he buscado yo."}, "finish_reason": "stop"}]})
+            else:
+                self.chunk({"choices": [{"delta": {"content": "Dime qué quieres que busque usando `web_search`."}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "varios parrafos" in str(first_user):  # párrafos y una lista que llegan poco a poco (render incremental)
+            import time as _t
+            parts = ["Primer párrafo ", "con **negrita**.\n\n", "Segundo párrafo.\n\n", "1. uno\n", "2. dos\n\n",
+                     "3. tres tras un hueco\n\n", "Final ", "del texto."]
+            for w in parts:
+                self.chunk({"choices": [{"delta": {"content": w}}]}); self.wfile.flush(); _t.sleep(0.35)
+            self.chunk({"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "respuesta lenta" in str(first_user):  # escribe poco a poco durante ~3 s
+            import time as _t
+            for w in ["Esta ", "respuesta ", "llega ", "despacio ", "y ", "termina ", "bien."]:
+                self.chunk({"choices": [{"delta": {"content": w}}]}); self.wfile.flush(); _t.sleep(0.45)
+            self.chunk({"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "desbocate" in str(first_user):  # se va al chino salvo que se le baje la temperatura
+            if (req.get("temperature") or 1) <= 0.25:
+                self.chunk({"choices": [{"delta": {"content": "Respuesta serena y correcta."}, "finish_reason": "stop"}]})
+            else:
+                self.chunk({"choices": [{"delta": {"content": "Empiezo bien, pero "}}]})
+                for _ in range(12):
+                    self.chunk({"choices": [{"delta": {"content": "我们的目标是确保每个人都能够获得公平的机会"}}]})
+                self.chunk({"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "imita el registro" in str(first_user):
+            self.chunk({"choices": [{"delta": {"content": "Hecho.\n\n<registro_de_herramientas>\n- read_file(x)\n</registro_de_herramientas>"}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "eco del usuario" in str(first_user):  # devuelve el último mensaje del usuario tal cual le llega
+            self.chunk({"choices": [{"delta": {"content": "USUARIO<<" + str(last["content"]) + ">>"}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "eco del sistema" in str(first_user):  # devuelve el mensaje del sistema tal cual
+            self.chunk({"choices": [{"delta": {"content": "SISTEMA<<" + sysmsg0 + ">>"}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
+        if "contexto enorme" in str(first_user):  # informa del progreso de lectura (llama.cpp con return_progress)
+            if req.get("return_progress"):
+                for done in (0, 2000, 4000, 6000, 8000):
+                    self.chunk({"choices": [], "prompt_progress": {"total": 8100, "cache": 100, "processed": 100 + done, "time_ms": done}})
+            self.chunk({"choices": [{"delta": {"content": "leído"}, "finish_reason": "stop"}]})
             self.wfile.write(b"data: [DONE]\n\n"); return
         if "con filtro" in str(first_user):
             self.chunk({"choices": [{"delta": {"content": "no puedo"}, "finish_reason": "content_filter"}]})

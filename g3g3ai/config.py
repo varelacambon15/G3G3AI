@@ -52,6 +52,11 @@ DEFAULTS: dict = {
     "model_prices": [],         # «modelo = entrada, salida» ($ por millón de tokens); sobrescribe los precios orientativos
     "monthly_budget_usd": 0,    # aviso cuando el gasto estimado del mes se acerca a esta cifra (0 = sin aviso)
     "mcp_servers": [],          # «nombre = [VAR=valor] comando args»: servidores MCP (herramientas externas)
+    "team": {"enabled": False, "show_claude": True, "members": []},  # equipo: director + miembros (ver team.py)
+    "teams": [],
+    "plugins_disabled": [],     # plugins instalados pero apagados (los plugins viven en la carpeta «plugins»)                # equipos guardados con nombre [{id, name, members}], asignables a proyectos
+    "onboarded": False,         # ya se mostró (o se saltó) el asistente de primer arranque
+    "mcp_default_model": "",   # modelo que usa Claude (u otro cliente MCP) al delegar en G3G3AI sin indicar uno
     "mail_enabled": False,      # la IA puede buscar en tu correo (solo lectura, con permiso)
     "mail_auto": True,          # usar automáticamente el perfil de Thunderbird si se encuentra
     "mail_paths": [],           # carpetas o archivos extra: buzones mbox o carpetas con .eml
@@ -104,6 +109,10 @@ DEFAULTS: dict = {
     # Sincronización entre equipos
     "device_id": "",
     "sync_key": "",             # clave común en todos los equipos que se sincronizan
+    # Copia en la nube (carpeta de OneDrive / Google Drive): archivo cifrado con contraseña (ver cloudsync.py)
+    "cloud_dir": "",
+    "cloud_password": "",       # sólo en este equipo; nunca se sincroniza ni se muestra
+    "cloud_conversations": True,
     "sync_peers": [],           # [{"url": "http://192.168.1.50:8800", "name": "..."}]
     "settings_updated": 0,      # cuándo se cambiaron por última vez los ajustes comunes
     # Memoria entre conversaciones
@@ -113,6 +122,11 @@ DEFAULTS: dict = {
     # Búsqueda web
     "web_provider": "duckduckgo",  # duckduckgo | brave | tavily
     "web_api_key": "",
+    # Dictado por voz (ver voice.py)
+    "voice_engine": "auto",     # auto | local | cloud | browser
+    "voice_language": "auto",   # auto | es | en | …
+    "voice_model": "ggml-small-q5_1.bin",
+    "voice_binary": "",         # ruta a whisper-cli (vacío = autodetectar)
     # Permisos del modo agente: "off" | "ask" (pide confirmación) | "auto"
     "ai_write": "ask",
     "ai_commands": "ask",
@@ -189,7 +203,7 @@ DEFAULTS: dict = {
     "config_version": CONFIG_VERSION,
 }
 
-SECRET_KEYS = {"token", "hf_token", "web_api_key", "sync_key", "github_token"}
+SECRET_KEYS = {"token", "hf_token", "web_api_key", "sync_key", "github_token", "cloud_password"}
 
 
 def default_blocked() -> list[str]:

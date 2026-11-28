@@ -39,6 +39,8 @@ def main() -> None:
     ap.add_argument("--browser", action="store_true", help="Abrir en el navegador en vez de en ventana propia")
     ap.add_argument("--port", type=int)
     args = ap.parse_args()
+    from .updater import wait_for_previous
+    wait_for_previous()      # tras actualizarse: esperar a que la versión anterior se cierre
 
     cfg = Config()
     port = args.port or cfg["port"]
@@ -78,6 +80,10 @@ def main() -> None:
             import webview  # pywebview
 
             # text_select=True: pywebview desactiva por defecto la selección de texto (no se podría copiar)
+            try:
+                webview.settings["ALLOW_DOWNLOADS"] = True     # exportar conversaciones y copias de seguridad
+            except Exception:  # noqa: BLE001  (versiones antiguas de pywebview)
+                pass
             webview.create_window("G3G3AI", url, width=1280, height=840, min_size=(380, 500), text_select=True)
             webview.start()
             opened = True

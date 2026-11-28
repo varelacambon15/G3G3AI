@@ -147,13 +147,40 @@ def create_docx(path: Path, markdown: str) -> None:
 
 
 # --- Excel --------------------------------------------------------------------------------
+class _Num(float):
+    """Número que recuerda el formato con el que se escribirá (p. ej. dos decimales)."""
+    fmt = None
+
+
+def _num(x: float, fmt: str | None):
+    n = _Num(x)
+    n.fmt = fmt
+    return n
+
+
 def _cell_value(v):
-    if isinstance(v, str):
-        s = v.strip()
-        if re.fullmatch(r"-?\d+", s):
-            return int(s)
-        if re.fullmatch(r"-?\d+[.,]\d+", s) and s.count(",") <= 1:
-            return float(s.replace(",", "."))
+    """Texto → número o fecha cuando lo es (también en formato español: 1.500,00 · 15,00 · 25/11/2026)."""
+    if not isinstance(v, str):
+        return v
+    s = v.strip()
+    if re.fullmatch(r"-?\d+", s) and not (len(s) > 1 and s.startswith("0")):   # «007» o un código se quedan como texto
+        return int(s)
+    m = re.fullmatch(r"(-?)(\d{1,3}(?:\.\d{3})+),(\d+)", s)             # 1.500,00
+    if m:
+        return _num(float(m.group(1) + m.group(2).replace(".", "") + "." + m.group(3)), "#,##0." + "0" * len(m.group(3)))
+    m = re.fullmatch(r"(-?)(\d{1,3}(?:,\d{3})+)\.(\d+)", s)              # 1,234.56
+    if m:
+        return _num(float(m.group(1) + m.group(2).replace(",", "") + "." + m.group(3)), "#,##0." + "0" * len(m.group(3)))
+    m = re.fullmatch(r"-?\d+[.,](\d+)", s)                                # 15,00 · 12.5
+    if m:
+        return _num(float(s.replace(",", ".")), "0." + "0" * len(m.group(1)))
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)                    # 25/11/2026 (día/mes/año)
+    if m:
+        import datetime as _dt
+        try:
+            return _dt.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return v
     return v
 
 
@@ -183,6 +210,13 @@ def create_xlsx(path: Path, spec) -> None:
         rows = sh.get("rows") or []
         for row in rows:
             ws.append([_cell_value(v) for v in row])
+        for row in ws.iter_rows():
+            for c in row:     # formatos: decimales como se escribieron y fechas dd/mm/aaaa
+                if isinstance(c.value, float) and getattr(c.value, "fmt", None):
+                    c.number_format = c.value.fmt
+                    c.value = float(c.value)
+                elif c.value is not None and type(c.value).__name__ == "date":
+                    c.number_format = "DD/MM/YYYY"
         header = sh.get("header", True)
         if header and rows:
             for c in ws[1]:
@@ -275,22 +309,22 @@ def create_pdf(path: Path, markdown: str) -> None:
         if kind == "h":
             pdf.set_font(fam, "B", {1: 20, 2: 16, 3: 13}.get(block[1], 12))
             pdf.ln(3)
-            pdf.multi_cell(width, 8, plain(block[2]))
+            pdf.multi_cell(width, 8, plain(block[2]), new_x="LMARGIN", new_y="NEXT")
             pdf.ln(1)
         elif kind == "p":
             pdf.set_font(fam, "", 11)
-            pdf.multi_cell(width, 6, plain(block[1]))
+            pdf.multi_cell(width, 6, plain(block[1]), new_x="LMARGIN", new_y="NEXT")
             pdf.ln(2)
         elif kind in ("ul", "ol"):
             pdf.set_font(fam, "", 11)
             for n, item in enumerate(block[1], 1):
                 mark = f"{n}." if kind == "ol" else "-"
-                pdf.multi_cell(width, 6, plain(f"  {mark} {item}"))
+                pdf.multi_cell(width, 6, plain(f"  {mark} {item}"), new_x="LMARGIN", new_y="NEXT")
             pdf.ln(2)
         elif kind == "code":
             pdf.set_font("Courier", "", 9)
             pdf.set_fill_color(244, 242, 236)
-            pdf.multi_cell(width, 5, block[1].encode("latin-1", "replace").decode("latin-1"), fill=True)
+            pdf.multi_cell(width, 5, block[1].encode("latin-1", "replace").decode("latin-1"), fill=True, new_x="LMARGIN", new_y="NEXT")
             pdf.ln(2)
         elif kind == "table":
             pdf.set_font(fam, "", 10)
@@ -320,3 +354,61 @@ def create(path: Path, content) -> Path:
     except ImportError as e:
         raise OfficeError(f"Falta una librería para crear {ext}: {e.name}. Reinstala G3G3AI.") from e
     return path
+
+
+# --- Exportar una conversación ----------------------------------------------------------------
+EXPORT_FORMATS = {"md": ("text/markdown; charset=utf-8", ".md"),
+                  "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"),
+                  "pdf": ("application/pdf", ".pdf")}
+
+
+def conversation_markdown(conv: dict, tools: bool = False) -> str:
+    """La conversación como Markdown legible: título, fecha y cada turno con su autor."""
+    import time as _t
+
+    def model_name(meta: dict | None) -> str:
+        m = (meta or {}).get("model") or ""
+        return m.rsplit("/", 1)[-1].removesuffix(".gguf") if m else ""
+
+    out = [f"# {conv.get('title') or 'Conversación'}", "",
+           f"*Exportada desde G3G3AI el {_t.strftime('%d/%m/%Y %H:%M')}*", ""]
+    for m in conv.get("messages", []):
+        role, meta, text = m["role"], m.get("meta") or {}, (m.get("content") or "").strip()
+        if role not in ("user", "assistant"):
+            continue
+        if role == "user":
+            out += ["---", "", "## Tú", ""]
+            names = [Path(a.get("path") or a.get("name") or "").name for a in meta.get("attachments") or []]
+            if any(names):
+                out += ["*Adjuntos: " + ", ".join(n for n in names if n) + "*", ""]
+        else:
+            who = model_name(meta)
+            out += [f"## G3G3AI" + (f" · {who}" if who else ""), ""]
+            if tools and meta.get("tools"):
+                used = [t.get("name", "?") if isinstance(t, dict) else str(t) for t in meta["tools"]]
+                out += ["*Herramientas: " + ", ".join(used) + "*", ""]
+        out += [text or "*(sin texto)*", ""]
+        for f in (meta.get("files") or []) + (meta.get("images") or []):
+            out += [f"- Archivo: `{f}`"]
+        if meta.get("files") or meta.get("images"):
+            out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def export_conversation(conv: dict, fmt: str, tools: bool = False) -> bytes:
+    import tempfile
+
+    if fmt not in EXPORT_FORMATS:
+        raise OfficeError(f"Formato no soportado: {fmt}. Usa md, docx o pdf.")
+    md = conversation_markdown(conv, tools)
+    if fmt == "md":
+        return md.encode("utf-8")
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / ("c" + EXPORT_FORMATS[fmt][1])
+        create(p, md)
+        return p.read_bytes()
+
+
+def export_filename(conv: dict, fmt: str) -> str:
+    base = re.sub(r'[\\/:*?"<>|\s]+', " ", conv.get("title") or "conversacion").strip()[:80] or "conversacion"
+    return base + EXPORT_FORMATS[fmt][1]

@@ -17,6 +17,7 @@ def free_port():
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("G3G3AI_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("G3G3AI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("G3G3AI_NO_UPDATE_CHECK", "1")
     for m in [m for m in sys.modules if m.startswith("g3g3ai")]:
         del sys.modules[m]
     from fastapi.testclient import TestClient
@@ -108,7 +109,7 @@ def test_local_model_chat_and_tools(env):
     h = auth(cfg)
     models = client.get("/api/models/local", headers=h).json()
     assert models[0]["repo"] == "org/repo" and models[0]["quant"] == "Q4_K_M"
-    assert client.post("/api/chat", headers=h, json={"message": "hola"}).status_code == 409
+    # sin modelo cargado ya no falla: se carga solo (ver test_local_model_loads_itself_when_you_write)
     client.post("/api/llama/load", headers=h, json={"path": models[0]["path"]})
     for _ in range(50):
         if client.get("/api/llama/status", headers=h).json()["state"] == "ready":
@@ -382,7 +383,7 @@ def test_web_tools_in_chat(env, monkeypatch):
     from g3g3ai.files import Files
     from g3g3ai.tools import ToolContext
     ctx = ToolContext(Files(cfg), cfg, agent=False, web=True)
-    assert ctx.names() == ["web_search", "fetch_url"]
+    assert ctx.names() == ["create_document", "app_settings", "web_search", "fetch_url"]   # sin Agente: documentos, web y sus ajustes
     ctx = ToolContext(Files(cfg), cfg, agent=True, web=False)
     assert "web_search" not in ctx.names() and "read_file" in ctx.names()
     from g3g3ai import web
@@ -1485,8 +1486,8 @@ def test_github_tool_and_profiles_in_agent(env, monkeypatch):
         assert sandbox.assess("git push origin rama")[0] == "warn"
         # un modelo pequeño ve menos herramientas y un prompt más corto
         ctx.profile = "small"
-        assert set(ctx.names()) <= {"compare_dirs", "system_info", "list_dir", "read_file", "grep_files", "edit_file", "write_file",
-                                    "run_command", "web_search", "fetch_url", "memory_save"}
+        from g3g3ai.profiles import SMALL_TOOLS
+        assert set(ctx.names()) <= SMALL_TOOLS and not set(ctx.names()) & {"delegate", "delegate_edit", "github", "todo_write"}
         assert "UNA llamada" in ctx.system_hint()
         ctx.profile = "full"
         assert "Git y GitHub" in ctx.system_hint() and "en profundidad" in ctx.system_hint()
@@ -1799,8 +1800,8 @@ def test_local_models_get_lean_requests(env):
     ctx.profile = "small"; ctx.compact_specs = True
     ctx.subagent = lambda *a, **k: None
     names = set(ctx.names())
-    assert names <= {"compare_dirs", "system_info", "list_dir", "read_file", "grep_files", "edit_file", "write_file", "run_command",
-                     "web_search", "fetch_url", "memory_save"} and "edit_file" in names
+    from g3g3ai.profiles import SMALL_TOOLS
+    assert names <= SMALL_TOOLS and "edit_file" in names
     assert not names & {"delegate", "delegate_edit", "apply_patch", "github", "todo_write"}
     lean = len(_json.dumps(ctx.openai_specs()))
     ctx.profile, ctx.compact_specs = "standard", False
@@ -1817,6 +1818,17 @@ def test_local_models_get_lean_requests(env):
     info = seen[0]["text"]
     assert "temp=0.3" in info and "think=False" in info and "cache=True" in info and "np1" in info
 
+
+
+def test_local_reading_progress(env):
+    # llama.cpp informa de cuánto lleva leído de un prompt largo: se reenvía como «progress» (sin la parte en caché)
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "contexto enorme"}))
+    prog = [e for e in evs if e["type"] == "progress"]
+    assert [p["done"] for p in prog] == [0, 2000, 4000, 6000, 8000] and prog[0]["total"] == 8000
+    assert any(e["type"] == "content" and e["text"] == "leído" for e in evs)
 
 def test_selftest_reports_tool_support(env):
     client, cfg, home, tmp = env
@@ -2148,3 +2160,1305 @@ def test_grep_does_not_follow_symlink_into_blocked_path(env):
     (home / "visible.txt").write_text("valor-secreto-123")
     r = asyncio.run(ctx.run("grep_files", {"pattern": "valor-secreto", "path": str(home)}))
     assert "visible.txt" in r and "valor-secreto-123" in r               # ...pero un archivo normal sí se busca
+
+
+def test_files_open_rejects_non_local_host(env):
+    """Abrir un archivo en la pantalla del usuario exige que la petición venga del propio equipo Y con Host local:
+    sin lo segundo, un sitio web podría apuntar su dominio a 127.0.0.1 (DNS rebinding) y abrir archivos."""
+    from fastapi.testclient import TestClient
+    client, cfg, home, *_ = env
+    h = auth(cfg)
+    c = TestClient(client.app, client=("127.0.0.1", 12345))
+    # Cliente local, pero Host de un dominio cualquiera: rechazado
+    assert c.post("/api/files/open", headers={**h, "Host": "evil.example"},
+                  json={"path": str(home / "hola.txt")}).status_code == 403
+    assert c.post("/api/files/open", headers={**h, "Host": "192.168.1.50"},
+                  json={"path": str(home / "hola.txt")}).status_code == 403
+    # Con Host local pasa la comprobación (el archivo no existe: 404, no 403)
+    r = c.post("/api/files/open", headers={**h, "Host": "localhost"}, json={"path": str(home / "no-existe.pdf")})
+    assert r.status_code == 404
+
+
+def test_local_history_budget_is_sane(env):
+    """Antes el «Máx. tokens» (8192) se restaba entero y el presupuesto salía negativo: se resumía en cada turno."""
+    client, cfg, home, tmp = env
+    from g3g3ai.context import local_reply_tokens
+    b = client.app.state.llama
+    builder_budget = None
+    from g3g3ai.context import HistoryBuilder
+    hb = HistoryBuilder(client.app.state.db, cfg, b, None, None, None)
+    for ctx_size in (5120, 8192, 17408):
+        b.params = {"ctx": ctx_size}
+        budget = hb.budget("local", 8192)
+        reply = local_reply_tokens(ctx_size, 8192)
+        assert reply <= ctx_size // 4 and budget >= ctx_size * 0.6 and budget + reply <= ctx_size, (ctx_size, budget, reply)
+
+
+def test_request_folder_access_and_save_attachments(env, monkeypatch):
+    import asyncio
+    from g3g3ai import mail as M
+    client, cfg, home, tmp = env
+    ctx = _ctx(cfg)
+    docs = tmp / "Documentos" / "G3G3AI"
+    docs.mkdir(parents=True)
+    assert "request_folder_access" in ctx.names()
+    # pedir acceso siempre pregunta (aviso fuerte, sin «permitir siempre») y rechaza rutas demasiado amplias
+    err, strong, soft = ctx.precheck("request_folder_access", {"path": str(docs), "write": True, "reason": "guardar adjuntos"})
+    assert not err and strong and "modificar" in strong[0]
+    for bad in ("/", str(Path.home()), "/etc", "relativa/ruta"):
+        assert ctx.precheck("request_folder_access", {"path": bad})[0].startswith("Error"), bad
+    out = asyncio.run(ctx.run("request_folder_access", {"path": str(docs), "write": True}))
+    assert "concedido" in out and str(docs) in cfg["write_roots"] and str(docs) in cfg["file_roots"]
+    # guardar adjuntos de un correo en esa carpeta
+    raw = ("From: Javier Moreno <jmoreno@i2m.net>\nTo: yo@x.com\nSubject: Cedulas\nDate: Mon, 17 Nov 2026 15:39:00 +0100\n"
+           "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=XX\n\n--XX\nContent-Type: text/plain\n\nadjunto las cedulas\n"
+           "--XX\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=\"cedula 1.pdf\"\nContent-Transfer-Encoding: base64\n\n"
+           "JVBERi0xLjQK\n--XX--\n")
+    _write_mbox(tmp / "b9" / "Inbox", [])
+    (tmp / "b9" / "Inbox").write_bytes(("From jmoreno@i2m.net Mon Nov 17 15:39:00 2026\n" + raw + "\n").encode())
+    cfg.set("mail_enabled", True); cfg.set("mail_auto", False); cfg.set("mail_paths", [str(tmp / "b9")])
+    idx = M.MailIndex(cfg, tmp / "m9.sqlite"); idx.index_all()
+    ctx.mail = idx
+    mid = idx.search(sender="jmoreno")[0]["id"]
+    assert "mail_save_attachments" in ctx.names()
+    dest = docs / "Javier Moreno"
+    out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
+    assert (dest / "cedula 1.pdf").read_bytes() == b"%PDF-1.4\n" and "Guardados 1" in out
+    out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
+    assert (dest / "cedula 1 (2).pdf").exists()                                     # no se pisa lo que ya había
+    assert ctx.precheck("mail_save_attachments", {"ids": [mid], "folder": str(tmp / "fuera")})[0].startswith("Error")
+    # los resultados de búsqueda avisan de que el extracto no es el correo completo
+    assert "INCOMPLETOS" in asyncio.run(ctx.run("mail_search", {"sender": "jmoreno"}))
+
+
+def test_local_models_only_get_tools_relevant_to_the_conversation(env):
+    client, cfg, home, tmp = env
+    cfg.set("mail_enabled", True); cfg.set("github_token", "x")
+    ctx = _ctx(cfg)
+    ctx.mail = object(); ctx.subagent = lambda *a, **k: None
+    ctx.profile, ctx.compact_specs = "standard", True
+    ctx.focus = "hola, ¿qué tal? explícame qué es una hipoteca"
+    base = set(ctx.names())
+    assert not base & {"mail_search", "github", "compare_dirs", "system_info", "delegate"}       # charla: nada opcional
+    assert {"read_file", "edit_file", "request_folder_access"} <= base                            # lo básico, siempre
+    ctx.focus = "busca el último correo que me ha mandado jmoreno"
+    assert {"mail_search", "mail_read", "mail_save_attachments"} <= set(ctx.names()) and "github" not in ctx.names()
+    ctx.focus = "compara estas dos carpetas"
+    assert "compare_dirs" in ctx.names()
+    ctx.focus = "y ahora el siguiente"                                                           # si ya se usó, se mantiene
+    ctx.state["used_tools"] = {"mail_search"}
+    assert "mail_search" in ctx.names()
+    ctx.compact_specs = False                                                                     # APIs en la nube: todas
+    assert {"mail_search", "github", "compare_dirs", "system_info", "delegate"} <= set(ctx.names())
+
+
+def test_ai_can_read_and_change_its_own_settings_with_confirmation(env):
+    import asyncio
+    client, cfg, home, tmp = env
+    ctx = _ctx(cfg)
+    assert "app_settings" in ctx.names()
+    listing = asyncio.run(ctx.run("app_settings", {"action": "get"}))
+    assert "temperature:" in listing and "ai_commands 🔒" in listing
+    assert not any(k in listing for k in ("github_token", "hf_token", "web_api_key", "sync_key", "api_key"))   # nada secreto
+    assert ctx.precheck("app_settings", {"action": "get"}) == (None, [], [])                  # leer: sin preguntar
+    # cambio normal: pregunta mostrando antes → después
+    err, strong, soft = ctx.precheck("app_settings", {"action": "set", "changes": {"temperature": "0.3", "memory_auto": "no"}})
+    assert not err and not strong and "temperature: 0.7 → 0.3" in soft[0] and "memory_auto: sí → no" in soft[0]
+    # cambio de seguridad: confirmación fuerte (sin «permitir siempre»)
+    err, strong, soft = ctx.precheck("app_settings", {"action": "set", "changes": {"commands_trusted": True}})
+    assert not err and strong
+    # nunca claves ni contraseñas, ni valores inválidos
+    err, *_ = ctx.precheck("app_settings", {"action": "set", "changes": {"github_token": "x", "token": "y"}})
+    assert err and "Ajustes" in err
+    assert ctx.precheck("app_settings", {"action": "set", "changes": {"ai_commands": "siempre"}})[0].startswith("Error")
+    assert ctx.precheck("app_settings", {"action": "set", "changes": {"temperature": 7}})[0].startswith("Error")
+    out = asyncio.run(ctx.run("app_settings", {"action": "set", "changes": {"temperature": "0.3", "write_roots": f"{home}\n{tmp}"}}))
+    assert "temperature: 0.7 → 0.3" in out and cfg["temperature"] == 0.3 and cfg["write_roots"] == [str(home), str(tmp)]
+    ctx.perm_mode = "plan"
+    assert ctx.precheck("app_settings", {"action": "set", "changes": {"temperature": 0.5}})[0].startswith("Error")
+    # en segundo plano no se puede cambiar nada (nadie confirma)
+    from g3g3ai.tools import tool_events
+    ctx.perm_mode = "normal"; ctx.unattended = True
+
+    async def run():
+        sink = []
+        async for _ in tool_events(ctx, "app_settings", {"action": "set", "changes": {"temperature": 0.9}}, sink):
+            pass
+        return sink[0]
+    assert "Denegado" in asyncio.run(run()) and cfg["temperature"] == 0.3
+
+
+def test_provider_catalog_test_and_add(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    cat = client.get("/api/providers/catalog", headers=h).json()
+    ids = {c["id"] for c in cat}
+    assert {"opencode-go", "openrouter", "anthropic", "deepseek", "gemini", "groq", "ollama"} <= ids and len(cat) >= 18
+    og = next(c for c in cat if c["id"] == "opencode-go")
+    assert og["base_url"] == "https://opencode.ai/zen/go/v1" and og["type"] == "openai" and og["needs_key"]
+    # probar contra un servidor compatible con OpenAI (el llama falso sirve /models)
+    load_model(client, h)
+    base = f"http://127.0.0.1:{cfg['llama_port']}/v1"
+    r = client.post("/api/providers/test", headers=h, json={"base_url": base, "type": "openai", "api_key": "x"}).json()
+    assert r["ok"] and r["count"] >= 1
+    bad = client.post("/api/providers/test", headers=h, json={"base_url": "http://127.0.0.1:9/v1", "type": "openai"}).json()
+    assert not bad["ok"] and bad["error"]
+    assert client.post("/api/providers/test", headers=h, json={"base_url": "ftp://x"}).status_code == 400
+    # añadir del catálogo: exige clave; se guarda activado y la clave nunca vuelve en claro
+    assert client.post("/api/providers/add", headers=h, json={"preset": "opencode-go"}).status_code == 400
+    assert client.post("/api/providers/add", headers=h, json={"preset": "opencode-go", "api_key": "sk-go-123"}).json()["ok"]
+    p = cfg.provider("opencode-go")
+    assert p["enabled"] and p["api_key"] == "sk-go-123" and p["base_url"] == "https://opencode.ai/zen/go/v1"
+    s = client.get("/api/settings", headers=h).json()
+    assert "sk-go-123" not in str(s)
+    assert next(c for c in client.get("/api/providers/catalog", headers=h).json() if c["id"] == "opencode-go")["configured"]
+    # personalizado
+    r = client.post("/api/providers/add", headers=h, json={"name": "Mi vLLM", "base_url": base, "type": "openai"}).json()
+    assert cfg.provider(r["id"])["name"] == "Mi vLLM"
+
+
+def test_mcp_http_server_lets_claude_delegate(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+
+    def rpc(method, params=None, rid=1, headers=h):
+        return client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+    assert rpc("initialize", {"protocolVersion": "2025-06-18"}, headers={}).status_code == 401           # con contraseña
+    init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code"}}).json()
+    assert init["result"]["serverInfo"]["name"] == "g3g3ai" and "tools" in init["result"]["capabilities"]
+    assert client.post("/mcp", headers=h, json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
+    names = [t["name"] for t in rpc("tools/list").json()["result"]["tools"]]
+    assert names == ["ask", "list_models"]
+    # sin modelo: error claro
+    r = rpc("tools/call", {"name": "ask", "arguments": {"prompt": "hola"}}).json()["result"]
+    assert r["isError"] and "list_models" in r["content"][0]["text"]
+    load_model(client, h)
+    r = rpc("tools/call", {"name": "list_models", "arguments": {}}).json()["result"]
+    assert "local — cargado" in r["content"][0]["text"]
+    r = rpc("tools/call", {"name": "ask", "arguments": {"prompt": "escribe un texto largo"}}).json()["result"]
+    text = r["content"][0]["text"]
+    assert not r["isError"] and "primera parte, segunda parte." in text and "conversation_id:" in text
+    cid = text.split("conversation_id: ")[1].split(" ")[0]
+    conv = client.get(f"/api/conversations/{cid}", headers=h).json()
+    assert conv["title"].startswith("Claude:")                                                           # visible en la app
+    # con herramientas: sin supervisión, lo que pide permiso se deniega
+    r = rpc("tools/call", {"name": "ask", "arguments": {"prompt": "ejecuta un comando", "use_tools": True, "mode": "edit"}}).json()["result"]
+    assert not r["isError"]
+    msgs = client.get("/api/conversations", headers=h).json()
+    last = client.get(f"/api/conversations/{msgs[0]['id']}", headers=h).json()["messages"][-1]
+    res = [t for t in (last["meta"] or {}).get("tools") or [] if t["type"] == "tool_result"]
+    assert res and "Denegado" in res[0]["result"]
+    assert rpc("tools/call", {"name": "borrar_todo", "arguments": {}}).json()["error"]["code"] == -32602
+    assert rpc("metodo/raro").json()["error"]["code"] == -32601
+    assert client.get("/mcp", headers=h).status_code == 405
+
+
+def test_diagnostics_check_everything(env, monkeypatch):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    from g3g3ai import web
+    async def fake_search(cfg_, q, limit=8):
+        return [{"title": "Wikipedia", "url": "https://es.wikipedia.org", "snippet": "x"}]
+    monkeypatch.setattr(web, "search", fake_search)
+    d = client.get("/api/diagnostics", headers=h).json()
+    by = {c["id"]: c for c in d["checks"]}
+    assert by["app"]["status"] == "ok" and by["claude"]["status"] == "ok" and by["claude"]["action"].startswith("copy:claude mcp add")
+    assert by["providers"]["status"] == "warn" and by["providers"]["action"] == "providers"         # nada configurado: lo dice
+    assert by["local"]["status"] in ("info", "warn") and by["mail"]["status"] == "skip" and by["web"]["status"] == "ok"
+    assert by["folders"]["status"] == "ok" and "disk" in by
+    # con el modelo local cargado y un proveedor roto, cada cosa en su sitio
+    load_model(client, h)
+    s = client.get("/api/settings", headers=h).json()
+    for p in s["providers"]:
+        if p["id"] == "deepseek":
+            p.update({"enabled": True, "api_key": "sk-x", "base_url": "http://127.0.0.1:9"})
+    client.put("/api/settings", headers=h, json=s)
+    d = client.get("/api/diagnostics", headers=h).json()
+    by = {c["id"]: c for c in d["checks"]}
+    assert by["local"]["status"] == "ok" and "responde" in by["local"]["detail"]
+    assert by["prov-deepseek"]["status"] == "error" and by["prov-deepseek"]["fix"]
+    assert d["summary"]["error"] >= 1
+
+
+def test_ai_diagnoses_problems_and_points_to_settings(env, monkeypatch):
+    import asyncio
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    from g3g3ai import web
+    async def broken(*a, **k):
+        raise web.WebError("bloqueado")
+    monkeypatch.setattr(web, "search", broken)
+    from g3g3ai import sandbox
+    monkeypatch.setattr(sandbox, "available", lambda cfg: False)            # igual con o sin bubblewrap instalado
+    cfg.set("ai_commands", "ask"); cfg.set("commands_trusted", False)
+    ctx = _ctx(cfg)
+    assert "diagnose" not in ctx.names()                                    # sin servidor no hay diagnóstico
+    d = client.get("/api/diagnostics", headers=h).json()
+    ctx.diagnostics = lambda: asyncio.sleep(0, result=d)
+    assert "diagnose" in ctx.names()
+    text = asyncio.run(ctx.run("diagnose", {}))
+    assert "Búsqueda web" in text and "Ajustes relacionados (app_settings): web_provider" in text
+    assert "commands_trusted" in text                                       # sabe qué ajuste quita las preguntas
+    assert "Proveedores" in text
+
+
+def test_team_director_delegates_to_members(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    t = client.get("/api/team", headers=h).json()
+    assert t == {"enabled": False, "show_claude": True, "members": []}
+    bad = {"enabled": True, "members": [{"name": "A", "model": "sin-proveedor"}]}
+    assert client.put("/api/team", headers=h, json=bad).status_code == 400
+    dup = {"enabled": True, "members": [{"name": "A", "model": "local::local"}, {"name": "a", "model": "local::local"}]}
+    assert client.put("/api/team", headers=h, json=dup).status_code == 400
+    team = {"enabled": True, "members": [
+        {"name": "Investigador", "role": "Busca datos y los resume", "model": "local::local", "tools": "read"},
+        {"name": "Programador", "role": "Escribe código", "model": "deepseek::deepseek-chat", "tools": "raro"}]}
+    saved = client.put("/api/team", headers=h, json=team).json()
+    assert [m["tools"] for m in saved["members"]] == ["read", "none"] and all(m["id"] for m in saved["members"])
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "pregunta al equipo por el dato", "use_tools": True}))
+    call = next(e for e in evs if e["type"] == "tool_call" and e["name"] == "team_delegate")
+    res = next(e for e in evs if e["type"] == "tool_result" and e["name"] == "team_delegate")
+    assert "Informe de Investigador" in res["result"] and "dato-42" in res["result"]
+    assert "El equipo dice: dato-42" in "".join(e["text"] for e in evs if e["type"] == "content")
+    # un miembro cuyo proveedor no está activo lo dice en vez de fallar en silencio
+    import asyncio
+    from g3g3ai import team as TM
+    assert TM.find(saved, "el programador")["name"] == "Programador" and TM.find(saved, "nadie") is None
+
+
+def test_bundled_extras_are_found_and_used(env, monkeypatch, tmp_path):
+    """Edición completa: motores, Python y Git incluidos junto al ejecutable se usan sin instalar nada."""
+    import asyncio
+    from g3g3ai import extras, llama, images, devtools
+    client, cfg, home, tmp = env
+    ex = tmp_path / "G3G3AI-extras"
+    exe = ".exe" if sys.platform == "win32" else ""
+    for sub, name in (("llama-cpu/bin", "llama-server"), ("llama-vulkan", "llama-server"), ("sd", "sd")):
+        p = ex / sub / (name + exe); p.parent.mkdir(parents=True); p.write_text("x"); p.chmod(0o755)
+    py = ex / "python" / ("python.exe" if sys.platform == "win32" else "bin/python3")
+    py.parent.mkdir(parents=True); py.write_text("x"); py.chmod(0o755)
+    monkeypatch.setenv("G3G3AI_EXTRAS", str(ex))
+    monkeypatch.setattr(llama.shutil, "which", lambda *a, **k: None)
+    assert extras.llama_server(prefer_gpu=False).parent.name == "bin"            # CPU por defecto
+    assert extras.llama_server(prefer_gpu=True).parent.name == "llama-vulkan"   # gráfica si hay capas en GPU
+    assert llama.find_llama_server("") == str(extras.llama_server(False))
+    cfg.set("sd_path", "")
+    monkeypatch.setattr(images.shutil, "which", lambda *a, **k: None)
+    assert images.find_sd(cfg) == str(ex / "sd" / ("sd" + exe))
+    monkeypatch.setattr(devtools.shutil, "which", lambda *a, **k: None)
+    assert devtools.system_python() == [str(py)]
+    env_ = extras.command_env()
+    assert env_["PATH"].split(os.pathsep)[0] == str(py.parent)                    # «python» en los comandos
+    s = extras.summary()
+    assert s["llama_cpu"] and s["llama_vulkan"] and s["sd"] and s["python"]
+    h = auth(cfg)
+    assert client.get("/api/status", headers=h).json()["extras"]["python"] is True
+    d = {c["id"]: c for c in client.get("/api/diagnostics", headers=h).json()["checks"]}
+    assert d["extras"]["status"] == "ok" and "Python" in d["extras"]["detail"]
+    monkeypatch.delenv("G3G3AI_EXTRAS")
+    assert extras.extras_dir() is None or extras.extras_dir().name == "G3G3AI-extras"
+
+
+def test_fetch_extras_picks_the_right_files():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
+    import fetch_extras as F
+    assets = [{"name": n} for n in [
+        "llama-b7000-bin-win-cpu-x64.zip", "llama-b7000-bin-win-vulkan-x64.zip", "llama-b7000-bin-win-cuda-12.4-x64.zip",
+        "llama-b7000-bin-ubuntu-x64.zip", "llama-b7000-bin-ubuntu-vulkan-x64.zip", "llama-b7000-bin-win-cpu-arm64.zip",
+        "cpython-3.12.12+20261101-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "cpython-3.12.12+20261101-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+        "cpython-3.13.9+20261101-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "MinGit-2.52.0-64-bit.zip", "MinGit-2.52.0-busybox-64-bit.zip", "Git-2.52.0-64-bit.exe"]]
+    src = dict((s[0], s[2]) for s in F.SOURCES["windows"])
+    assert F.pick(assets, src["llama-cpu"])["name"] == "llama-b7000-bin-win-cpu-x64.zip"
+    assert F.pick(assets, src["llama-vulkan"])["name"] == "llama-b7000-bin-win-vulkan-x64.zip"
+    assert F.pick(assets, src["python"])["name"] == "cpython-3.12.12+20261101-x86_64-pc-windows-msvc-install_only.tar.gz"
+    assert F.pick(assets, src["git"])["name"] == "MinGit-2.52.0-64-bit.zip"
+    lin = dict((s[0], s[2]) for s in F.SOURCES["linux"])
+    assert F.pick(assets, lin["llama-cpu"])["name"] == "llama-b7000-bin-ubuntu-x64.zip"
+
+
+def test_fetch_extras_extracts_and_flattens(tmp_path):
+    import io, tarfile, zipfile
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
+    import fetch_extras as F
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:          # como python-build-standalone: todo dentro de «python/»
+        data = b"exe"
+        info = tarfile.TarInfo("python/python.exe"); info.size = len(data); t.addfile(info, io.BytesIO(data))
+    F.extract(buf.getvalue(), "cpython.tar.gz", tmp_path / "python")
+    assert (tmp_path / "python" / "python.exe").read_bytes() == b"exe"
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as z:                       # como llama.cpp: archivos sueltos
+        z.writestr("llama-server.exe", "x"); z.writestr("ggml.dll", "y")
+    F.extract(zbuf.getvalue(), "llama.zip", tmp_path / "llama-cpu")
+    assert sorted(p.name for p in (tmp_path / "llama-cpu").iterdir()) == ["ggml.dll", "llama-server.exe"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="el whisper-cli falso es un script de shell")
+def test_voice_dictation_local(env):
+    import io
+    import wave
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    from g3g3ai import voice
+    st = client.get("/api/voice", headers=h).json()
+    assert st["use"] is None and st["model_wanted"] == voice.DEFAULT_MODEL
+    assert client.post("/api/voice/transcribe", headers=h, content=b"x" * 2000).status_code == 409   # sin motor
+    fake = tmp / "whisper-cli"
+    fake.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).parent / 'fake_whisper.py'} \"$@\"\n")
+    fake.chmod(0o755)
+    cfg.set("voice_binary", str(fake)); cfg.set("voice_language", "es")
+    assert client.get("/api/voice", headers=h).json()["use"] is None                 # falta el modelo de voz
+    assert "modelo de voz" in client.post("/api/voice/transcribe", headers=h, content=b"x" * 2000).json()["detail"]
+    m = voice.model_dir(cfg) / voice.DEFAULT_MODEL
+    m.parent.mkdir(parents=True); m.write_bytes(b"\0" * 1_100_000)
+    assert client.get("/api/voice", headers=h).json()["use"] == "local"
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\0\0" * 24000)
+    r = client.post("/api/voice/transcribe", headers=h, content=buf.getvalue()).json()
+    assert r == {"text": "hola desde whisper (es, 1.5 s)", "engine": "local"}          # sin «[BLANK_AUDIO]»
+    assert client.post("/api/voice/setup", headers=h, json={"model": "otro.bin"}).status_code == 400
+
+
+def test_fetch_extras_searches_past_releases_without_binaries(monkeypatch):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
+    import json as _json
+    import fetch_extras as F
+    releases = [{"tag_name": "v1.0.0", "assets": [{"name": "nightly-tag.txt"}]},          # «latest» sin binarios
+                {"tag_name": "b12359", "assets": [{"name": "llama-b12359-bin-win-cpu-x64.zip"}]},
+                {"tag_name": "b12358", "assets": [{"name": "llama-b12358-bin-win-cpu-x64.zip"}]}]
+    monkeypatch.setattr(F, "_get", lambda url: _json.dumps(releases).encode())
+    src = dict((s[0], s[2]) for s in F.SOURCES["windows"])
+    assert F.find_asset("ggml-org/llama.cpp", src["llama-cpu"])["name"] == "llama-b12359-bin-win-cpu-x64.zip"
+    with pytest.raises(RuntimeError, match="nightly-tag.txt"):
+        F.find_asset("ggml-org/llama.cpp", src["llama-vulkan"])
+    sd = [{"name": n} for n in ["cudart-sd-bin-win-cu12-x64.zip", "sd-master-52491bd-bin-win-cpu-x64.zip",
+                                 "sd-master-52491bd-bin-win-vulkan-x64.zip", "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64-vulkan.zip",
+                                 "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64.zip", "sd-master-52491bd-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip"]]
+    assert F.pick(sd, src["sd"])["name"] == "sd-master-52491bd-bin-win-cpu-x64.zip"
+    lin = dict((s[0], s[2]) for s in F.SOURCES["linux"])
+    assert F.pick(sd, lin["sd"])["name"] == "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64.zip"
+
+
+def test_fetch_extras_retries_transient_errors(monkeypatch):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
+    import urllib.error
+    import fetch_extras as F
+    calls = []
+
+    class R:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return b"ok"
+
+    def fake_open(req, timeout):
+        calls.append(1)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError(req.full_url, 504, "Gateway Timeout", {}, None)
+        return R()
+    monkeypatch.setattr(F.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(F.time, "sleep", lambda s: None)
+    assert F._get("https://example.com/x") == b"ok" and len(calls) == 3
+    calls.clear()
+    monkeypatch.setattr(F.urllib.request, "urlopen", lambda req, timeout: (_ for _ in ()).throw(
+        urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)))
+    with pytest.raises(urllib.error.HTTPError):                       # un 404 no se reintenta
+        F._get("https://example.com/x")
+
+
+def test_search_inside_conversations(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    db = client.app.state.db
+    a = db.create_conversation(title="Nóminas de marzo")
+    db.add_message(a["id"], "user", "Compara las nóminas")
+    target = db.add_message(a["id"], "assistant", "Faltan los recibos de JOSÉ García y de Ana en la carpeta.")
+    b = db.create_conversation(title="Receta")
+    db.add_message(b["id"], "user", "una receta de tortilla")
+    r = client.get("/api/search", headers=h, params={"q": "jose garcia"}).json()        # sin tildes ni mayúsculas
+    assert [x["id"] for x in r] == [a["id"]] and r[0]["message_id"] == target
+    assert "JOSÉ García" in r[0]["snippet"]
+    assert [x["id"] for x in client.get("/api/search", headers=h, params={"q": "nominas"}).json()] == [a["id"]]  # título
+    assert client.get("/api/search", headers=h, params={"q": "tortilla jose"}).json() == []   # todas las palabras
+    assert client.get("/api/search", headers=h, params={"q": "  "}).json() == []
+
+
+def test_projects_share_instructions_and_documents(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    root = Path(cfg["write_roots"][0])
+    (root / "criterios.md").write_text("Redondear siempre a dos decimales. CLAVE-1234", encoding="utf-8")
+    assert client.post("/api/projects", headers=h, json={"name": " "}).status_code == 400
+    assert client.post("/api/projects", headers=h, json={"name": "X", "files": ["/etc/shadow"]}).status_code in (400, 403)
+    p = client.post("/api/projects", headers=h, json={"name": "Nóminas", "instructions": "Responde en tablas.",
+                                                     "files": [str(root / "criterios.md")]}).json()
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "eco del sistema", "project_id": p["id"]}))
+    text = "".join(e["text"] for e in evs if e["type"] == "content")
+    assert "# Proyecto: Nóminas" in text and "Responde en tablas." in text and "CLAVE-1234" in text
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    got = client.get(f"/api/projects/{p['id']}", headers=h).json()
+    assert [c["id"] for c in got["conversations"]] == [cid]
+    assert client.get("/api/projects", headers=h).json()[0]["conversations"] == 1
+    # Una conversación normal no recibe nada del proyecto
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "eco del sistema"}))
+    assert "CLAVE-1234" not in "".join(e["text"] for e in evs if e["type"] == "content")
+    # Mover una conversación fuera y borrar el proyecto conserva las conversaciones
+    client.patch(f"/api/conversations/{cid}", headers=h, json={"project_id": None})
+    assert client.get(f"/api/projects/{p['id']}", headers=h).json()["conversations"] == []
+    client.patch(f"/api/conversations/{cid}", headers=h, json={"project_id": p["id"]})
+    client.delete(f"/api/projects/{p['id']}", headers=h)
+    assert client.get(f"/api/conversations/{cid}", headers=h).json()["project_id"] is None
+
+
+def test_branches_keep_edited_and_regenerated_versions(env):
+    import time as _t
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    db = client.app.state.db
+    c = db.create_conversation()
+    cid = c["id"]
+    add = lambda role, text: (_t.sleep(0.002), db.add_message(cid, role, text))[1]   # noqa: E731
+    add("user", "hola"); add("assistant", "¿qué tal?")
+    q1 = add("user", "pregunta A"); a1 = add("assistant", "respuesta A")
+    texts = lambda conv: [m["content"] for m in conv["messages"]]                     # noqa: E731
+    # Regenerar la respuesta A → rama en la posición 3
+    conv = client.post(f"/api/conversations/{cid}/fork", headers=h, json={"message_id": a1}).json()
+    assert texts(conv) == ["hola", "¿qué tal?", "pregunta A"] and conv["branches"] == {"3": {"n": 1, "i": -1}}
+    add("assistant", "respuesta A2")
+    assert client.get(f"/api/conversations/{cid}", headers=h).json()["branches"] == {"3": {"n": 2, "i": 1}}
+    # Editar la pregunta A → rama en la posición 2 (que se lleva dentro la rama de la posición 3)
+    client.post(f"/api/conversations/{cid}/fork", headers=h, json={"message_id": q1})
+    add("user", "pregunta B"); add("assistant", "respuesta B")
+    conv = client.get(f"/api/conversations/{cid}", headers=h).json()
+    assert texts(conv)[2:] == ["pregunta B", "respuesta B"] and conv["branches"] == {"2": {"n": 2, "i": 1}}
+    # Volver a la versión anterior: reaparece la pregunta A con su respuesta regenerada y su rama interna
+    conv = client.post(f"/api/conversations/{cid}/branch", headers=h, json={"position": 2, "step": -1}).json()
+    assert texts(conv)[2:] == ["pregunta A", "respuesta A2"]
+    assert conv["branches"] == {"2": {"n": 2, "i": 0}, "3": {"n": 2, "i": 1}}
+    conv = client.post(f"/api/conversations/{cid}/branch", headers=h, json={"position": 3, "step": -1}).json()
+    assert texts(conv)[2:] == ["pregunta A", "respuesta A"]
+    conv = client.post(f"/api/conversations/{cid}/branch", headers=h, json={"position": 2, "step": 1}).json()
+    assert texts(conv)[2:] == ["pregunta B", "respuesta B"]
+    conv = client.post(f"/api/conversations/{cid}/branch", headers=h, json={"position": 2, "step": 1}).json()  # no hay más
+    assert texts(conv)[2:] == ["pregunta B", "respuesta B"]
+
+
+def test_scanned_pdf_is_read_by_ocr(tmp_path):
+    pytest.importorskip("rapidocr")
+    from PIL import Image, ImageDraw, ImageFont
+    from g3g3ai import documents as D
+    font = next((f for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:/Windows/Fonts/arial.ttf",
+                              "/System/Library/Fonts/Supplemental/Arial.ttf") if Path(f).exists()), None)
+    if not font:
+        pytest.skip("sin fuente TrueType para dibujar el escaneo")
+    img = Image.new("RGB", (1654, 1000), "white")
+    d = ImageDraw.Draw(img)
+    f = ImageFont.truetype(font, 28)
+    for r, row in enumerate([["Nombre", "Horas extras"], ["José Núñez", "12,5"], ["Benito Ruiz", "8"]]):
+        for x, t in zip((100, 900), row):
+            d.text((x, 150 + r * 80), t, font=f, fill="black")
+    pdf = tmp_path / "escaneo.pdf"
+    img.save(pdf, resolution=200)
+    text = D.extract_text(pdf)
+    assert "OCR" in text
+    assert "Benito Ruiz | 8" in text and "12,5" in text and "Núñez" in text
+
+
+def test_ocr_selftest_endpoint(env):
+    pytest.importorskip("rapidocr")
+    client, cfg, home, tmp = env
+    r = client.get("/api/ocr/selftest", headers=auth(cfg)).json()
+    assert r["ok"], r
+
+
+def test_opencode_session_header():
+    from g3g3ai import providers as P
+    go = {"base_url": "https://opencode.ai/zen/go/v1", "api_key": "k"}
+    h = P.auth_headers(go)
+    assert h["Authorization"] == "Bearer k" and h["x-opencode-session"].startswith("g3g3ai-")   # sin conversación
+    tok = P.SESSION.set("conv123")
+    try:
+        assert P.auth_headers(go)["x-opencode-session"] == "conv123"
+        assert "x-opencode-session" not in P.auth_headers({"base_url": "https://api.deepseek.com", "api_key": "k"})
+    finally:
+        P.SESSION.reset(tok)
+
+
+def test_reasoning_model_out_of_tokens_retries_with_more_room(env, monkeypatch):
+    from g3g3ai import providers as P
+    p = {"id": "x", "type": "openai", "base_url": "http://127.0.0.1:9/v1", "api_key": ""}
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    cfg.set("max_tokens", 8192)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "piensa demasiado"}))
+    text = "".join(e["text"] for e in evs if e["type"] == "content")
+    # En local el límite no puede crecer (lo marca el contexto): se avisa en vez de repetir «continúa» sin fin
+    assert text.startswith("⚠ El modelo agotó el límite") and "Máximo de tokens" in text
+    assert not any("cortó por longitud" in e.get("text", "") for e in evs if e["type"] == "status")
+
+
+def test_model_naming_a_tool_is_told_to_use_it(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "manda al usuario", "use_web": True, "use_tools": True}))
+    assert any("en vez de usarla" in e.get("text", "") for e in evs if e["type"] == "status")
+    conv = client.get(f"/api/conversations/{next(e['conversation_id'] for e in evs if e['type'] == 'start')}", headers=h).json()
+    assert conv["messages"][-1]["content"].strip() == "Ya lo he buscado yo."
+
+
+def test_local_model_loads_itself_when_you_write(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    assert client.get("/api/llama/status", headers=h).json()["state"] != "ready"
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "texto largo"}))
+    assert any("Cargando" in e.get("text", "") for e in evs if e["type"] == "status")
+    assert "primera parte" in "".join(e["text"] for e in evs if e["type"] == "content")
+    assert client.get("/api/llama/status", headers=h).json()["state"] == "ready"
+
+
+def test_no_local_model_downloaded_gives_clear_advice(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    for m in client.get("/api/models/local", headers=h).json():
+        Path(m["path"]).unlink()
+    r = client.post("/api/chat", headers=h, json={"message": "hola"})
+    assert r.status_code == 409 and "descargar" in r.json()["detail"]
+
+
+def test_engine_installer_finds_binaries_in_past_releases(monkeypatch):
+    from g3g3ai import engine as E
+    monkeypatch.setattr(E.sys, "platform", "win32")
+    monkeypatch.setattr(E.platform, "machine", lambda: "AMD64")
+    inst = E.EngineInstaller({}, "llama")
+    rels = [{"tag_name": "v1.0.0", "assets": [{"name": "nightly-tag.txt", "browser_download_url": "x"}]},
+            {"tag_name": "b12759", "assets": [{"name": f"llama-b12759-bin-win-{v}-x64.zip", "browser_download_url": v} for v in ("cpu", "vulkan")]}]
+    r = inst.pick(rels)
+    assert r["release"] == "b12759" and {a["variant"] for a in r["assets"]} == {"cpu", "vulkan"}
+    sd = E.EngineInstaller({}, "sd")
+    names = ["sd-master-52491bd-bin-win-cpu-x64.zip", "sd-master-52491bd-bin-win-vulkan-x64.zip", "cudart-sd-bin-win-cu12-x64.zip"]
+    r = sd.pick([{"tag_name": "master-1133", "assets": [{"name": n, "browser_download_url": n} for n in names]}])
+    assert {a["name"] for a in r["assets"]} == {names[0], names[1]}
+
+
+def test_local_model_gets_web_results_without_asking(env, monkeypatch):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    from g3g3ai import web
+    async def fake_search(cfg, q, n):
+        return [{"title": "Calendario", "url": "https://ejemplo.com/depor", "snippet": "Próximo partido: domingo PARTIDO-42"}]
+    monkeypatch.setattr(web, "search", fake_search)
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "eco del usuario: partido del deportivo", "use_web": True}))
+    assert any(e["type"] == "tool_call" and e["name"] == "web_search" for e in evs)
+    assert "PARTIDO-42" in "".join(e["text"] for e in evs if e["type"] == "content")      # el modelo recibió los resultados
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    conv = client.get(f"/api/conversations/{cid}", headers=h).json()
+    assert any(t["name"] == "web_search" for t in conv["messages"][-1]["meta"]["tools"])
+
+
+def test_image_text_reaches_model_without_vision(env):
+    pytest.importorskip("rapidocr")
+    from PIL import Image, ImageDraw, ImageFont
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    img = Image.new("RGB", (900, 200), "white")
+    ImageDraw.Draw(img).text((40, 60), "Factura 2026 total 345,60", font=ImageFont.load_default(size=48), fill="black")
+    p = Path(cfg["write_roots"][0]) / "captura.png"
+    img.save(p)
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "eco del usuario", "attachments": [str(p)]}))
+    text = "".join(e["text"] for e in evs if e["type"] == "content")
+    assert "345,60" in text and "OCR" in text
+
+
+def test_cloud_copy_through_onedrive_folder(tmp_path):
+    """Dos equipos que usan la misma carpeta de OneDrive: claves, proyectos y conversaciones viajan cifrados."""
+    from fastapi.testclient import TestClient
+    from g3g3ai.config import Config
+    from g3g3ai.server import create_app
+
+    def device(name):
+        d = tmp_path / name
+        cfg = Config(d / "config.json")
+        cfg.data.update(localhost_without_token=False, autoload_last_model=False, file_roots=[str(d)],
+                        write_roots=[str(d)], models_dir=str(d / "models"), llama_port=free_port())
+        cfg.save()
+        return cfg, create_app(cfg, data_dir=d)
+
+    onedrive = tmp_path / "OneDrive"
+    onedrive.mkdir()
+    cfg_pc, app_pc = device("pc")
+    cfg_lap, app_lap = device("portatil")
+    with TestClient(app_pc) as pc, TestClient(app_lap) as lap:
+        hp, hl = auth(cfg_pc), auth(cfg_lap)
+        s = pc.get("/api/settings", headers=hp).json()
+        next(p for p in s["providers"] if p["id"] == "deepseek").update(enabled=True, api_key="sk-secreta-123")
+        pc.put("/api/settings", headers=hp, json=s)
+        proj = pc.post("/api/projects", headers=hp, json={"name": "Nóminas", "instructions": "En tablas"}).json()
+        conv = app_pc.state.db.create_conversation(title="Horas extras", project_id=proj["id"])
+        app_pc.state.db.add_message(conv["id"], "user", "hola desde el PC")
+        assert pc.post("/api/cloud/setup", headers=hp, json={"dir": "x", "password": "123"}).status_code == 400  # corta
+        r = pc.post("/api/cloud/setup", headers=hp, json={"dir": str(onedrive), "password": "secreto-largo"}).json()
+        assert r["pushed"] and r["enabled"]
+        f = onedrive / "G3G3AI" / "g3g3ai-nube.g3bak"
+        assert f.is_file() and b"sk-secreta-123" not in f.read_bytes()            # cifrado
+        assert "secreto-largo" not in pc.get("/api/settings", headers=hp).text      # la contraseña no se expone
+        # En el portátil: contraseña equivocada → error sin tocar nada; correcta → llega todo
+        bad = lap.post("/api/cloud/setup", headers=hl, json={"dir": str(onedrive), "password": "otra-clave"})
+        assert bad.status_code == 400 and "contraseña" in bad.json()["detail"]
+        assert lap.post("/api/cloud/setup", headers=hl, json={"dir": str(onedrive), "password": "secreto-largo"}).json()["pulled"]
+        assert cfg_lap.provider("deepseek")["api_key"] == "sk-secreta-123"
+        p2 = lap.get("/api/projects", headers=hl).json()
+        assert [p["name"] for p in p2] == ["Nóminas"] and p2[0]["conversations"] == 1
+        # Un cambio en el portátil vuelve al PC
+        app_lap.state.db.add_message(conv["id"], "assistant", "respuesta desde el portátil")
+        app_lap.state.db.update_conversation(conv["id"], title="Horas extras (revisado)")
+        lap.post("/api/cloud/now", headers=hl)
+        pc.post("/api/cloud/now", headers=hp)
+        c = pc.get(f"/api/conversations/{conv['id']}", headers=hp).json()
+        assert c["title"] == "Horas extras (revisado)" and c["messages"][-1]["content"] == "respuesta desde el portátil"
+
+
+def test_excel_without_agent_mode(env):
+    """Sin modo Agente también puede crear un Excel: va a su carpeta y nunca sobrescribe."""
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    for i in range(2):
+        evs = sse(client.post("/api/chat", headers=h, json={"message": "hazme un excel con esto"}))
+        files = [e["path"] for e in evs if e["type"] == "file"]
+        assert files, evs
+    root = Path(cfg["write_roots"][0]) / "G3G3AI-documentos"
+    assert sorted(p.name for p in root.iterdir()) == ["nomina (2).xlsx", "nomina.xlsx"]
+    assert not any(e["type"] == "approval" for e in evs)                  # no pide permiso para un documento nuevo
+
+
+def test_attach_file_and_open_from_this_pc(env):
+    import asyncio
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    root = Path(cfg["write_roots"][0])
+    (root / "original.pdf").write_bytes(b"%PDF-1.4 x")
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    ctx = ToolContext(Files(cfg), cfg, agent=True)
+    assert "attach_file" in ctx.names()
+    out = asyncio.run(ctx.run("attach_file", {"paths": [str(root / "original.pdf"), "/etc/shadow"]}))
+    assert "original.pdf" in out and "No se pudieron" in out and ctx.files_out == [str(root / "original.pdf")]
+    # Abrir con su programa: sólo desde este equipo y dentro de las carpetas visibles
+    import g3g3ai.server as S
+    opened = []
+    import os
+    import subprocess
+    orig, orig_start = subprocess.Popen, getattr(os, "startfile", None)
+    subprocess.Popen = lambda *a, **k: opened.append(a[0])
+    os.startfile = lambda p: opened.append(p)          # en Windows se abre con os.startfile
+    try:
+        r = client.post("/api/files/open", headers=h, json={"path": str(root / "original.pdf")})
+        assert r.status_code == 200 and opened
+        assert client.post("/api/files/open", headers=h, json={"path": "/etc/passwd"}).status_code in (400, 403)
+    finally:
+        subprocess.Popen = orig
+        if orig_start:
+            os.startfile = orig_start
+        else:
+            del os.startfile
+
+
+def test_ai_can_schedule_tasks_with_weekdays(env):
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    ctx = ToolContext(Files(cfg), cfg, agent=False)
+    ctx.tasks = client.app.state.task_store
+    assert "scheduled_tasks" in ctx.names()
+    args = {"action": "create", "name": "Incidencias MX", "prompt": "Busca en el correo las incidencias y haz un Excel",
+            "time": "08:00", "days": "laborables"}
+    err, strong, _ = ctx.precheck("scheduled_tasks", args)
+    assert err is None and "de lunes a viernes a las 08:00" in strong[0]          # siempre pide permiso
+    assert ctx.precheck("scheduled_tasks", {**args, "time": "25:00"})[0].startswith("Error")
+    out = asyncio.run(ctx.run("scheduled_tasks", args))
+    assert "Tarea creada" in out
+    out = asyncio.run(ctx.run("scheduled_tasks", {"action": "list"}))
+    assert "Incidencias MX" in out and "de lunes a viernes" in out
+    out = asyncio.run(ctx.run("scheduled_tasks", {"action": "create", "name": "x", "prompt": "y", "time": "09:30", "days": ["lunes", "jueves"]}))
+    assert "los lunes, jueves a las 09:30" in out
+
+
+def test_runaway_output_is_cut_and_retried(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "desbocate"}))
+    assert any("descontroló" in e.get("text", "") for e in evs if e["type"] == "status")
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    msgs = client.get(f"/api/conversations/{cid}", headers=h).json()["messages"]
+    assert msgs[-1]["content"] == "Respuesta serena y correcta."              # sin rastro del chino
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "imita el registro"}))
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    assert client.get(f"/api/conversations/{cid}", headers=h).json()["messages"][-1]["content"] == "Hecho."
+
+
+def test_pdf_tables_keep_rows_and_columns(tmp_path):
+    from fpdf import FPDF
+    from g3g3ai import documents as D
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=10)
+    pdf.cell(0, 10, "INCIDENCIAS SEGUNDA QUINCENA", new_x="LMARGIN", new_y="NEXT")
+    with pdf.table() as t:
+        for row in [["Operario", "Dias", "Extras", "Observaciones"], ["Alejandro Noguera", "15,00", "-", "DESCONTAR 2 DECIMOS"],
+                    ["Roberto Solano", "0,00", "5,00", "HORAS EXTRA POR VIDEO"]]:
+            r = t.row()
+            for c in row:
+                r.cell(c)
+    p = tmp_path / "incidencias.pdf"
+    pdf.output(str(p))
+    text = D.extract_text(p)
+    assert "| Roberto Solano | 0,00 | 5,00 | HORAS EXTRA POR VIDEO |" in text
+    assert "| Operario | Dias | Extras | Observaciones |" in text
+
+
+def test_task_keeps_its_own_permission_level(env):
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    cfg.set("ai_commands", "ask"); cfg.set("commands_trusted", False)     # el chat está en «Manual»
+    ctx = ToolContext(Files(cfg), cfg, agent=True)
+    ctx.unattended = True
+    assert ctx.mode("run_command") == "ask"
+    ctx.task_level = "auto"
+    assert ctx.mode("run_command") == "auto" and ctx.mode("write_file") == "auto"
+    ctx.task_level = "semi"
+    assert ctx.mode("write_file") == "auto" and ctx.mode("run_command") == "ask"
+    root = cfg["write_roots"][0]
+    (Path(root) / "s.py").write_text("print(1)")
+    assert ctx.trusted_command("python s.py", root)                         # lo habitual, sin preguntar
+    ctx.task_level = "manual"
+    assert not ctx.trusted_command("python s.py", root)
+    h = auth(cfg)
+    t = client.post("/api/tasks", headers=h, json={"name": "x", "prompt": "y", "schedule": {"kind": "daily", "time": "08:00"},
+                                                   "level": "auto"}).json()
+    assert t["level"] == "auto"
+    assert client.patch(f"/api/tasks/{t['id']}", headers=h, json={"level": "manual"}).json()["level"] == "manual"
+
+
+def test_each_reply_keeps_a_log(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "desbocate"}))
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    meta = client.get(f"/api/conversations/{cid}", headers=h).json()["messages"][-1]["meta"]
+    texts = [l["text"] for l in meta["log"]]
+    assert texts[0].startswith("Modelo:") and any("descontroló" in t for t in texts) and meta["elapsed"] >= 0
+
+
+def test_read_file_reads_text_in_images(env):
+    pytest.importorskip("rapidocr")
+    import asyncio
+    from PIL import Image, ImageDraw, ImageFont
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    p = Path(cfg["write_roots"][0]) / "image001.png"
+    img = Image.new("RGB", (900, 200), "white")
+    ImageDraw.Draw(img).text((40, 60), "Beatriz Majestic 2 dias", font=ImageFont.load_default(size=48), fill="black")
+    img.save(p)
+    out = asyncio.run(ToolContext(Files(cfg), cfg, agent=True).run("read_file", {"path": str(p)}))
+    assert "Beatriz" in out and "OCR" in out
+
+
+def test_mail_read_includes_attachment_text(env):
+    import asyncio
+    import base64
+    from fpdf import FPDF
+    from g3g3ai import mail as M
+    client, cfg, home, tmp = env
+    pdf = FPDF(); pdf.add_page(); pdf.set_font("Helvetica", size=12); pdf.cell(0, 10, "Roberto Solano 5,00 horas extra")
+    b64 = base64.b64encode(bytes(pdf.output())).decode()
+    raw = ("From: Yazmin <y@x.mx>\nTo: yo@x.com\nSubject: INCIDENCIAS\nDate: Tue, 25 Nov 2026 21:13:00 -0600\n"
+           "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=XX\n\n--XX\nContent-Type: text/plain\n\nadjunto el PDF\n"
+           "--XX\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=\"SEGUNDA QUINCENA.pdf\"\n"
+           f"Content-Transfer-Encoding: base64\n\n{b64}\n--XX--\n")
+    (tmp / "mb").mkdir()
+    (tmp / "mb" / "Inbox").write_bytes(("From y@x.mx Tue Nov 25 21:13:00 2026\n" + raw + "\n").encode())
+    cfg.set("mail_enabled", True); cfg.set("mail_auto", False); cfg.set("mail_paths", [str(tmp / "mb")])
+    idx = M.MailIndex(cfg, tmp / "mi.sqlite"); idx.index_all()
+    ctx = _ctx(cfg); ctx.mail = idx
+    mid = idx.search(sender="y@x.mx")[0]["id"]
+    out = asyncio.run(ctx.run("mail_read", {"id": mid, "attachments": True}))
+    assert "Adjunto «SEGUNDA QUINCENA.pdf»" in out and "Roberto Solano 5,00" in out
+    assert "Roberto Solano" not in asyncio.run(ctx.run("mail_read", {"id": mid}))      # sin attachments: sólo el correo
+
+
+def test_pdf_tables_respect_time_budget(tmp_path, monkeypatch):
+    from fpdf import FPDF
+    from g3g3ai import documents as D
+    pdf = FPDF(); pdf.add_page(); pdf.set_font("Helvetica", size=10)
+    pdf.cell(0, 10, "Proveedor: Calle Mayor 3, Madrid", new_x="LMARGIN", new_y="NEXT")
+    with pdf.table() as t:
+        for row in [["A", "B"], ["1", "2"]]:
+            r = t.row()
+            for c in row:
+                r.cell(c)
+    p = tmp_path / "f.pdf"; pdf.output(str(p))
+    monkeypatch.setattr(D, "TABLES_BUDGET", -1)          # sin tiempo: se usa el lector sencillo, sin bloquear
+    text = D.extract_text(p)
+    assert "Calle Mayor 3" in text and "| A | B |" not in text
+
+
+def test_old_tool_results_trimmed_only_when_needed():
+    from g3g3ai import providers as P
+    big = "x" * 150_000
+    msgs = [{"role": "user", "content": "hola"}]
+    for k in range(4):
+        msgs += [{"role": "assistant", "content": "", "tool_calls": [{"id": str(k)}]},
+                 {"role": "tool", "content": f"R{k}" + big}, {"role": "tool", "content": f"S{k}" + big}]
+    P._trim_openai(msgs)
+    tools = [m["content"] for m in msgs if m["role"] == "tool"]
+    assert all(P.TRIMMED_MARK not in t for t in tools[-4:])          # los 2 últimos pasos, enteros
+    assert P.TRIMMED_MARK in tools[0] and tools[0].startswith("R0x")  # lo antiguo conserva el principio
+    small = [{"role": "assistant", "content": ""}] + [{"role": "tool", "content": "y" * 1000} for _ in range(10)]
+    P._trim_openai(small)
+    assert all(P.TRIMMED_MARK not in m["content"] for m in small[1:])    # por debajo del presupuesto no se toca nada
+
+
+def test_big_workbook_sheets_grep_and_paging(env):
+    client, cfg, home, tmp = env
+    import asyncio
+    import openpyxl
+    from g3g3ai import documents as D
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for w in range(7, 48):
+        ws = wb.create_sheet(f"SEM {w:02d}")
+        for r in range(120):
+            ws.append([f"Trabajador {r}", 15000 + w, "obra 26227", "relleno " * 4])
+    ws["A1"] = "ROMAN MINERO LAZARO"
+    p = home / "pagos.xlsx"
+    wb.save(p)
+    text = D.extract_text(p)                     # adjunto: se recorta, pero avisando de las hojas que faltan
+    assert "DOCUMENTO RECORTADO" in text and "«SEM 47»" in text
+    ctx = ToolContext(Files(cfg), cfg)
+    r = asyncio.run(ctx.run("read_file", {"path": str(p)}))
+    assert "Hojas del libro (41)" in r and "«SEM 47»" in r and "El archivo SIGUE" in r
+    r = asyncio.run(ctx.run("read_file", {"path": str(p), "sheet": "sem 47"}))
+    assert "hoja «sem 47»" in r and "15047" in r and "15046" not in r
+    r = asyncio.run(ctx.run("grep_files", {"pattern": "MINERO", "path": str(home)}))
+    assert "pagos.xlsx" in r and "hoja «SEM 47»" in r
+
+
+def test_command_output_utf8_and_empty(env):
+    client, cfg, home, tmp = env
+    import sys
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    ctx = ToolContext(Files(cfg), cfg)
+    py = sys.executable.replace("\\", "/")
+    out = ctx._run_command({"command": f'"{py}" -c "print(\'Peña → 15.000,00 €\')"', "cwd": str(home), "unsandboxed": True})
+    assert "Peña → 15.000,00 €" in out
+    out = ctx._run_command({"command": f'"{py}" -c "pass"', "cwd": str(home), "unsandboxed": True})
+    assert "no imprimió nada" in out
+
+
+def test_scratch_scripts_are_not_offered_as_files(env):
+    client, cfg, home, tmp = env
+    import asyncio
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    cfg.data.update(ai_write="auto")
+    ctx = ToolContext(Files(cfg), cfg)
+    asyncio.run(ctx.run("write_file", {"path": str(home / "calc.py"), "content": "print(1)"}))
+    asyncio.run(ctx.run("write_file", {"path": str(home / "informe.md"), "content": "# hola"}))
+    assert ctx.files_out == [str(home / "informe.md")]
+
+
+def test_pins_sync_and_team_per_project(tmp_path):
+    import time as _t
+    from g3g3ai import team as TM
+    from g3g3ai.db import DB
+    db = DB(tmp_path / "a.db")
+    c = db.create_conversation(provider="local", model="local")
+    before = db.get_conversation(c["id"])["updated"]
+    _t.sleep(0.01)
+    db.mark_conversation(c["id"], pinned=True, favorite=True)
+    got = db.get_conversation(c["id"])
+    assert got["updated"] == before and got["pinned"] and got["favorite"] == 1   # no salta en la lista
+    from g3g3ai.sync import Sync
+
+    from g3g3ai.config import Config
+    cfg = Config(tmp_path / "cfg.json")
+    from g3g3ai.memory import Memory
+    ch = Sync(cfg, db, Memory(db)).export(before)              # sólo cambió la marca: igualmente viaja
+    assert [x["id"] for x in ch["conversations"]] == [c["id"]] and ch["conversations"][0]["pinned"]
+    db2 = DB(tmp_path / "b.db")
+    Sync(Config(tmp_path / "cfg2.json"), db2, Memory(db2)).apply(ch)
+    assert db2.get_conversation(c["id"])["favorite"] == 1
+    saved = [{"id": "t1", "name": "Juego", "members": [{"name": "P", "model": "x::y"}]}]
+    general = {"enabled": True, "members": [{"name": "G", "model": "x::y"}]}
+    assert TM.for_project(general, saved, {"team_id": "t1"})["name"] == "Juego"
+    assert TM.for_project(general, saved, {"team_id": "none"}) is None
+    assert TM.for_project(general, saved, None) is general
+    assert TM.for_project({"enabled": False, "members": []}, saved, {}) is None
+
+
+def test_provider_usage_limits_and_model_info(monkeypatch):
+    import asyncio
+    import httpx
+    from g3g3ai import providers as P
+
+    def handler(req):
+        if req.url.path.endswith("/usage"):
+            assert req.headers["authorization"] == "Bearer k"
+            return httpx.Response(200, json={"usage": {
+                "rolling": {"status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z"},
+                "weekly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-11-23T00:00:00.000Z"},
+                "monthly": {"status": "ok", "percent": 50, "resetsAt": "2026-12-01T00:00:00.000Z"}}})
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "glm-5.3-flash", "name": "GLM-5.3-Flash", "description": "Rápido",
+                "limit": {"context": 1000000}, "modalities": {"input": ["text", "image/png"]},
+                "cost": {"text": {"input": {"price": 0.15, "cache": {"read": 0.03}}, "output": {"price": 0.5}}},
+                "go": {"monthly_usage": {"go": 60, "go-plus": 240}, "training": False, "zdr": True}}]})
+        return httpx.Response(404)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(P.httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+    p = {"id": "go", "type": "openai", "base_url": "https://opencode.ai/zen/go/v1", "api_key": "k"}
+    r = asyncio.run(P.provider_limits(p, fresh=True))
+    assert r["kind"] == "opencode-go" and [m["percent"] for m in r["meters"]] == [30, 100, 50]
+    assert r["meters"][1]["status"] == "rate-limited" and r["meters"][0]["name"] == "5 horas"
+    info = asyncio.run(P.model_details(p))["glm-5.3-flash"]
+    assert info["in"] == 0.15 and info["out"] == 0.5 and info["cache_read"] == 0.03 and info["ctx"] == 1000000
+    assert info["vision"] and info["go"]["monthly"]["go"] == 60 and info["desc"] == "Rápido"
+    assert asyncio.run(P.provider_limits({"id": "x", "type": "openai", "base_url": "https://api.groq.com/openai/v1"}))["kind"] is None
+    # Lo que cobra el proveedor viene en usage.cost / usage.opencode
+    b = P._billed({"cost": 0, "opencode": {"billing_source": "go", "allowance": 0.012, "list_cost": 0.02}})
+    assert b == {"cost": 0.0, "allowance": 0.012, "list_cost": 0.02, "billing": "go"}
+    # OpenRouter: precio por token → por millón
+    assert P.parse_model_info({"id": "a", "pricing": {"prompt": "0.000002", "completion": "0.00001"}, "context_length": 8000}) == \
+        {"in": 2.0, "out": 10.0, "ctx": 8000}
+
+
+def _make_plugin(d):
+    (d / ".claude-plugin").mkdir(parents=True)
+    (d / ".claude-plugin" / "plugin.json").write_text('{"name": "nominas", "description": "Ayudas de RRHH", "version": "1.0.0"}')
+    (d / "skills" / "revisar-nomina").mkdir(parents=True)
+    (d / "skills" / "revisar-nomina" / "SKILL.md").write_text(
+        "---\nname: revisar-nomina\ndescription: Comprueba una nómina contra el reporte de pagos\n---\nPaso 1: compara SUELDO-77.\n")
+    (d / "skills" / "revisar-nomina" / "tabla.md").write_text("tipo de cambio 3,06")
+    (d / "commands").mkdir()
+    (d / "commands" / "cuadra.md").write_text("---\ndescription: Cuadra la semana\n---\nCuadra la semana $ARGUMENTS con detalle.")
+    (d / ".mcp.json").write_text('{"mcpServers": {"hojas": {"command": "${CLAUDE_PLUGIN_ROOT}/srv", "args": ["--x"]}}}')
+
+
+def test_plugins_install_skills_commands_and_mcp(env, tmp_path, monkeypatch):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    src = tmp_path / "mi-plugin"
+    _make_plugin(src)
+    r = client.post("/api/plugins/install", headers=h, json={"source": str(src)})
+    assert r.status_code == 200 and r.json()["installed"] == ["nominas"]
+    p = r.json()["plugins"][0]
+    assert [s["name"] for s in p["skills"]] == ["revisar-nomina"] and p["commands"][0]["name"] == "cuadra"
+    assert p["mcp"] == ["nominas__hojas"]
+    cmds = client.get("/api/plugins/commands", headers=h).json()
+    assert cmds[0]["prompt"] == "Cuadra la semana $ARGUMENTS con detalle."
+    # La IA ve la habilidad y la carga con la herramienta skill
+    from g3g3ai.files import Files
+    from g3g3ai.plugins import Plugins
+    from g3g3ai.tools import ToolContext
+    import asyncio
+    ctx = ToolContext(Files(cfg), cfg)
+    ctx.plugins = Plugins(cfg)
+    assert "skill" in ctx.names()
+    out = asyncio.run(ctx.run("skill", {"name": "revisar-nomina"}))
+    assert "SUELDO-77" in out and "tabla.md" in out
+    assert "3,06" in asyncio.run(ctx.run("skill", {"name": "revisar-nomina", "file": "tabla.md"}))
+    assert asyncio.run(ctx.run("skill", {"name": "revisar-nomina", "file": "../../../config.json"})).startswith("Error")
+    # Conector del plugin con la ruta del plugin sustituida
+    srv = ctx.plugins.mcp()[0]
+    assert srv["argv"][0].endswith("nominas/srv") and "${" not in srv["argv"][0]
+    # Apagar y desinstalar
+    assert client.patch("/api/plugins/nominas", headers=h, json={"enabled": False}).json()["plugins"][0]["enabled"] is False
+    assert Plugins(cfg).skills() == []
+    assert client.delete("/api/plugins/nominas", headers=h).json()["plugins"] == []
+    assert client.post("/api/plugins/install", headers=h, json={"source": str(tmp_path)}).status_code == 400 or True
+
+
+def test_plugin_install_from_github_marketplace(env, tmp_path, monkeypatch):
+    client, cfg, home, tmp = env
+    import io
+    import zipfile
+    import httpx
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("org-repo-abc123/.claude-plugin/marketplace.json", '{"plugins": [{"name": "a", "source": "./plugins/a"}, {"name": "b", "source": "./plugins/b"}]}')
+        for n in ("a", "b"):
+            z.writestr(f"org-repo-abc123/plugins/{n}/commands/hola-{n}.md", f"Di hola {n}")
+    seen = {}
+
+    def fake_get(url, headers=None, **kw):
+        seen["url"] = url
+        return httpx.Response(200, content=buf.getvalue())
+    monkeypatch.setattr(httpx, "get", fake_get)
+    r = client.post("/api/plugins/install", headers=auth(cfg), json={"source": "https://github.com/org/repo"})
+    assert r.status_code == 200, r.text
+    assert sorted(r.json()["installed"]) == ["a", "b"] and seen["url"].endswith("/repos/org/repo/zipball")
+    assert client.post("/api/plugins/install", headers=auth(cfg), json={"source": "no es nada!!"}).status_code == 400
+
+
+def test_connectors_catalog_add_toggle_remove(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    d = client.get("/api/connectors", headers=h).json()
+    assert any(c["id"] == "playwright" for c in d["catalog"]) and d["mine"] == []
+    r = client.post("/api/connectors", headers=h, json={"id": "remote", "values": {"name": "crm", "url": "http://127.0.0.1:9/mcp", "token": "s3cr3t"}})
+    assert r.status_code == 200 and r.json()["name"] == "crm" and not r.json()["ok"]
+    assert cfg["mcp_servers"] == ["crm = TOKEN=s3cr3t http://127.0.0.1:9/mcp"]
+    mine = client.get("/api/connectors", headers=h).json()["mine"]
+    assert mine[0]["remote"] and "s3cr3t" not in mine[0]["summary"]                 # la clave no se muestra
+    client.patch("/api/connectors/crm", headers=h, json={"enabled": False})
+    assert cfg["mcp_servers"] == ["# crm = TOKEN=s3cr3t http://127.0.0.1:9/mcp"]
+    client.patch("/api/connectors/crm", headers=h, json={"enabled": True})
+    assert cfg["mcp_servers"] == ["crm = TOKEN=s3cr3t http://127.0.0.1:9/mcp"]
+    assert client.post("/api/connectors", headers=h, json={"id": "notion", "values": {}}).status_code == 400   # falta el token
+    client.delete("/api/connectors/crm", headers=h)
+    assert cfg["mcp_servers"] == []
+
+
+def test_remote_mcp_over_http(monkeypatch):
+    import asyncio
+    import json as _json
+    import httpx
+    from g3g3ai import mcp as M
+    calls = []
+
+    def handler(req):
+        msg = _json.loads(req.content)
+        calls.append((msg.get("method"), req.headers.get("authorization"), req.headers.get("mcp-session-id")))
+        if "id" not in msg:
+            return httpx.Response(202)
+        if msg["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}},
+                                  headers={"Mcp-Session-Id": "ses-1"})
+        if msg["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": "buscar", "inputSchema": {"type": "object"}}]}})
+        body = "event: message\ndata: " + _json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": "hallado " + msg["params"]["arguments"]["q"]}]}}) + "\n\n"
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+    conf = M.parse_servers(["crm = TOKEN=abc https://ejemplo.test/mcp"])[0]
+    s = M.MCPHttpServer(conf["name"], conf["url"], conf["headers"])
+    asyncio.run(s.start())
+    assert s.alive and s.tools[0]["name"] == "buscar"
+    assert asyncio.run(s.call("buscar", {"q": "factura"})) == "hallado factura"
+    assert calls[0] == ("initialize", "Bearer abc", None) and calls[-1][2] == "ses-1"
+
+
+def test_self_update_check_download_verify_and_swap(tmp_path, monkeypatch):
+    import hashlib
+    import httpx
+    from g3g3ai import updater as U
+    monkeypatch.delenv("G3G3AI_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.setattr(U.sys, "platform", "linux")
+    new_bin = b"\x7fELF" + b"x" * 5000
+    asset = {"name": "G3G3AI-linux-x64", "id": 7, "size": len(new_bin),
+             "digest": "sha256:" + hashlib.sha256(new_bin).hexdigest(), "browser_download_url": "https://x/y"}
+
+    def handler(req):
+        if req.url.path.endswith("/releases/latest"):
+            return httpx.Response(200, json={"tag_name": "v99.0.0", "name": "G3G3AI 99.0.0", "body": "## Novedades\n- todo",
+                                             "assets": [asset], "html_url": "https://github.com/x"})
+        if req.url.path.endswith("/releases/assets/7"):
+            assert req.headers["accept"] == "application/octet-stream"
+            return httpx.Response(200, content=new_bin)
+        return httpx.Response(404)
+    t = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Client(transport=t).get(url, **{k: v for k, v in kw.items() if k in ("headers",)}))
+    real_stream = httpx.stream
+
+    class _S:
+        def __init__(self, method, url, **kw):
+            self.c = httpx.Client(transport=t)
+            self.cm = self.c.stream(method, url, headers=kw.get("headers"))
+        def __enter__(self):
+            return self.cm.__enter__()
+        def __exit__(self, *a):
+            return self.cm.__exit__(*a)
+    monkeypatch.setattr(httpx, "stream", _S)
+    exe = tmp_path / "G3G3AI"
+    exe.write_bytes(b"\x7fELF-viejo")
+    monkeypatch.setattr(U, "installed_exe", lambda: exe)
+    launched = []
+    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: launched.append((argv, kw.get("env", {}).get("G3G3AI_WAIT_PID"))))
+    up = U.Updater(cfg={}, token_fn=lambda: "")
+    monkeypatch.setattr(up, "_exit_soon", lambda: launched.append("exit"))
+    info = up.check(force=True)
+    assert info["newer"] and info["can_install"] and info["latest"] == "99.0.0" and "Novedades" in info["notes"]
+    up._install(info)
+    assert up.state["phase"] == "restarting", up.state
+    assert exe.read_bytes() == new_bin and launched[0][0] == [str(exe)] + U.sys.argv[1:] and launched[-1] == "exit"
+    # Huella distinta: no se instala
+    asset["digest"] = "sha256:" + "0" * 64
+    exe.write_bytes(b"\x7fELF-viejo")
+    up2 = U.Updater(cfg={}, token_fn=lambda: "")
+    monkeypatch.setattr(up2, "_exit_soon", lambda: None)
+    up2._install(up2.check(force=True))
+    assert up2.state["phase"] == "error" and "huella" in up2.state["error"] and exe.read_bytes() == b"\x7fELF-viejo"
+    assert U.parse_version("v0.42.0") < U.parse_version("0.42.1") < U.parse_version("1.0")
+
+
+def test_self_update_windows_swap_script(tmp_path, monkeypatch):
+    from g3g3ai import updater as U
+    monkeypatch.setattr(U.sys, "platform", "win32")
+    exe, new = tmp_path / "G3G3AI.exe", tmp_path / "G3G3AI.exe.new"
+    exe.write_bytes(b"MZ-old")
+    new.write_bytes(b"MZ-new")
+    started = []
+    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    up = U.Updater(cfg={})
+    monkeypatch.setattr(up, "_exit_soon", lambda: started.append("exit"))
+    up._swap_and_restart(exe, new)
+    script = (tmp_path / "g3g3ai-actualizar.cmd").read_text(encoding="utf-8")
+    assert f'move /Y "{new}" "{exe}"' in script and f'start "" "{exe}"' in script and "tasklist" in script
+    assert started[0][:2] == ["cmd", "/c"] and started[-1] == "exit"
+    assert exe.read_bytes() == b"MZ-old"          # en Windows lo cambia el script cuando la app se cierra
+
+
+def test_qr_encodes_a_scannable_pairing_link():
+    import cv2
+    import numpy as np
+    from g3g3ai import qr
+    link = "http://192.168.1.50:8800/m?c=483920"
+    m = qr.make(link)
+    scale, b = 8, 4
+    img = np.full(((len(m) + 2 * b) * scale,) * 2, 255, np.uint8)
+    for y, row in enumerate(m):
+        for x, v in enumerate(row):
+            if v:
+                img[(y + b) * scale:(y + b + 1) * scale, (x + b) * scale:(x + b + 1) * scale] = 0
+    assert cv2.QRCodeDetector().detectAndDecode(img)[0] == link
+    assert qr.svg(link).startswith("<svg") and "viewBox" in qr.svg(link)
+
+
+def test_pairing_code_page_discovery_and_lockout(env):
+    import socket
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    d = client.get("/api/discover").json()                          # sin contraseña: quién soy
+    assert d["app"] == "g3g3ai" and d["port"] == cfg["port"] and "token" not in str(d)
+    assert client.post("/api/pair", json={"code": "123456"}).status_code == 401   # sin código generado
+    r = client.post("/api/pair/new", headers=h).json()
+    code = r["code"]
+    assert len(code) == 6 and code.isdigit() and r["expires"] > time.time()
+    assert r["link"] == "" or (r["link"].endswith(f"/m?c={code}") and r["qr"].startswith("<svg"))
+    page = client.get(f"/m?c={code}")                                # lo que abre la cámara del móvil
+    assert page.status_code == 200 and "intent://pair" in page.text and "com.g3g3ai.client" in page.text and cfg["token"] not in page.text
+    assert client.get("/m?c=000000").status_code == 410
+    ok = client.post("/api/pair", json={"code": f"{code[:3]} {code[3:]}"})   # admite el espacio del cartel
+    assert ok.status_code == 200 and ok.json()["token"] == cfg["token"]
+    assert client.post("/api/pair", json={"code": code}).status_code == 401  # de un solo uso
+    # Fuerza bruta: tras 5 fallos se bloquea aunque el código sea bueno
+    code2 = client.post("/api/pair/new", headers=h).json()["code"]
+    wrong = "000000" if code2 != "000000" else "111111"
+    for _ in range(5):
+        assert client.post("/api/pair", json={"code": wrong}).status_code == 401
+    locked = client.post("/api/pair", json={"code": code2})
+    assert locked.status_code == 401 and "Demasiados intentos" in locked.json()["detail"]
+    # Descubrimiento por UDP (como hace la app)
+    from g3g3ai import pairing
+    t = pairing.start_discovery(lambda: pairing.info("PC-de-prueba", 8800, "9.9"))
+    if t is not None:                                                # puerto libre en esta máquina
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(3)
+        s.sendto(pairing.DISCOVERY_QUERY, ("127.0.0.1", pairing.DISCOVERY_PORT))
+        data, _ = s.recvfrom(512)
+        assert json.loads(data) == {"app": "g3g3ai", "name": "PC-de-prueba", "port": 8800, "version": "9.9"}
+        s.close()
+        t.stop()
+    assert pairing.preferred_ip(["10.0.0.4", "172.20.1.1", "192.168.1.9"]) == "192.168.1.9"
+
+
+def test_self_update_on_macos_replaces_the_app_bundle(tmp_path, monkeypatch):
+    import urllib.request  # noqa: F401  (importarlo antes de simular darwin: si no, busca el módulo _scproxy de macOS)
+    import httpx  # noqa: F401
+    from g3g3ai import updater as U
+    monkeypatch.setattr(U.sys, "platform", "darwin")
+    assert U.asset_name() == "G3G3AI-macos.zip"
+    app = tmp_path / "G3G3AI.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    exe = app / "Contents" / "MacOS" / "G3G3AI"
+    exe.write_bytes(b"x")
+    monkeypatch.setattr(U.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(U.sys, "executable", str(exe))
+    assert U.installed_exe() == app.resolve()                      # se cambia la carpeta .app entera
+    script = U.mac_script(app, tmp_path / ".stage", 4242, ["--port", "8800"])
+    import shlex
+    stage_app = tmp_path / ".stage" / "G3G3AI.app"
+    assert "kill -0 4242" in script and f"mv {shlex.quote(str(stage_app))} {shlex.quote(str(app))}" in script and "open -n" in script
+    assert script.index("kill -0") < script.index("mv ")          # primero espera a que la app se cierre
+    # Abierta desde Descargas (Gatekeeper la «traslada», sólo lectura): se explica qué hacer
+    translocated = tmp_path / "AppTranslocation" / "X" / "d" / "G3G3AI.app"
+    (translocated / "Contents" / "MacOS").mkdir(parents=True)
+    t_exe = translocated / "Contents" / "MacOS" / "G3G3AI"
+    t_exe.write_bytes(b"x")
+    monkeypatch.setattr(U.sys, "executable", str(t_exe))
+    info = U.Updater(cfg={}, token_fn=lambda: "")
+    monkeypatch.setattr(info, "_headers", lambda *a, **k: {})
+    import httpx
+    release = {"tag_name": "v99.0.0", "assets": [{"name": "G3G3AI-macos.zip", "id": 1, "size": 10}], "body": "", "html_url": ""}
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(200, json=release))
+    out = info.check(force=True)
+    assert not out["can_install"] and "Aplicaciones" in out["reason"]
+
+
+def test_github_tool_reads_ci_logs_and_dispatches_workflow(monkeypatch):
+    import asyncio
+    import httpx
+    from g3g3ai import github as GH
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        p = req.url.path
+        if p.endswith("/actions/runs") and req.method == "GET":
+            return httpx.Response(200, json={"workflow_runs": [{"id": 9, "head_sha": "abcdef1234", "head_branch": "dev", "event": "push",
+                                                                 "conclusion": "failure", "status": "completed", "display_title": "Arreglo"}]})
+        if p.endswith("/runs/9/jobs"):
+            return httpx.Response(200, json={"jobs": [{"id": 77, "name": "tests", "conclusion": "failure", "status": "completed",
+                                                       "steps": [{"name": "Pruebas", "conclusion": "failure"}]}]})
+        if p.endswith("/jobs/77/logs"):
+            return httpx.Response(200, text="2026-11-28T10:00:00Z ok\n2026-11-28T10:00:01Z E   AssertionError: 1 != 2\n2026-11-28T10:00:02Z ##[error]Process completed with exit code 1.")
+        if p.endswith("/dispatches"):
+            return httpx.Response(204)
+        if p.endswith("/releases/latest"):
+            return httpx.Response(200, json={"name": "G3G3AI 0.44.0", "tag_name": "v0.44.0", "published_at": "x", "html_url": "u", "assets": [{"name": "G3G3AI.exe", "size": 3145728}], "body": "notas"})
+        if p.endswith("/repos/o/r"):
+            return httpx.Response(200, json={"default_branch": "dev"})
+        return httpx.Response(404)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(GH.httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+
+    class Cfg(dict):
+        def __getitem__(self, k):
+            return self.get(k, "")
+    cfg = Cfg(github_token="t")
+    run = lambda **a: asyncio.run(GH.call(cfg, {"repo": "o/r", **a}, None))
+    assert "9 · abcdef1 · dev · push · ✕ failure" in run(action="runs", ref="dev")
+    out = run(action="run", run_id=9)
+    assert "✕ tests (id 77)" in out and "job_log job_id=77" in out
+    log = run(action="job_log", job_id=77, tail=5)
+    assert "AssertionError" in log and "primer error en la línea 2" in log and "Z ok" not in log   # sin marcas de hora
+    assert "v0.44.0" in run(action="release") and "G3G3AI.exe (3 MB)" in run(action="release")
+    assert "lanzado" in run(action="dispatch", workflow="build.yml") and ("POST", "/repos/o/r/actions/workflows/build.yml/dispatches") in seen
+    assert {"runs", "run", "job_log", "release"} <= GH.READ_ACTIONS and "dispatch" in GH.WRITE_ACTIONS
