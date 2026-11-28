@@ -130,6 +130,21 @@ APP_FEATURES = (
     "bases de datos…) o remotos por URL, y plugins compatibles con los de Claude Code (habilidades, comandos /, "
     "conectores) instalables desde un repositorio de GitHub.\n"
     "- Chats y Code son apartados separados, cada uno con su lista; las conversaciones se pueden fijar arriba y marcar como favoritas (☆).")
+# Versión corta para modelos locales con contexto pequeño: la lista completa son ~600 tokens, casi una cuarta parte
+# de un contexto de 4096, y bastan para que el modelo resuma la conversación antes de tener nada que resumir.
+APP_FEATURES_SHORT = (
+    "## Qué ofrece G3G3AI (contesta con esto si te preguntan; nunca digas que una función de la lista no existe)\n"
+    "- Tareas programadas («Tareas»; también con scheduled_tasks), permisos Manual/Semi-auto/Auto en el chat, "
+    "proyectos, Code, Equipo de IAs (suggest_team), conectores MCP y plugins.\n"
+    "- Archivos: attach_file para adjuntar los que ya existen, create_document para Word/Excel/PowerPoint/PDF. "
+    "Los PDF escaneados y las imágenes se leen con OCR en el equipo.\n"
+    "- Exportar conversaciones (Markdown/Word/PDF), dictado por voz, Ctrl+K, copia cifrada en OneDrive/Google Drive.")
+
+
+def features_for(cpid: str, n_ctx: int = 0) -> str:
+    """Lista de funciones del prompt de sistema. En un modelo local con poco contexto se usa la corta: la completa
+    son ~600 tokens, y con 4096 de contexto eso es una cuarta parte antes de escribir nada."""
+    return APP_FEATURES_SHORT if (cpid == LOCAL_PROVIDER and 0 < int(n_ctx) < 8192) else APP_FEATURES
 NO_AGENT_NOTE = (
     "## Herramientas del equipo desactivadas\n"
     "El modo Agente está desactivado en este chat: no puedes leer archivos, ejecutar comandos ni ver el hardware del "
@@ -297,9 +312,39 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     app.state.task_store = task_store
 
     # --- Autenticación --------------------------------------------------------------
+    SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+    def is_local_host(host_header: str) -> bool:
+        """¿El Host de la petición es este mismo equipo? Hace falta porque detrás de un túnel o un proxy inverso
+        todas las peticiones llegan desde 127.0.0.1: sin mirar el Host, un túnel se saltaría la contraseña."""
+        h = (host_header or "").strip().lower()
+        if h.startswith("["):  # IPv6 entre corchetes: [::1]:8800
+            h = h[1:].split("]", 1)[0]
+        elif h.count(":") == 1:
+            h = h.rsplit(":", 1)[0]
+        return h in ("127.0.0.1", "::1", "localhost", "") or h == socket.gethostname().lower()
+
+    def cross_site(request: Request) -> bool:
+        """¿La petición la manda una web ajena abierta en el navegador? (CSRF: cualquier página puede hacer un
+        POST a localhost). El navegador añade Origin cuando la petición cambia algo; si no cuadra con el Host,
+        viene de otro sitio. Sec-Fetch-Site lo confirma, y sirve para las peticiones simples (multipart)."""
+        if request.method in SAFE_METHODS:
+            return False
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin:
+            if origin == "null":  # iframe en sandbox o file://
+                return True
+            # Host propio: el de la petición, o el que puso un proxy inverso delante (X-Forwarded-Host).
+            host = (request.headers.get("host") or "").strip().lower()
+            fwd = (request.headers.get("x-forwarded-host") or "").strip().lower()
+            ohost = origin.split("://", 1)[-1].split("/", 1)[0]
+            return ohost not in {h for h in (host, fwd, host.split(":")[0], fwd.split(":")[0]) if h}
+        return (request.headers.get("sec-fetch-site") or "").strip().lower() in ("cross-site", "same-site")
+
     def authorized(request: Request) -> bool:
         client = request.client.host if request.client else ""
-        if cfg["localhost_without_token"] and client in ("127.0.0.1", "::1"):
+        if (cfg["localhost_without_token"] and client in ("127.0.0.1", "::1")
+                and is_local_host(request.headers.get("host", ""))):
             return True
         token = request.cookies.get(COOKIE) or request.query_params.get("token") or ""
         auth = request.headers.get("authorization", "")
@@ -310,6 +355,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     @app.middleware("http")
     async def auth_mw(request: Request, call_next):
         path = request.url.path
+        if (path.startswith("/api/") or path == "/mcp") and cross_site(request):
+            return JSONResponse({"detail": "Petición de otro sitio web: bloqueada"}, status_code=403)
         if ((path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp")
                 and path not in ("/api/login", "/api/sync/exchange", "/api/pair", "/api/discover")):  # sincronización cifrada; emparejar y descubrir sin contraseña
             if not authorized(request):
@@ -390,7 +437,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     # --- Estado / ajustes -------------------------------------------------------------
     @app.get("/api/status")
     async def status(request: Request):
-        is_local = request.client and request.client.host in ("127.0.0.1", "::1")
+        # «local» de verdad: desde el propio equipo Y pedido con un Host local (un túnel llega como 127.0.0.1).
+        is_local = bool(request.client and request.client.host in ("127.0.0.1", "::1")
+                        and is_local_host(request.headers.get("host", "")))
         port = cfg["port"]
         return {
             "version": __version__,
@@ -417,7 +466,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
 
     @app.post("/api/shutdown")
     async def shutdown(request: Request):
-        if not (request.client and request.client.host in ("127.0.0.1", "::1")):
+        if not (request.client and request.client.host in ("127.0.0.1", "::1")
+                and is_local_host(request.headers.get("host", ""))):
             raise HTTPException(403, "Sólo se puede apagar desde el propio equipo")
         stop = getattr(app.state, "request_exit", None)
         if not stop:
@@ -1302,12 +1352,28 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         since = time.time() - days * 86400 if days else None
         return await asyncio.to_thread(costs.summary, db, cfg, since)
 
+    # Base del prompt de sistema de una conversación (sin la parte que depende del modelo). La usan el chat y el
+    # medidor de contexto: si no fuera la misma, el indicador diría menos de lo que de verdad se envía.
+    def compose_system(conv: dict, cpid: str, ctx=None, mem_text: str = "", proj_text: str = "",
+                       skills_text: str = "") -> str:
+        base = conv.get("system") if conv.get("system") is not None else cfg["default_system_prompt"]
+        no_agent = "" if (ctx and ctx.agent) else NO_AGENT_NOTE
+        features = features_for(cpid, int((llama.params or {}).get("ctx") or cfg["llama_ctx"] or 0))
+        return "\n\n".join(x for x in (base, ARTIFACT_NOTE, features, proj_text, mem_text, skills_text,
+                                        ctx.system_hint() if ctx else "", no_agent) if x)
+
     @app.get("/api/conversations/{cid}/context")
-    async def conversation_context(cid: str, provider: str = LOCAL_PROVIDER):
+    async def conversation_context(cid: str, provider: str = LOCAL_PROVIDER, model: str = "", agent: bool = False):
         conv = db.get_conversation(cid)
         if not conv:
             raise HTTPException(404, "Conversación no encontrada")
-        return builder.usage(conv, provider, int(cfg["max_tokens"] or 2048))
+        ctx = ToolContext(files, cfg, None, agent=True, perm_mode="plan") if agent else None
+        if ctx is not None:
+            ctx.profile = profile_for(provider, model or ((llama.status()["model"] or "") if provider == LOCAL_PROVIDER else ""),
+                                      provider == LOCAL_PROVIDER, cfg["agent_profile"] or "auto")
+            ctx.compact_specs = provider == LOCAL_PROVIDER
+        system = compose_system(conv, provider, ctx=ctx)
+        return builder.usage(conv, provider, int(cfg["max_tokens"] or 2048), system)
 
     @app.post("/api/conversations/{cid}/compact")
     async def conversation_compact(cid: str, body: dict):
@@ -1316,14 +1382,15 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         if not conv:
             raise HTTPException(404, "Conversación no encontrada")
         pid, model = body.get("provider") or LOCAL_PROVIDER, body.get("model") or "local"
-        before = builder.usage(conv, pid, int(cfg["max_tokens"] or 2048))["used"]
+        system = compose_system(conv, pid)
+        before = builder.usage(conv, pid, int(cfg["max_tokens"] or 2048), system)["used"]
         try:
-            async for _ in builder.build(conv, pid, model, "", int(cfg["max_tokens"] or 2048), force=True):
+            async for _ in builder.build(conv, pid, model, system, int(cfg["max_tokens"] or 2048), force=True):
                 pass
         except (ProviderError, httpx.HTTPError, RuntimeError) as e:
             raise HTTPException(502, f"No se pudo resumir: {e}")
         conv = db.get_conversation(cid)
-        return {"before": before, **builder.usage(conv, pid, int(cfg["max_tokens"] or 2048))}
+        return {"before": before, **builder.usage(conv, pid, int(cfg["max_tokens"] or 2048), system)}
 
     @app.get("/api/conversations/{cid}/checkpoints")
     async def conversation_checkpoints(cid: str):
@@ -1517,7 +1584,6 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
 
         unattended = bool(body.get("unattended"))
         project = db.get_project(conv["project_id"]) if conv.get("project_id") else None
-        base_system = conv.get("system") if conv.get("system") is not None else cfg["default_system_prompt"]
         opts = {"temperature": body.get("temperature", cfg["temperature"]),
                 "max_tokens": body.get("max_tokens", cfg["max_tokens"])}
 
@@ -1706,7 +1772,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                         skills_text = ("## Habilidades instaladas (plugins)\nCuando la tarea encaje con una de estas habilidades, "
                                        "cárgala primero con la herramienta skill y sigue sus instrucciones:\n"
                                        + "\n".join(f"- {s['name']}: {s['description']}" for s in sk[:60]))
-                    system = "\n\n".join(x for x in (base_system, ARTIFACT_NOTE, APP_FEATURES, proj_text, mem_text, skills_text, ctx.system_hint() if ctx else "", no_agent) if x)
+                    system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text)
                     try:
                         history = []
                         async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048):
@@ -2215,7 +2281,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         """Abre un archivo con su programa (Excel, Word, visor de PDF…) o muestra su carpeta. Sólo desde este mismo
         equipo: desde el móvil no tendría sentido abrir algo en la pantalla del PC."""
         host = request.client.host if request.client else ""
-        if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        if host not in ("127.0.0.1", "::1", "localhost", "testclient") or not is_local_host(
+                request.headers.get("host", "")):
             raise HTTPException(403, "Sólo se puede abrir desde el propio equipo; desde aquí, descárgalo.")
         p = fa(files.resolve, body.get("path"))
         if not p.exists():
