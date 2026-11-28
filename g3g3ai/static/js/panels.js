@@ -1,5 +1,5 @@
 // G3G3AI · Tareas, Equipo, «Comprobar todo», asistente inicial y medidor de contexto.
-// Parte 3/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 3/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Tareas programadas ---------------------------------------------------------------------
 const fmtWhen = (ts) => ts ? new Date(ts * 1000).toLocaleString(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
 async function loadTasks() {

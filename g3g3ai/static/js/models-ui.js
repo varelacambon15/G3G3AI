@@ -1,5 +1,5 @@
 // G3G3AI · Iconos, estado, proveedores, selector de modelos, menús y permisos.
-// Parte 2/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 2/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Iconos (línea, monocromos, como en Claude) ---------------------------------------------------
 const ICON_PATHS = {
   chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12Z"/>',

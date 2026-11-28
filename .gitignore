@@ -6,6 +6,10 @@ venv/
 *.gguf
 *.part
 
-.build-venv/
-dist/
+# Compilados
 build/
+dist/
+.gradle/
+*.apk
+*.exe
+.build-venv/

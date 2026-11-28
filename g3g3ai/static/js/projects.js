@@ -1,5 +1,5 @@
 // G3G3AI · Adjuntos, proyectos e instrucciones por conversación.
-// Parte 5/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 6/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Adjuntos --------------------------------------------------------------------------
 const isImage = (name) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name || "");
 const fileUrl = (path) => "/api/files/download?" + qs({ path, inline: true });

@@ -1,5 +1,5 @@
 // G3G3AI · Utilidades, API, Markdown, archivos en el chat, estado, acceso y navegación.
-// Parte 1/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 1/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 "use strict";
 /* G3G3AI — interfaz web (sin dependencias) */
 
@@ -192,6 +192,10 @@ const S = {
   view: "chat", convId: null, conv: null, providers: [], models: {}, attachments: [],
   streaming: null, status: null, settings: null, filesPath: "", pickerPath: "", system: undefined,
   hubRepoOpen: null,
+  // Motor alternativo del chat en el modo Code (OpenCode): «engine» es el motor activo,
+  // «session»/«meta» la sesión de OpenCode en uso y «perms» las peticiones pendientes.
+  oc: { engine: store.get("engine", "g3g3ai"), session: null, meta: null, messages: [],
+        status: null, perms: [], live: false, panel: false, prevTab: null },
 };
 
 // --- Login ---------------------------------------------------------------------------
@@ -218,6 +222,18 @@ function setView(v, keepConv = false) {
   if (v === "chat" || v === "code") S.code = v === "code";
   else S.code = false;
   document.body.classList.toggle("code-mode", S.code);
+  // El motor solo se elige dentro de Code; fuera de él el chat es siempre el de G3G3AI.
+  if (typeof updateEngineUi === "function") {   // opencode.js se carga después que core.js
+    if (S.code) {
+      S.oc.engine = store.get("engine", "g3g3ai");
+      if (S.oc.engine === "opencode") ensureSession();
+    } else if (S.oc.engine !== "g3g3ai") {
+      S.oc.engine = "g3g3ai";
+      stopOcPoll();
+      renderMessages();   // se vuelve al chat normal de G3G3AI
+    }
+    updateEngineUi();
+  }
   $("#new-chat").lastChild.textContent = S.code ? " Nueva sesión de Code" : " Nueva conversación";
   $("#conv-search").placeholder = S.code ? "Buscar sesiones de Code…" : "Buscar conversaciones…";
   if (!keepConv && (v === "chat" || v === "code") && S.conv && convSpace(S.conv) !== v) openSpaceConv();

@@ -1,5 +1,5 @@
 // G3G3AI · Ajustes, sincronización, proveedores y nube.
-// Parte 7/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 8/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Ajustes ---------------------------------------------------------------------------
 const FIELDS = [
   ["memory_enabled", "🧠 Usar la memoria entre conversaciones", "checkbox"],

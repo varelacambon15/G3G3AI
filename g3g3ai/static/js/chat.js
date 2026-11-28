@@ -1,5 +1,5 @@
 // G3G3AI · Code, conversaciones, mensajes, vista previa, envío, dictado y lectura en voz alta.
-// Parte 4/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 4/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Code: proyecto, cambios, terminal y plan -------------------------------------------------
 const codeState = { tab: "changes", open: new Set(), diffs: {} };
 function enterCode() {
@@ -10,7 +10,7 @@ function enterCode() {
 $$("[data-ctab]").forEach((b) => b.addEventListener("click", () => {
   codeState.tab = b.dataset.ctab;
   $$("[data-ctab]").forEach((x) => x.classList.toggle("active", x === b));
-  ["changes", "term", "plan"].forEach((n) => $("#ctab-" + n).classList.toggle("hidden", n !== codeState.tab));
+  ["changes", "term", "plan", "oc"].forEach((n) => $("#ctab-" + n).classList.toggle("hidden", n !== codeState.tab));
 }));
 $("#code-dir-set").addEventListener("click", async () => {
   const dir = $("#code-dir").value.trim();
@@ -77,6 +77,7 @@ function renderCodePanel(live) {
   const withTodos = (S.conv?.messages || []).filter((m) => m.role === "assistant" && m.meta?.todos);
   const todos = live?.todos?.length ? live.todos : (withTodos.length ? withTodos[withTodos.length - 1].meta.todos : []);
   plan.append(todos.length ? todoCard(todos) : h("p", { class: "muted" }, "Cuando la tarea sea larga, la IA mostrará aquí su plan y lo irá marcando."));
+  if (typeof renderOcPanel === "function") renderOcPanel();   // la pestaña de OpenCode (opencode.js)
 }
 
 // Comandos con «/» en el cuadro de texto
@@ -293,12 +294,17 @@ function newChat() {
   S.openSeq = (S.openSeq || 0) + 1;                     // una apertura pendiente ya no debe pisar la nueva
   S.convId = null; S.conv = null; S.system = undefined; S.projectId = null; store.set(convKey(), null); renderProjectChip();
   renderMessages(); loadConversations(); closeSide(); $("#top-title").textContent = ""; renderQueue();
+  // En el motor OpenCode, «nueva conversación» equivale a una sesión de OpenCode nueva.
+  if (S.code && S.oc.engine === "opencode") { if (S.streaming) renderOcMessages(); else newOcSession(); }
   if (!isMobile()) $("#input").focus();
 }
 $("#new-chat").addEventListener("click", () => { setView(S.code ? "code" : "chat", true); newChat(); });
 
 // --- Mensajes -----------------------------------------------------------------------
 function renderMessages() {
+  // Con el motor OpenCode el chat lo pinta OpenCode: cualquier refresco del chat normal
+  // (p. ej. abrir otra conversación) no debe borrar su contenido.
+  if (S.code && S.oc.engine === "opencode") { renderOcMessages(); return; }
   const box = $("#messages"); box.innerHTML = "";
   const msgs = S.conv?.messages || [];
   if (!msgs.length) {
@@ -1044,6 +1050,10 @@ function showChatError(msg) {
   $("#messages").append(card); card.scrollIntoView({ block: "nearest" });
 }
 async function send(text, attachments, isContinue = false) {
+  if (S.code && S.oc.engine === "opencode") {   // en modo Code con OpenCode, el mensaje va a OpenCode
+    if (attachments.length) toast("OpenCode trabaja en la carpeta del proyecto: los adjuntos no se envían.", 5000);
+    return sendOpenCode(text);
+  }
   $("#chat-error")?.remove();
   const { provider, model } = currentModel();
   const box = $("#messages");

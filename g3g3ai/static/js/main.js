@@ -1,5 +1,5 @@
 // G3G3AI · Arranque y paleta de comandos (Ctrl+K).
-// Parte 8/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 9/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Arranque --------------------------------------------------------------------------
 async function init() {
   if (location.search.includes("token=")) history.replaceState(null, "", "/");

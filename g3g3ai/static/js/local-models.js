@@ -1,5 +1,5 @@
 // G3G3AI · Modelos locales, Ollama, buscador de Hugging Face y explorador de archivos.
-// Parte 6/8 de la interfaz: se cargan en orden y comparten el ámbito global.
+// Parte 7/9 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Modelos -----------------------------------------------------------------------------
 function fitBadge(size) {
   const total = S.status?.memory?.total || 0;
