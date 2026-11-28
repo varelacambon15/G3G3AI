@@ -186,11 +186,97 @@ En el modo 🛠 Agente, la IA tiene dos herramientas:
 - Si el programa necesita librerías de internet (`pip`), **siempre** te lo pregunta.
 - En Linux, `build_exe` crea ejecutables de Linux. Los `.exe` de Windows se crean en el PC con Windows.
 
-### ⭐ Favoritos y modelos ocultos
+### ⭐ Elegir modelo, favoritos y ocultos
 
-- **☆/★** junto al selector marca el modelo actual como favorito. Los favoritos salen arriba, en el grupo «⭐ Favoritos».
-- **⚙ Gestionar modelos…** (al final del selector) abre una ventana con buscador para marcar favoritos y ocultar modelos, uno a uno o todos los de un proveedor (respetando los favoritos). Útil con OpenRouter, que lista cientos.
-- El modelo seleccionado se sigue viendo aunque esté oculto. Favoritos y ocultos se sincronizan entre tus equipos.
+- Pulsa el nombre del modelo junto al botón de enviar, o **Ctrl+Mayús+M**, y escribe para buscar: «glm», «local», «opencode»… Las flechas y Enter eligen el modelo sin tocar el ratón.
+- Arriba salen tus **favoritos** (★) y los **5 últimos** que usaste; después, todos agrupados por proveedor.
+- **Gestionar modelos** abre una ventana para ocultar modelos, uno a uno o todos los de un proveedor (respetando los favoritos). Útil con OpenRouter, que lista cientos. Un modelo oculto sigue apareciendo si lo buscas.
+- Favoritos y ocultos se sincronizan entre tus equipos.
+
+### 🎙 Dictado por voz
+
+Pulsa el micrófono junto a enviar (o **Ctrl+Mayús+Espacio**), habla y vuelve a pulsarlo: el texto aparece en el cuadro, listo para revisar. **Esc** cancela.
+
+- **En local y privado** con whisper.cpp (incluido en la edición completa para Windows). La primera vez, clic derecho en el micrófono → descarga el modelo de voz (recomendado: 190 MB).
+- **En la nube** con Groq (plan gratuito) u OpenAI, si los tienes añadidos.
+- Si no hay ninguno, usa el reconocimiento del navegador (Chrome o Edge).
+
+Idioma y motor, en Ajustes → Modelos locales.
+
+### ⏳ Modelos locales: progreso de lectura
+
+Cuando un modelo local tiene que leer mucho (un documento largo, una conversación larga), verás «Leyendo el contexto… 43 % · ~12 s» en vez de una espera sin señales. La siguiente pregunta reutiliza lo ya leído.
+
+### 📎 Archivos en el chat
+
+- Los archivos que crea la IA (Word, Excel, PowerPoint, PDF) y los que te «pasa» (p. ej. el PDF original de un correo) salen como tarjeta: **Abrir** con su programa y la flecha **▾** con *Mostrar en la carpeta*, *Descargar*, *Copiar ruta* y *Vista previa*.
+- Las rutas que escribe la IA también se pueden pulsar.
+- Pedir «hazme un Excel» funciona siempre, incluso sin modo Agente (se guarda en `G3G3AI-documentos`).
+
+### ⓘ Detalles de cada respuesta
+
+Bajo cada respuesta, **ⓘ** muestra qué hizo la IA y cuándo: modelo, herramientas, reintentos, avisos, errores, tiempo y tokens. «Copiar» lo deja listo para pegarlo si quieres que alguien lo revise.
+
+### 📧 Adjuntos del correo
+
+La IA puede leer lo que dicen los adjuntos de un correo (PDF —también escaneados—, Word, Excel, imágenes con texto) sin guardarlos, y pasártelos al chat como tarjeta para abrirlos o descargarlos.
+
+### 🔐 Permisos desde el chat
+
+Con el Agente activo, el botón junto al cuadro elige: **Manual** (pregunta todo), **Semi-auto** (lo habitual en tus carpetas sin preguntar) o **Auto**.
+
+### 🕒 Tareas programadas
+
+Sección **Tareas** o pidiéndoselo a la IA («cada lunes a las 8 busca las incidencias de México y hazme un Excel»). Se puede elegir la hora, los días de la semana y **qué puede hacer sola** (Manual / Semi-auto / Auto), independientemente de cómo tengas el chat. Si usa un modelo local, lo carga ella sola.
+
+### ☁️ Tus datos en la nube (OneDrive o Google Drive)
+
+Ajustes → Datos y uso → **Tus datos en la nube**: elige tu carpeta de OneDrive o Google Drive y una contraseña. G3G3AI guarda allí (en `G3G3AI/g3g3ai-nube.g3bak`) tus claves API, ajustes, proyectos, recuerdos y, si quieres, conversaciones, **cifrados con tu contraseña**, y los pone al día solo cada pocos minutos. En otro equipo eliges la misma carpeta y contraseña y se junta todo. Microsoft y Google sólo ven un archivo ilegible.
+
+En el **móvil** (chat directo): Ajustes → *Importar desde tu nube* → elige ese archivo en OneDrive/Drive y escribe la contraseña; se descifra en el propio móvil.
+
+### 📲 Android: compartir y avisos
+
+- **Compartir con G3G3AI** desde cualquier app (texto, enlaces, fotos, PDF): se abre tu último equipo (o el chat directo) con lo compartido en el cuadro.
+- Te avisa con una notificación cuando una respuesta termina o la IA necesita tu permiso mientras usas otra app.
+
+### ⌨️ Atajos
+
+- **Ctrl+K**: buscador de todo (conversaciones, mensajes, acciones y ajustes).
+- **Ctrl+Mayús+M**: elegir modelo · **Ctrl+Mayús+Espacio**: dictar.
+- 🔊 bajo cada respuesta la lee en voz alta.
+
+### 🧠 IA local sin complicaciones
+
+- Escribe directamente: si el modelo local no está cargado, se carga solo (el último que usaste).
+- En **Modelos → Recomendados para tu equipo**, «Descargar y usar» baja el modelo adecuado y lo deja listo.
+- Con la búsqueda web activada, los modelos locales reciben los resultados sin tener que pedírselo.
+- Las fotos y capturas se leen con OCR aunque el modelo no vea imágenes.
+- Los ajustes se guardan solos.
+
+### 📁 Proyectos
+
+Agrupa conversaciones con unas **instrucciones** y unos **documentos** (PDF, Word, Excel…) que la IA tiene siempre presentes. «Proyectos» en la barra lateral → Nuevo proyecto → Nueva conversación. Una conversación existente se mueve con el icono de carpeta de la barra lateral.
+
+### 🔎 Buscar dentro de las conversaciones
+
+El buscador de la barra lateral busca también en el texto de los mensajes (sin importar tildes ni mayúsculas) y abre la conversación en el mensaje encontrado, resaltado.
+
+### 🖼 Páginas, gráficos y diagramas al lado
+
+Cuando la IA crea una página web, un SVG o un diagrama (Mermaid), aparece como tarjeta y se abre en un panel junto al chat, funcionando. Si la vuelve a escribir, ‹ 1/2 › cambia entre versiones. Se puede copiar, descargar o abrir en una pestaña.
+
+### ✏️ Editar y regenerar sin perder nada
+
+Editar una pregunta o regenerar una respuesta guarda la versión anterior: las flechas ‹ 1/2 › bajo el mensaje cambian entre versiones.
+
+### 📄 PDF escaneados (OCR)
+
+Los PDF sin texto (escaneados) se leen con OCR en tu propio equipo, sin Internet, conservando las filas de las tablas. Sirve para partes de horas, nóminas o facturas escaneadas, con cualquier modelo.
+
+### 📤 Exportar una conversación
+
+Botón de descarga arriba a la derecha, el icono de cada conversación en la barra lateral, o `/export`. Formatos: **Markdown**, **Word** y **PDF**, y opcionalmente con las herramientas que usó la IA.
 
 ### 💻 Code
 La pestaña **Code** es el chat con el agente activado y un panel de proyecto:
@@ -205,6 +291,40 @@ Con un **token de GitHub** (Ajustes → «Token de GitHub», o la variable `GITH
 - **Escribir** siempre con tu permiso (no se puede marcar «siempre»): crear issues, comentar, cerrar y abrir pull requests.
 - **Git** con `run_command`: crea ramas, commits y `git push` (el push siempre pide confirmación; los push forzados avisan como peligrosos). Usa el remoto `origin` de la carpeta del proyecto.
 Flujo típico: «arregla el issue #12» → lee el issue, crea una rama, edita, ejecuta los tests, hace commit, te pide permiso para el push, abre el PR y comprueba el CI.
+
+### 🛠 Compilar en tu propio PC (sin GitHub Actions)
+Descarga el código (botón **Code → Download ZIP** en GitHub), descomprímelo y haz **doble clic en `packaging\compilar-windows.bat`**. El script instala Python si falta (con winget, solo para tu usuario), prepara un entorno aislado, compila `G3G3AI.exe` y monta la edición completa (`G3G3AI-windows-completo.zip`) en la carpeta `dist`, que se abre al terminar. Tarda unos minutos y necesita internet. Con `-SinCompleta` solo hace el `.exe` ligero.
+
+### 📦 Edición completa (sin instalar nada más)
+Además del `G3G3AI.exe` ligero, cada compilación genera **`G3G3AI-windows-completo.zip`** (y `G3G3AI-linux-x64-completo.tar.gz`): el programa con una carpeta `G3G3AI-extras` al lado que incluye
+- **llama.cpp** en dos versiones (solo procesador y con gráfica/Vulkan): modelos locales sin descargar el motor;
+- **stable-diffusion.cpp**: generar imágenes en local;
+- **Python portátil** con pip: el agente puede ejecutar scripts y crear `.exe` aunque no tengas Python instalado;
+- **Git portátil** (Windows): para trabajar con repositorios.
+Descomprime y abre `G3G3AI.exe`: la app los usa sola (los verás en «Comprobar todo»). Lo instalado por tu cuenta tiene prioridad. Cada programa conserva su licencia (MIT, PSF; GPL en el caso de Git).
+
+### 🚀 Primer arranque y «Comprobar todo»
+- **Asistente inicial:** la primera vez (o desde Ajustes → «Asistente inicial») te guía en cuatro pasos: elegir IA (proveedor en la nube con el catálogo, o modelo en tu equipo con la recomendación para tu hardware), elegir la carpeta de trabajo, activar el correo si tienes Thunderbird y una comprobación final.
+- **Comprobar todo** (Ajustes, arriba): prueba de verdad el modelo local, cada proveedor, la búsqueda web, los servidores MCP, la conexión con Claude Code, las carpetas, los permisos, el correo y el disco, y te dice en claro qué falla, cómo arreglarlo y con un botón que te lleva al sitio.
+
+### ☁ Proveedores
+Ajustes → **Proveedores** → «Añadir»: un catálogo con buscador de más de 20 proveedores listos para usar — **OpenCode Go** y **OpenCode Zen**, OpenRouter, Anthropic (Claude), OpenAI, DeepSeek, Google Gemini, Groq, Cerebras, Mistral, xAI (Grok), Moonshot (Kimi), Z.ai (GLM), Qwen, Together, Fireworks, Hugging Face, NVIDIA NIM, Perplexity, Ollama y LM Studio — más cualquier servidor compatible con OpenAI (otro equipo con G3G3AI, vLLM, LiteLLM…). Eliges uno, pegas la clave (con enlace directo a dónde conseguirla), pulsas **Probar conexión** y **Añadir**. Las claves nunca se devuelven en claro a la interfaz.
+
+### 🤝 Usarla desde Claude Code (subagente)
+G3G3AI es también un **servidor MCP**. Con la app abierta, ejecuta una vez:
+
+```bash
+claude mcp add --transport http g3g3ai http://127.0.0.1:8800/mcp
+```
+(Si desactivaste «Este mismo equipo entra sin contraseña», añade `--header "Authorization: Bearer TU_CONTRASEÑA"`; la orden exacta está en Ajustes → Correo e integraciones.)
+
+Claude verá dos herramientas: **`ask`** (preguntar o encargar una tarea a G3G3AI con el modelo local o el proveedor que quieras, con o sin herramientas) y **`list_models`**. Ejemplos: «pregúntale a g3g3ai con el modelo local si…», «que g3g3ai busque en mi correo lo último de jmoreno». Cada consulta queda como conversación en la app. Las tareas con herramientas van **sin supervisión**: por defecto solo lectura (`mode: edit` permite editar en tus carpetas) y todo lo que pediría permiso se deniega. En Ajustes puedes fijar el **modelo para Claude**.
+
+### 👥 Equipo (director y subagentes)
+En la pestaña **Equipo** ves un organigrama: **G3G3AI dirige** (con el modelo que elijas en el chat) y debajo están sus **miembros**: otros modelos o proveedores con un papel (plantillas: Investigador, Programador, Correo privado, Revisor, Redactor, o uno personalizado). Para cada miembro eliges modelo y si solo responde o también puede **leer** archivos, web y correo (nunca modificar). Con el equipo activo, el director les delega lo que encaje con su papel con `team_delegate` (varias tareas a la vez), revisa sus informes y te responde.
+Arriba aparece **Claude Code** como director externo («al revés»): puede usar G3G3AI como subagente por MCP; pulsando el recuadro tienes la orden para conectarlo.
+
+- **Se diagnostica sola:** pregúntale «¿por qué no funciona la búsqueda web?» o «¿por qué me pregunta tanto?». Ejecuta `diagnose` (lo mismo que «Comprobar todo»), te explica la causa real y te propone el ajuste concreto para que lo confirmes.
 
 ### 🕒 Tareas programadas
 En la pestaña **Tareas** el agente trabaja solo a la hora que elijas (cada día a una hora, cada N minutos o una vez), con el modelo que tengas seleccionado, aunque no haya ninguna ventana abierta (G3G3AI debe estar en marcha en ese equipo). Ejemplo: «cada noche a las 03:00 ejecuta los tests y cuéntame qué falla».
@@ -248,6 +368,9 @@ Según el modelo elegido (o lo que fijes en Ajustes → «Exigencia del agente»
 - **Ayudantes que editan, en paralelo:** `delegate_edit` lanza ayudantes que trabajan en una **copia aislada** del proyecto (pueden editar y ejecutar comandos sin tocar tus archivos) y devuelven una propuesta con su diff; varios a la vez para repartir tareas independientes. `apply_patch` la aplica al proyecto real pidiéndote permiso con el diff, y no pisa archivos que hayan cambiado mientras tanto. Los comandos del ayudante necesitan el aislamiento de Linux; sin él sólo edita.
 - **Escribe mientras trabaja:** pulsa Intro y el mensaje queda en cola; se envía al terminar.
 - **Atajos:** `Esc` detiene · `Mayús+Tab` cambia de modo (Normal → Aceptar ediciones → Plan) · `Ctrl/Cmd+Mayús+O` conversación nueva.
+- **Se configura sola si se lo pides:** «baja la temperatura», «activa la búsqueda en el correo», «deja de preguntarme por los comandos de python». La IA consulta y cambia sus ajustes con `app_settings`, enseñándote el cambio (antes → después) para que lo confirmes. Lo que afecta a la seguridad (permisos, carpetas, correo, MCP) pide confirmación siempre; las claves API y contraseñas nunca las ve ni las toca.
+- **Pide acceso en vez de rendirse:** si necesita una carpeta que no está permitida (Documentos, Descargas…), el agente te lo pide con `request_folder_access` (siempre con tu confirmación; nunca la raíz del disco, tu carpeta personal entera ni carpetas del sistema) y queda guardado en Ajustes.
+- **Adjuntos del correo:** `mail_save_attachments` guarda los adjuntos de los correos que elijas en una carpeta («guarda en Documentos/Javier Moreno los adjuntos que me ha mandado jmoreno estos 10 días»).
 - **Comparar carpetas:** `compare_dirs` compara dos carpetas (solo lectura) y dice qué falta en cada una, qué tiene el mismo nombre pero contenido distinto (compara el contenido, no solo la fecha) y qué se ha movido o renombrado. Ignora `.git`, `node_modules` y similares, más los patrones que le des. Respeta las rutas protegidas. Ejemplo: «compara mis Documentos con la copia del disco externo y dime qué me falta».
 - **Conoce tu equipo:** la herramienta `system_info` le da al agente tu procesador, RAM, gráfica, disco y el modelo local que mejor te encaja, sin pedirte que ejecutes comandos. El agente viene **activado por defecto**; si lo desactivas (⚙ junto al cuadro de texto), el modelo lo sabe y te lo dice en vez de «no puedo».
 - **Correo protegido:** los perfiles de Thunderbird y Outlook están en las rutas protegidas por defecto (también en Windows y macOS). Si algún día quieres que la IA lea tu correo, quítalos de Ajustes → «Rutas protegidas» y añade la carpeta a las visibles.

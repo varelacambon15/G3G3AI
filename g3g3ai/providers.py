@@ -9,8 +9,10 @@
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import re
+import uuid
 from typing import AsyncIterator
 
 import httpx
@@ -122,6 +124,53 @@ def verify_message(ctx) -> str | None:
     return VERIFY_MSG.format(cmd=f"`{hint}`") if hint else None
 
 
+TOOL_TO_USER_MSG = ("No le pidas al usuario que use herramientas ni le expliques cuál usar: tú tienes «{tool}». "
+                    "Llámala ahora con los datos que ya tienes (deduce la búsqueda o el identificador de lo que te ha "
+                    "pedido) y después respóndele con el resultado.")
+
+
+# Sólo cuenta si el modelo le pide al USUARIO usar la herramienta (o le pregunta qué hacer con ella). Hablar de
+# ella («create_document genera el Excel en JSON…») es normal y no debe cortar la respuesta.
+_TOOL_TO_USER = (r"(?:necesitas?|tienes que|hay que|deber[ií]as|puedes|podr[ií]as|usa|usar|utiliza|utilizar|ejecuta|lanza|"
+                 r"llama a|pide(?:me)?|dime qu[eé] (?:quieres que )?(?:busque|lea|haga)[^.\n]{0,40}?(?:usando|con))"
+                 r"\s+(?:la herramienta\s+|el comando\s+)?`?{tool}`?")
+
+
+def tool_left_to_user(text: str, names) -> str | None:
+    """Herramienta que el modelo le dice al usuario que use en vez de llamarla («usa mail_read con el ID…»)."""
+    low = (text or "").lower()
+    for n in names:
+        if len(n) > 4 and "_" in n and n in low and re.search(_TOOL_TO_USER.replace("{tool}", re.escape(n)), low):
+            return n
+    return None
+
+
+# --- Respuestas descontroladas -------------------------------------------------------------------
+# Algunos modelos, a veces, se desbocan: cambian a otro alfabeto (chino…) o repiten lo mismo en bucle. Se corta,
+# se retira lo escrito y se reintenta una vez con un modelo más «sereno»; si vuelve a pasar, se avisa.
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+DEGEN_MSG = ("⚠ El modelo empezó a escribir texto sin sentido y se ha detenido. Repite la pregunta, pídela de otra forma "
+             "o cambia de modelo.")
+
+
+class Degenerate(Exception):
+    pass
+
+
+def degenerate(text: str, cjk_ok: bool = False) -> str | None:
+    """«alfabeto» si se ha ido a otro alfabeto, «bucle» si repite lo mismo una y otra vez, o None."""
+    if not cjk_ok and len(_CJK.findall(text[-300:])) >= 25:
+        return "alfabeto"
+    tt = text[-1200:]
+    for p in range(6, 141):
+        if len(tt) < p * 8:
+            break
+        seg = tt[-p:]
+        if tt.endswith(seg * 8) and seg.strip() and not set(seg) <= set("-=_*.|:# \n\t"):
+            return "bucle"
+    return None
+
+
 def announces_action(text: str) -> bool:
     """¿La respuesta termina anunciando un paso («Ahora leo X…») en vez de preguntar o concluir?"""
     tail = (text or "").strip()[-240:]
@@ -147,26 +196,61 @@ def _merge_reasoning_details(acc: list, items: list) -> None:
                 cur[k] += v
             else:
                 cur[k] = v
-KEEP_TOOL_OUTPUTS = 4          # resultados de herramientas recientes que se envían completos
-TOOL_BUDGET_CHARS = 120_000    # por encima, se recortan los resultados antiguos
-OMITTED = "[Salida anterior omitida para ahorrar contexto; vuelve a ejecutar la herramienta si la necesitas.]"
+KEEP_STEPS = 2                 # los resultados de los 2 últimos pasos se envían siempre completos
+TOOL_BUDGET_CHARS = 400_000    # ~100k tokens de resultados de herramientas antes de recortar los antiguos
+TRIM_TO = 0.6                  # al recortar se baja hasta el 60 %: así se recorta pocas veces (la caché del proveedor se conserva)
+TRIM_HEAD = 800                # lo que se conserva del principio de un resultado recortado
+TRIMMED_MARK = "[… resto recortado para ahorrar contexto"
 
 
-def _trim_openai(msgs: list[dict]) -> None:
-    tool_idx = [i for i, m in enumerate(msgs) if m.get("role") == "tool"]
-    if sum(len(str(m.get("content") or "")) for m in msgs) <= TOOL_BUDGET_CHARS:
+def _trimmed(text: str) -> str:
+    return (text[:TRIM_HEAD].rstrip() + f"\n{TRIMMED_MARK} ({len(text) - TRIM_HEAD} caracteres). Ya lo usaste en un paso "
+            "anterior; si vuelves a necesitar ese detalle, léelo de nuevo (por ejemplo con start_line/max_lines).]")
+
+
+def _trim_results(holders: list[tuple[int, object, object]], budget: int) -> None:
+    """holders: (paso, contenedor, clave) de cada resultado de herramienta, en orden. Recorta los más antiguos
+    (nunca los de los últimos KEEP_STEPS pasos) sólo si los resultados superan el presupuesto."""
+    def size(h):
+        return len(str(h[1][h[2]] or ""))
+    if sum(size(h) for h in holders) <= budget:
         return
-    for i in tool_idx[:-KEEP_TOOL_OUTPUTS]:
-        msgs[i]["content"] = OMITTED
+    last = max((h[0] for h in holders), default=0)
+    total = sum(size(h) for h in holders)
+    for step, box, key in holders:
+        if total <= budget * TRIM_TO or step > last - KEEP_STEPS:
+            break
+        text = box[key]
+        if not isinstance(text, str) or len(text) <= TRIM_HEAD + 200 or TRIMMED_MARK in text:
+            continue
+        box[key] = _trimmed(text)
+        total -= len(text) - len(box[key])
 
 
-def _trim_anthropic(msgs: list[dict]) -> None:
-    if sum(len(json.dumps(m.get("content"), ensure_ascii=False)) for m in msgs) <= TOOL_BUDGET_CHARS:
-        return
-    results = [b for m in msgs if isinstance(m.get("content"), list)
-               for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
-    for b in results[:-KEEP_TOOL_OUTPUTS]:
-        b["content"] = OMITTED
+def _budget(opts: dict | None) -> int:
+    n_ctx = int((opts or {}).get("n_ctx") or 0)
+    return min(TOOL_BUDGET_CHARS, int(n_ctx * 3 * 0.5)) if n_ctx else TOOL_BUDGET_CHARS
+
+
+def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
+    holders, step = [], 0
+    for m in msgs:
+        if m.get("role") == "assistant":
+            step += 1
+        elif m.get("role") == "tool":
+            holders.append((step, m, "content"))
+    _trim_results(holders, budget)
+
+
+def _trim_anthropic(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
+    holders, step = [], 0
+    for m in msgs:
+        if m.get("role") == "assistant":
+            step += 1
+        if isinstance(m.get("content"), list):
+            holders += [(step, blk, "content") for blk in m["content"]
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result" and isinstance(blk.get("content"), str)]
+    _trim_results(holders, budget)
 
 
 def _anthropic_content(content):
@@ -239,6 +323,102 @@ async def _sse(r: httpx.Response) -> AsyncIterator[dict]:
             continue
 
 
+# --- Cabeceras ------------------------------------------------------------------
+# Conversación en curso: OpenCode Go rechaza (400 MissingSessionID) las peticiones sin «x-opencode-session»,
+# un identificador estable por conversación. También las auxiliares (títulos, resúmenes).
+SESSION: contextvars.ContextVar[str] = contextvars.ContextVar("g3g3ai_session", default="")
+_PROCESS_SESSION = "g3g3ai-" + uuid.uuid4().hex
+
+
+def auth_headers(p: dict) -> dict:
+    from . import __version__
+    h = {"User-Agent": f"G3G3AI/{__version__}"}
+    if p.get("api_key"):
+        h["Authorization"] = f"Bearer {p['api_key']}"
+    if "opencode.ai" in (p.get("base_url") or ""):
+        h["x-opencode-session"] = SESSION.get() or _PROCESS_SESSION
+    return h
+
+
+def _billed(u: dict) -> dict:
+    """Lo que el propio proveedor dice que costó (si lo dice): coste cobrado, valor a precio de lista y, en
+    OpenCode Go, cuánto descontó del cupo del plan (en dólares del límite mensual)."""
+    out = {}
+    if isinstance(u.get("cost"), (int, float)):
+        out["cost"] = float(u["cost"])
+    oc = u.get("opencode") if isinstance(u.get("opencode"), dict) else {}
+    if isinstance(oc.get("allowance"), (int, float)):
+        out["allowance"] = float(oc["allowance"])
+    if isinstance(oc.get("list_cost"), (int, float)):
+        out["list_cost"] = float(oc["list_cost"])
+    if oc.get("billing_source"):
+        out["billing"] = str(oc["billing_source"])[:20]
+    return out
+
+
+# --- Saldo y límites del proveedor ------------------------------------------------
+_LIMITS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def limits_kind(p: dict) -> str | None:
+    b = (p.get("base_url") or "").lower()
+    if "opencode.ai" in b and "/go" in b:
+        return "opencode-go"
+    if "openrouter.ai" in b:
+        return "openrouter"
+    if "api.deepseek.com" in b:
+        return "deepseek"
+    return None
+
+
+async def provider_limits(p: dict, fresh: bool = False) -> dict:
+    """Uso del plan o saldo de la cuenta, preguntando al proveedor. {"kind", "meters": [...]} o {"kind", "credits"}."""
+    import time as _time
+    kind = limits_kind(p)
+    if not kind:
+        return {"kind": None}
+    key = f"{p.get('id')}|{p.get('base_url')}"
+    hit = _LIMITS_CACHE.get(key)
+    if hit and not fresh and _time.time() - hit[0] < 60:
+        return hit[1]
+    h = {k: v for k, v in auth_headers(p).items() if k != "x-opencode-session"}
+    async with httpx.AsyncClient(timeout=15) as c:
+        if kind == "opencode-go":
+            base = p["base_url"].rstrip("/")
+            urls = [base + "/usage", "https://opencode.ai/inference/go/v1/usage"]
+            r = None
+            for url in dict.fromkeys(urls):
+                r = await c.get(url, headers=h)
+                if r.status_code != 404:
+                    break
+            if r.status_code in (401, 403):
+                try:
+                    msg = r.json()["error"]["message"]
+                except Exception:  # noqa: BLE001
+                    msg = "La clave no tiene una suscripción de OpenCode Go activa."
+                raise ProviderError(msg)
+            r.raise_for_status()
+            u = (r.json() or {}).get("usage") or {}
+            names = {"rolling": "5 horas", "weekly": "Semana", "monthly": "Mes"}
+            out = {"kind": kind, "meters": [{"id": k, "name": names[k], "percent": int((u.get(k) or {}).get("percent") or 0),
+                                             "status": (u.get(k) or {}).get("status") or "ok",
+                                             "resets_at": (u.get(k) or {}).get("resetsAt")} for k in names if k in u]}
+        elif kind == "openrouter":
+            r = await c.get("https://openrouter.ai/api/v1/key", headers=h)
+            r.raise_for_status()
+            d = (r.json() or {}).get("data") or {}
+            out = {"kind": kind, "credits": {"used": d.get("usage"), "limit": d.get("limit"),
+                                              "remaining": d.get("limit_remaining"), "currency": "USD"}}
+        else:
+            r = await c.get("https://api.deepseek.com/user/balance", headers=h)
+            r.raise_for_status()
+            infos = (r.json() or {}).get("balance_infos") or [{}]
+            b = infos[0]
+            out = {"kind": kind, "credits": {"remaining": float(b.get("total_balance") or 0), "currency": b.get("currency") or "USD"}}
+    _LIMITS_CACHE[key] = (_time.time(), out)
+    return out
+
+
 # --- Listado de modelos ---------------------------------------------------------
 async def list_models(p: dict) -> list[str]:
     async with httpx.AsyncClient(timeout=15) as c:
@@ -246,34 +426,125 @@ async def list_models(p: dict) -> list[str]:
             r = await c.get(p["base_url"].rstrip("/") + "/v1/models", params={"limit": 100},
                             headers={"x-api-key": p.get("api_key", ""), "anthropic-version": "2023-06-01"})
         else:
-            headers = {"Authorization": f"Bearer {p['api_key']}"} if p.get("api_key") else {}
-            r = await c.get(p["base_url"].rstrip("/") + "/models", headers=headers)
+            r = await c.get(p["base_url"].rstrip("/") + "/models", headers=auth_headers(p))
         if r.status_code >= 400:
             raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
         return sorted(m["id"] for m in r.json().get("data", []))
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_model_info(m: dict) -> dict:
+    """Datos útiles de un modelo según lo que publique el proveedor: OpenCode/models.dev (cost, limit, go…),
+    OpenRouter (pricing por token, context_length, description) u otros. Precios en $ por millón de tokens."""
+    info: dict = {}
+    if m.get("name") and m.get("name") != m.get("id"):
+        info["name"] = str(m["name"])[:80]
+    desc = m.get("description")
+    if isinstance(desc, str) and desc.strip():
+        info["desc"] = " ".join(desc.split())[:400]
+    cost = (m.get("cost") or {}).get("text") if isinstance(m.get("cost"), dict) else None
+    if isinstance(cost, dict):                                   # OpenCode / models.dev v2
+        i, o = cost.get("input") or {}, cost.get("output") or {}
+        info["in"], info["out"] = _num(i.get("price")), _num(o.get("price"))
+        if isinstance(i.get("cache"), dict):
+            info["cache_read"] = _num(i["cache"].get("read"))
+        if (m.get("cost") or {}).get("multipliers"):
+            info["peak"] = True
+    elif isinstance(m.get("cost"), dict) and ("input" in m["cost"] or "output" in m["cost"]):   # models.dev v1
+        info["in"], info["out"] = _num(m["cost"].get("input")), _num(m["cost"].get("output"))
+        info["cache_read"] = _num(m["cost"].get("cache_read"))
+    elif isinstance(m.get("pricing"), dict):                     # OpenRouter: $ por token
+        pr = m["pricing"]
+        for k, src in (("in", "prompt"), ("out", "completion"), ("cache_read", "input_cache_read")):
+            v = _num(pr.get(src))
+            if v is not None:
+                info[k] = round(v * 1_000_000, 4)
+    lim = m.get("limit") if isinstance(m.get("limit"), dict) else {}
+    ctx = lim.get("context") or m.get("context_length") or (m.get("top_provider") or {}).get("context_length")
+    if ctx:
+        info["ctx"] = int(ctx)
+    if lim.get("output"):
+        info["out_max"] = int(lim["output"])
+    mods = m.get("modalities") or {}
+    inputs = mods.get("input") if isinstance(mods, dict) else None
+    inputs = inputs or (m.get("architecture") or {}).get("input_modalities") or []
+    if inputs:
+        info["vision"] = any(str(x).startswith("image") for x in inputs)
+        info["pdf"] = any("pdf" in str(x) for x in inputs)
+    caps = m.get("capabilities") or {}
+    if isinstance(caps, dict):
+        if isinstance(caps.get("tools"), dict):
+            info["tools"] = bool(caps["tools"].get("supported"))
+        if isinstance(caps.get("reasoning"), dict):
+            info["reasoning"] = bool(caps["reasoning"].get("supported"))
+    elif isinstance(m.get("supported_parameters"), list):
+        info["tools"] = "tools" in m["supported_parameters"]
+        info["reasoning"] = "reasoning" in m["supported_parameters"]
+    for k in ("release_date", "knowledge"):
+        if m.get(k):
+            info[k] = str(m[k])[:20]
+    if m.get("open_weights") is not None:
+        info["open_weights"] = bool(m["open_weights"])
+    go = m.get("go") if isinstance(m.get("go"), dict) else None
+    if go:                                                       # OpenCode Go: cupo del plan
+        mu = go.get("monthly_usage")
+        info["go"] = {"monthly": mu if isinstance(mu, (dict, int, float)) else None, "training": go.get("training"),
+                      "zdr": go.get("zdr"), "limited_regions": go.get("limited_regions")}
+    return {k: v for k, v in info.items() if v is not None}
+
+
+async def model_details(p: dict) -> dict[str, dict]:
+    """{modelo: datos} con lo que el proveedor publique en su lista de modelos ({} si no publica nada útil)."""
+    if p["type"] == "anthropic":
+        return {}
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.get(p["base_url"].rstrip("/") + "/models", headers=auth_headers(p))
+        if r.status_code >= 400:
+            raise ProviderError(f"HTTP {r.status_code}")
+        out = {}
+        for m in (r.json() or {}).get("data", []) or []:
+            if isinstance(m, dict) and m.get("id"):
+                info = parse_model_info(m)
+                if info:
+                    out[m["id"]] = info
+        return out
 
 
 # --- OpenAI compatible (incluye llama-server local) -----------------------------------
 async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                        ctx: T.ToolContext | None) -> AsyncIterator[dict]:
     url = p["base_url"].rstrip("/") + "/chat/completions"
-    headers = {"Authorization": f"Bearer {p['api_key']}"} if p.get("api_key") else {}
+    headers = auth_headers(p)
     msgs = list(messages)
     local = p["base_url"].startswith(("http://127.0.0.1", "http://localhost"))
     max_tokens = max(int(opts.get("max_tokens") or 0), OPENAI_MIN_TOKENS)
     if local and opts.get("n_ctx"):  # nunca pedir más salida de la que cabe: lo demás es contexto para la conversación
-        max_tokens = max(512, min(int(opts.get("max_tokens") or 2048), int(opts["n_ctx"]) // 2))
-    continuations = nudges = verifies = empties = 0
+        from .context import local_reply_tokens
+        max_tokens = local_reply_tokens(int(opts["n_ctx"]), int(opts.get("max_tokens") or 2048))
+    continuations = nudges = verifies = empties = thinking_retries = degen_retries = 0
+    billing_seen: dict = {}
+    reasoning_seen = False
+    cjk_ok = any(_CJK.search(str(m.get("content") or "")) for m in messages if m.get("role") == "user")
     used_tools = False
+    tail, after_length = "", False   # último carácter mostrado y si el paso anterior se cortó por longitud
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600), trust_env=not local) as c:
         for _ in range(steps_for(ctx)):
-            _trim_openai(msgs)
+            # Un paso nuevo (tras herramientas o un aviso) empieza párrafo; una continuación por longitud, no.
+            sep_pending, after_length = bool(tail) and not after_length, False
+            _trim_openai(msgs, _budget(opts))
             body = {"model": model, "messages": msgs, "stream": True,
                     "temperature": opts.get("temperature"), "max_tokens": max_tokens,
                     "stream_options": {"include_usage": True}}
             body = {k: v for k, v in body.items() if v is not None}
             if local:
                 body["cache_prompt"] = True  # reutiliza el prefijo ya procesado: el turno siguiente no relee todo el prompt
+                body["return_progress"] = True  # llama.cpp informa de cuánto lleva leído del prompt (barra de progreso)
                 if not opts.get("thinking"):
                     body["chat_template_kwargs"] = {"enable_thinking": False}  # Qwen3 y similares: sin «pensar» (más rápido)
             if ctx:
@@ -281,10 +552,21 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
             content, calls, finish, details = "", {}, None, []
             usage_seen = None
             for attempt in range(3):
+                last_check = 0
                 try:
                     async with c.stream("POST", url, json=body, headers=headers) as r:
                         await _raise_for(r)
+                        last_pct = -5          # el 0 % también se muestra: la barra aparece en cuanto empieza a leer
                         async for j in _sse(r):
+                            pp = j.get("prompt_progress")
+                            if pp and local:
+                                todo = int(pp.get("total") or 0) - int(pp.get("cache") or 0)
+                                done = int(pp.get("processed") or 0) - int(pp.get("cache") or 0)
+                                pct = int(100 * done / todo) if todo > 0 else 100
+                                if todo >= 512 and (pct >= last_pct + 5 or pct >= 100):   # sólo si hay mucho que leer
+                                    last_pct = pct
+                                    yield {"type": "progress", "done": max(0, done), "total": todo,
+                                           "ms": pp.get("time_ms")}
                             if j.get("error"):  # error a mitad de la respuesta
                                 e = j["error"]
                                 raise ProviderError(hint_for(str(e.get("message") if isinstance(e, dict) else e)))
@@ -297,6 +579,10 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                                 yield {"type": "stats", "tokens": u.get("completion_tokens"),
                                        "prompt_tokens": u.get("prompt_tokens")}
                             u = j.get("usage") or {}
+                            if u:
+                                billed = _billed(u)
+                                if billed:
+                                    billing_seen.update(billed)
                             tin, tout = u.get("prompt_tokens"), u.get("completion_tokens")
                             if tin is None and j.get("timings"):
                                 tin, tout = j["timings"].get("prompt_n"), j["timings"].get("predicted_n")
@@ -309,10 +595,19 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                             if delta.get("reasoning_details"):
                                 _merge_reasoning_details(details, delta["reasoning_details"])
                             if delta.get("reasoning_content") or delta.get("reasoning"):
+                                reasoning_seen = True
                                 yield {"type": "reasoning", "text": delta.get("reasoning_content") or delta.get("reasoning")}
                             if delta.get("content"):
+                                if sep_pending and not tail.isspace():
+                                    yield {"type": "content", "text": "\n\n"}
+                                sep_pending = False
                                 content += delta["content"]
+                                tail = delta["content"][-1:] or tail
                                 yield {"type": "content", "text": delta["content"]}
+                                if len(content) - last_check >= 120:
+                                    last_check = len(content)
+                                    if degenerate(content, cjk_ok):
+                                        raise Degenerate()
                             for tc in delta.get("tool_calls") or []:
                                 slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
                                 slot["id"] = tc.get("id") or slot["id"]
@@ -320,6 +615,17 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                                 slot["name"] += fn.get("name") or ""
                                 slot["args"] += fn.get("arguments") or ""
                     break
+                except Degenerate:
+                    yield {"type": "retract", "text": content}
+                    content, calls, finish = "", {}, None
+                    if degen_retries < 1:
+                        degen_retries += 1
+                        body["temperature"] = 0.2
+                        body["frequency_penalty"] = 0.4
+                        yield {"type": "status", "text": "↪ La respuesta se descontroló (texto sin sentido); se repite…"}
+                        continue
+                    yield {"type": "content", "text": DEGEN_MSG}
+                    return
                 except (ProviderError, httpx.TransportError) as e:
                     smaller = cap_from_error(str(e), max_tokens) if isinstance(e, ProviderError) else None
                     if smaller and not content and not calls and attempt < 2:
@@ -333,7 +639,8 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                         return
                     raise
             if usage_seen:
-                yield {"type": "usage", "input": usage_seen[0], "output": usage_seen[1]}
+                yield {"type": "usage", "input": usage_seen[0], "output": usage_seen[1], **billing_seen}
+            billing_seen = {}
             if ctx and not calls and content:
                 found, cleaned = extract_text_tool_calls(content, set(ctx.names()))
                 if found:  # el modelo escribió la llamada como texto: se retira del chat y se ejecuta de verdad
@@ -343,15 +650,37 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     content = cleaned
                     calls = {i: {"id": "", "name": n, "args": a} for i, (n, a) in enumerate(found)}
                     finish = "tool_calls"
+            if finish == "length" and not content.strip() and not calls and reasoning_seen:
+                # Un modelo que razona agotó el límite pensando, sin escribir nada: pedir «continúa» lo haría
+                # empezar a pensar otra vez. Se reintenta con más margen.
+                bigger = min(max_tokens * 2, 32768 if not local else max_tokens)
+                if bigger > max_tokens and thinking_retries < 2:
+                    thinking_retries += 1
+                    max_tokens = bigger
+                    yield {"type": "status", "text": f"↪ El modelo gastó el límite pensando; reintento con más margen ({bigger} tokens)…"}
+                    continue
+                yield {"type": "content", "text": "⚠ El modelo agotó el límite de longitud razonando y no llegó a escribir "
+                                                  "la respuesta. Sube «Máximo de tokens por respuesta» en Ajustes, pide algo "
+                                                  "más concreto o usa un modelo sin razonamiento."}
+                return
             if finish == "length" and continuations < MAX_CONTINUATIONS:
                 # Cortada por longitud: las llamadas a medias no sirven; se pide que siga
                 continuations += 1
+                after_length = True
                 yield {"type": "status", "text": "↪ La respuesta se cortó por longitud; continúa automáticamente…"}
                 if content:
                     msgs.append({"role": "assistant", "content": content})
                 msgs.append({"role": "user", "content": CONTINUE_MSG})
                 continue
             if not calls:
+                left = tool_left_to_user(content, ctx.names()) if ctx else None
+                if left and nudges < MAX_NUDGES:
+                    nudges += 1
+                    yield {"type": "status", "text": f"↪ El modelo mencionó «{left}» en vez de usarla; se le pide que la use…"}
+                    yield {"type": "retract", "text": content}
+                    msgs.append({"role": "assistant", "content": content})
+                    msgs.append({"role": "user", "content": TOOL_TO_USER_MSG.format(tool=left)})
+                    continue
                 if ctx and used_tools and nudges < MAX_NUDGES and announces_action(content):
                     nudges += 1
                     yield {"type": "status", "text": "↪ El modelo anunció un paso sin hacerlo; se le pide que continúe…"}
@@ -414,9 +743,11 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
             for m in messages if m["role"] in ("user", "assistant")]
     continuations = nudges = verifies = 0
     used_tools = False
+    tail, after_length = "", False
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600)) as c:
         for _ in range(steps_for(ctx)):
-            _trim_anthropic(msgs)
+            sep_pending, after_length = bool(tail) and not after_length, False
+            _trim_anthropic(msgs, _budget(opts))
             # Los modelos actuales de Claude piensan antes de responder y ese razonamiento cuenta en
             # max_tokens: se deja margen suficiente. Tampoco admiten temperature (devuelven 400).
             body = {"model": model, "messages": msgs, "stream": True,
@@ -445,7 +776,11 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     elif t == "content_block_delta":
                         d, b = j["delta"], blocks.get(j["index"])
                         if d["type"] == "text_delta":
+                            if sep_pending and not tail.isspace():
+                                yield {"type": "content", "text": "\n\n"}
+                            sep_pending = False
                             b["text"] = b.get("text", "") + d["text"]
+                            tail = d["text"][-1:] or tail
                             yield {"type": "content", "text": d["text"]}
                         elif d["type"] == "thinking_delta":
                             yield {"type": "reasoning", "text": d["thinking"]}
@@ -455,13 +790,15 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                         stop_reason = j.get("delta", {}).get("stop_reason")
                         if j.get("usage"):
                             yield {"type": "stats", "tokens": j["usage"].get("output_tokens"), "prompt_tokens": a_in or None}
-                            yield {"type": "usage", "input": a_in, "output": j["usage"].get("output_tokens") or 0}
+                            yield {"type": "usage", "input": a_in, "output": j["usage"].get("output_tokens") or 0,
+                                   **_billed(j["usage"])}
                     elif t == "error":
                         raise ProviderError(j.get("error", {}).get("message", "error"))
             uses = [b for _, b in sorted(blocks.items()) if b.get("type") == "tool_use"]
             text = "".join(b.get("text", "") for _, b in sorted(blocks.items()) if b.get("type") == "text")
             if stop_reason == "max_tokens" and continuations < MAX_CONTINUATIONS:
                 continuations += 1
+                after_length = True
                 yield {"type": "status", "text": "↪ La respuesta se cortó por longitud; continúa automáticamente…"}
                 if text:
                     msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})

@@ -12,3 +12,4 @@ dist/
 .gradle/
 *.apk
 *.exe
+.build-venv/
