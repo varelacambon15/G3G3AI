@@ -65,7 +65,13 @@ def auth(cfg):
 
 
 def sse(resp):
-    return [json.loads(l[5:]) for l in resp.text.split("\n\n") if l.startswith("data:")]
+    # Cada bloque puede llevar «id: N» antes del «data:» (stream reanudable).
+    out = []
+    for block in resp.text.split("\n\n"):
+        data = next((l[5:] for l in block.splitlines() if l.startswith("data:")), None)
+        if data is not None:
+            out.append(json.loads(data))
+    return out
 
 
 def test_auth_required(env):
@@ -3975,3 +3981,89 @@ def test_db_up_to_date_is_not_copied(tmp_path):
     DB(path).conn.close()
     assert not list(tmp_path.glob("g3g3ai.db.bak-*"))
 
+
+
+def test_chat_survives_disconnect_and_resumes(env):
+    """El cliente se va a mitad: la generación termina, se guarda y el stream reenvía lo que falta."""
+    import asyncio
+
+    import httpx
+
+    client, cfg, *_ = env
+    h = auth(cfg)
+    load_model(client, h)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://prueba") as ac:
+            cid, after = None, 0
+            async with ac.stream("POST", "/api/chat", json={"message": "respuesta lenta"}, headers=h) as r:
+                assert r.status_code == 200
+                async for line in r.aiter_lines():
+                    if line.startswith("id:"):
+                        after = int(line[3:].strip())
+                    elif line.startswith("data:"):
+                        ev = json.loads(line[5:])
+                        if ev["type"] == "start":
+                            cid = ev["conversation_id"]
+                        elif ev["type"] == "content":
+                            break       # desconectar a mitad de la respuesta
+            assert cid
+            for _ in range(200):        # la generación sigue aunque el cliente ya se fue
+                convs = (await ac.get("/api/conversations", headers=h)).json()
+                if not next((c for c in convs if c["id"] == cid), {}).get("running", False):
+                    break
+                await asyncio.sleep(0.1)
+            resumed = await ac.get(f"/api/chat/{cid}/stream", params={"after": after}, headers=h)
+            assert resumed.status_code == 200
+            evs = [json.loads(l[5:]) async for l in resumed.aiter_lines() if l.startswith("data:")]
+            assert any(e["type"] == "done" for e in evs)
+            conv = (await ac.get(f"/api/conversations/{cid}", headers=h)).json()
+            assert conv["messages"][-1]["role"] == "assistant"
+            assert "termina bien" in conv["messages"][-1]["content"]
+            assert len([m for m in conv["messages"] if m["role"] == "assistant"]) == 1   # sin duplicar
+            assert (await ac.get(f"/api/chat/{cid}/stream", params={"after": 999999}, headers=h)).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_activity_and_status_net(env):
+    client, cfg, *_ = env
+    h = auth(cfg)
+    net = client.get("/api/status", headers=h).json()["net"]
+    assert set(net) >= {"lan", "tailscale", "macs", "port"}
+    assert isinstance(net["lan"], list) and isinstance(net["tailscale"], list) and isinstance(net["macs"], list)
+    assert all(re.fullmatch(r"[0-9A-F:]{17}", m) for m in net["macs"])
+
+    load_model(client, h)
+    sse(client.post("/api/chat", headers=h, json={"message": "respuesta lenta"}))
+    act = client.get("/api/activity", headers=h).json()
+    assert set(act) == {"now", "running", "items"}
+    assert act["now"] > 0 and isinstance(act["running"], int) and act["running"] == 0
+    assert any(e["type"] == "done" and e["cid"] and e["title"] and e["ts"] <= act["now"] for e in act["items"])
+    assert all(set(e) == {"type", "cid", "title", "text", "ts", "approval_id"} for e in act["items"])
+    assert all(len(e["text"]) <= 140 for e in act["items"])
+    assert client.get("/api/activity", params={"since": act["now"]}, headers=h).json()["items"] == []
+
+
+def test_activity_lists_pending_approvals(env):
+    import threading
+
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    cfg.data.update(ai_commands="ask", agent_workdir=str(home))
+    seen = []
+
+    def approver():
+        from g3g3ai.tools import PENDING
+        for _ in range(150):
+            if PENDING:
+                aid = next(iter(PENDING))
+                seen.append(client.get("/api/activity", headers=h).json())
+                client.post("/api/chat/approve", headers=h, json={"id": aid, "approved": True})
+                return
+            time.sleep(0.05)
+
+    threading.Thread(target=approver).start()
+    sse(client.post("/api/chat", headers=h, json={"message": "ejecuta un comando", "use_tools": True}))
+    assert seen and any(e["type"] == "approval" and e["approval_id"] and "echo hola-g3" in e["text"] for e in seen[0]["items"])

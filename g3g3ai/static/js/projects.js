@@ -19,8 +19,11 @@ async function attachLocalFiles(fileList) {
   const res = await uploadFiles(fileList, await uploadsDir());
   res.forEach((r) => addAttachment(r.path));
 }
-$("#camera-input").addEventListener("change", async (e) => { await attachLocalFiles(e.target.files); e.target.value = ""; });
-$("#camera-btn").addEventListener("click", () => $("#camera-input").click());
+for (const id of ["gallery-input", "camera-input"]) {
+  $("#" + id)?.addEventListener("change", async (e) => { await attachLocalFiles(e.target.files); e.target.value = ""; });
+}
+$("#gallery-btn")?.addEventListener("click", () => $("#gallery-input").click());
+$("#camera-btn")?.addEventListener("click", () => $("#camera-input").click());
 $("#image-btn").addEventListener("click", () => {
   if (!input.value.startsWith("/imagen ")) input.value = "/imagen " + input.value;
   input.focus(); toast("Describe la imagen y pulsa Enviar (o pídeselo a la IA en el chat)", 3000);

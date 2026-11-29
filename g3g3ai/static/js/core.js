@@ -87,7 +87,7 @@ function fileMenu(p, anchor) {
   const r = anchor.getBoundingClientRect();
   menu.style.top = Math.min(innerHeight - menu.offsetHeight - 8, r.bottom + 4) + "px";
   menu.style.left = Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, r.right - menu.offsetWidth)) + "px";
-  setTimeout(() => document.addEventListener("mousedown", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("mousedown", off); } }), 0);
+  setTimeout(() => document.addEventListener("pointerup", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("pointerup", off); } }), 0);
 }
 function fileCard(p) {
   const ext = (String(p).split(".").pop() || "").toUpperCase().slice(0, 4);
@@ -188,6 +188,17 @@ function splitThink(text) {
 }
 
 // --- Estado -----------------------------------------------------------------------------
+// El teclado virtual tapa parte de la pantalla: lo exponemos como --kb para el compositor y menús.
+function syncKeyboard() {
+  const vv = window.visualViewport;
+  const covered = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+  document.documentElement.style.setProperty("--kb", Math.round(covered) + "px");
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncKeyboard);
+  window.visualViewport.addEventListener("scroll", syncKeyboard);
+  syncKeyboard();
+}
 const S = {
   view: "chat", convId: null, conv: null, providers: [], models: {}, attachments: [],
   streaming: null, status: null, settings: null, filesPath: "", pickerPath: "", system: undefined,
@@ -205,7 +216,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 });
 
 // --- Navegación ----------------------------------------------------------------------
-const isMobile = () => matchMedia("(max-width: 860px)").matches;
+const isMobile = () => matchMedia("(max-width: 900px)").matches;
 function closeSide() { document.body.classList.remove("side-open"); }
 // Chats y Code son apartados distintos (como en Claude): cada uno con su lista y su última conversación abierta
 const space = () => (S.code ? "code" : "chat");
@@ -228,6 +239,8 @@ function setView(v, keepConv = false) {
   $("#top-title").textContent = real === "chat" ? (S.conv?.title || (S.code ? "Code" : "")) : { models: "Modelos", team: "Equipo", connectors: "Conectores", tasks: "Tareas", files: "Archivos", settings: "Ajustes", projects: "Proyectos" }[real];
   closeSide();
   if (S.code && !wasCode) enterCode();
+  if (!S.code && typeof closeCodeSheet === "function") closeCodeSheet();
+  if (typeof syncCodeSheetButton === "function") syncCodeSheetButton();
   if (real === "models") refreshModels();
   if (real === "files") loadFiles(S.filesPath);
   if (real === "tasks") loadTasks();

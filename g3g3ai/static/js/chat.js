@@ -7,6 +7,42 @@ function enterCode() {
   if (S.workdir === undefined && !S.conv?.workdir) { const d = store.get("code_dir", ""); if (d) S.workdir = d; }
   renderCodePanel();
 }
+// En móvil (<900 px) el panel de Code se muestra como hoja inferior moviendo el MISMO nodo (sin duplicar lógica).
+function syncCodeSheetButton() {
+  const btn = $("#code-sheet-btn");
+  if (btn) btn.classList.toggle("hidden", !(S.code && matchMedia("(max-width: 900px)").matches));
+}
+function openCodeSheet() {
+  const sheet = $("#code-sheet"), panel = $("#code-panel");
+  if (!sheet || !panel) return;
+  $("#code-sheet-host").append(panel);              // mover el nodo: sus ids y renderCodePanel siguen igual
+  sheet.classList.remove("hidden"); document.body.classList.add("code-sheet-open");
+  renderCodePanel();
+}
+function closeCodeSheet() {
+  const sheet = $("#code-sheet"), panel = $("#code-panel");
+  if (!sheet || !panel) return;
+  $("#view-chat").append(panel);
+  sheet.classList.add("hidden"); document.body.classList.remove("code-sheet-open");
+}
+$("#code-sheet-btn")?.addEventListener("click", openCodeSheet);
+$("#code-sheet-close")?.addEventListener("click", closeCodeSheet);
+{
+  const grab = $(".cs-grab");
+  let dragY = 0;
+  grab?.addEventListener("pointerdown", (e) => { dragY = e.clientY; grab.setPointerCapture?.(e.pointerId); });
+  grab?.addEventListener("pointermove", (e) => {
+    if (!dragY) return;
+    const d = Math.max(0, e.clientY - dragY);
+    $("#code-sheet").style.transform = d ? `translateY(${d}px)` : "";
+  });
+  grab?.addEventListener("pointerup", (e) => {
+    if (dragY && e.clientY - dragY > 90) closeCodeSheet();
+    dragY = 0; $("#code-sheet").style.transform = "";
+  });
+}
+window.addEventListener("resize", syncCodeSheetButton);
+syncCodeSheetButton();
 $$("[data-ctab]").forEach((b) => b.addEventListener("click", () => {
   codeState.tab = b.dataset.ctab;
   $$("[data-ctab]").forEach((x) => x.classList.toggle("active", x === b));
@@ -277,7 +313,11 @@ async function openConversation(id, focusMsg, q) {
   S.workdir = undefined;
   S.projectId = S.conv.project_id || null;
   if (focusMsg) { const k = S.conv.messages.findIndex((m) => String(m.id) === String(focusMsg)); if (k >= 0) S.focusIndex = k; }
-  renderMessages(); renderConvList(); refreshChanges(); refreshContext(); renderProjectChip(); renderQueue();
+  renderMessages(); renderConvList(); refreshChanges(); refreshContext(); renderProjectChip(); loadQueue(id);
+  if (conv.running && !S.streaming) {
+    $$('#messages .msg.assistant [data-streaming]').forEach((x) => x.closest(".msg")?.remove());
+    setTimeout(() => send("", [], false, id), 40);   // la respuesta sigue en el servidor: engancharse
+  }
   if (focusMsg) requestAnimationFrame(() => {      // desde la búsqueda: ir al mensaje y resaltarlo
     const el = $(`#messages .msg[data-id="${focusMsg}"]`); if (!el) return;
     el.scrollIntoView({ block: "center" }); el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 2400);
@@ -292,7 +332,7 @@ function newChat() {
   if (S.live) S.live.isNew = false;
   S.openSeq = (S.openSeq || 0) + 1;                     // una apertura pendiente ya no debe pisar la nueva
   S.convId = null; S.conv = null; S.system = undefined; S.projectId = null; store.set(convKey(), null); renderProjectChip();
-  renderMessages(); loadConversations(); closeSide(); $("#top-title").textContent = ""; renderQueue();
+  renderMessages(); loadConversations(); closeSide(); $("#top-title").textContent = ""; loadQueue();
   if (!isMobile()) $("#input").focus();
 }
 $("#new-chat").addEventListener("click", () => { setView(S.code ? "code" : "chat", true); newChat(); });
@@ -343,6 +383,12 @@ function renderMessages() {
     io.observe(more);
   }
   msgs.slice(from).forEach((m, k) => box.append(messageEl(m, from + k)));
+  const lastMsg = msgs[msgs.length - 1], part = lastMsg?.meta?.streaming;
+  if (part?.text && Date.now() / 1000 - (part.ts || 0) < 600) {
+    const b = h("div", { class: "bubble cursor streaming-partial", "data-streaming": "1" }, md(part.text),
+      h("small", { class: "muted" }, " · en curso…"));
+    box.append(h("div", { class: "msg assistant" }, b));
+  }
   if (S.live && S.streaming && S.live.conv && S.live.conv === S.convId) box.append(S.live.el);
   box.scrollTop = box.scrollHeight;
 }
@@ -696,6 +742,7 @@ function setSending(on) {
   const b = $("#send-btn");
   b.innerHTML = ""; b.append(ico(on ? "stop" : "arrowUp")); b.classList.toggle("stop", on);
   b.title = on ? "Detener" : "Enviar"; b.dataset.state = on ? "sending" : "idle";
+  if (window.G3Native?.setBusy) { try { window.G3Native.setBusy(!!on); } catch { /* navegador */ } }
   if (on && typeof syncSendButton === "function") syncSendButton();
   if (typeof renderQueue === "function" && S.queue) renderQueue();
 }
@@ -782,7 +829,26 @@ function browserDictation() {
   r.onend = () => { VOICE.sr = null; micState(""); };
   r.start();
 }
+window.g3VoiceResult = async (base64Wav) => {
+  try {
+    const bin = atob(String(base64Wav || ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    micState("busy");
+    const fd = new FormData(); fd.append("audio.wav", new Blob([bytes], { type: "audio/wav" }), "audio.wav");
+    const res = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.detail || res.statusText);
+    insertDictation(j.text);
+  } catch (e) { toast(e.message, 7000); }
+  finally { micState(""); }
+};
 async function toggleDictation() {
+  if (window.G3Native?.recordStart) {                  // app Android: http://IP no es contexto seguro
+    if (VOICE.native) { VOICE.native = false; micState("busy"); window.G3Native.recordStop(); }
+    else { VOICE.native = true; micState("rec", "Grabando…"); window.G3Native.recordStart(); }
+    return;
+  }
   if (VOICE.rec) return stopRecording(true);
   if (VOICE.sr) return VOICE.sr.stop();
   if ($("#mic-btn").dataset.state === "busy") return;
@@ -826,6 +892,13 @@ async function voiceSetupDialog(st) {
   }
   document.body.append(dlg); dlg.showModal();
 }
+let micLongPress = null;
+$("#mic-btn").addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "touch") return;
+  micLongPress = setTimeout(() => { micLongPress = null; voiceSetupDialog(); }, 600);
+});
+$("#mic-btn").addEventListener("pointerup", () => { if (micLongPress) { clearTimeout(micLongPress); micLongPress = null; } });
+$("#mic-btn").addEventListener("pointercancel", () => { if (micLongPress) { clearTimeout(micLongPress); micLongPress = null; } });
 $("#mic-btn").addEventListener("click", toggleDictation);
 $("#mic-btn").addEventListener("contextmenu", (e) => { e.preventDefault(); voiceSetupDialog(); });   // clic derecho: configurar
 document.addEventListener("keydown", (e) => {
@@ -842,7 +915,7 @@ input.addEventListener("keydown", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && S.streaming && !document.querySelector("dialog[open]")) {
-    S.stopped = true; S.streaming.abort(); toast(queueFor().length ? "Detenido. Lo que está en cola espera a que lo envíes" : "Detenido");
+    S.stopped = true; stopActive(); toast(queueFor().length ? "Detenido. Lo que está en cola espera a que lo envíes" : "Detenido");
   }
   if (e.key === "Tab" && e.shiftKey && document.activeElement === input) {  // Mayús+Tab: cambia el modo de permisos
     e.preventDefault();
@@ -855,7 +928,7 @@ document.addEventListener("keydown", (e) => {
 $("#send-btn").addEventListener("click", () => {
   if (S.streaming) {
     if (input.value.trim() || S.attachments.length) { enqueueComposer(); return; }   // hay algo escrito: a la cola
-    S.stopped = true; S.streaming.abort(); return;
+    S.stopped = true; stopActive(); return;
   }
   const text = input.value.trim();
   if (!text && !S.attachments.length) return;
@@ -876,7 +949,19 @@ function dispatchMessage(text, att) {
 // --- Cola de mensajes (como en Claude Code) ------------------------------------------------------
 // Mientras la IA responde puedes seguir escribiendo: cada mensaje queda en la cola, a la vista, y se envía
 // solo al terminar. «Enviar ahora» corta la respuesta en curso y lo manda ya; también se puede editar o quitar.
+// La cola se guarda por conversación: si se cierra el móvil, lo escrito no se pierde.
+const queueKey = (cid) => "queue:" + (cid || "_new");
+function saveQueue() {
+  for (const cid of [...new Set([null, ...S.queue.map(qConv)])]) {
+    store.set(queueKey(cid), queueFor(cid));
+  }
+}
+function loadQueue() {
+  const saved = store.get(queueKey(S.convId), []);
+  S.queue = Array.isArray(saved) ? saved.filter((q) => q && typeof q.text === "string") : [];
+}
 S.queue = [];
+loadQueue();
 const qConv = (q) => q.conv || q.live?.conv || null;
 function queueFor(cid = S.convId) { return S.queue.filter((q) => qConv(q) === (cid || null) || (!qConv(q) && q.live && q.live === S.live && !cid)); }
 function enqueueComposer() {
@@ -884,7 +969,7 @@ function enqueueComposer() {
   if (!text && !att.length) return;
   S.queue.push({ id: Math.random().toString(36).slice(2), text, att, conv: S.convId || null, live: S.live });
   input.value = ""; input.style.height = "auto"; S.attachments = []; renderAttachments();
-  renderQueue(); syncSendButton();
+  saveQueue(); renderQueue(); syncSendButton();
 }
 function renderQueue() {
   const box = $("#queue"), items = queueFor();
@@ -897,17 +982,17 @@ function renderQueue() {
       h("button", { class: "ghost small q-now", title: S.streaming ? "Detener la respuesta actual y enviar este mensaje ya" : "Enviar este mensaje",
         onclick: () => sendQueuedNow(q.id) }, ico("arrowUp"), S.streaming ? "Enviar ahora" : "Enviar"),
       h("button", { class: "icon-btn", title: "Editar (vuelve al cuadro de texto)", "aria-label": "Editar", onclick: () => {
-        S.queue = S.queue.filter((x) => x !== q);
+        S.queue = S.queue.filter((x) => x !== q); saveQueue();
         input.value = q.text + (input.value ? "\n" + input.value : ""); input.dispatchEvent(new Event("input")); input.focus();
         for (const p of q.att) addAttachment(p);
         renderQueue(); syncSendButton();
       } }, ico("pencil")),
-      h("button", { class: "icon-btn", title: "Quitar de la cola", "aria-label": "Quitar de la cola", onclick: () => { S.queue = S.queue.filter((x) => x !== q); renderQueue(); } }, ico("x"))))));
+      h("button", { class: "icon-btn", title: "Quitar de la cola", "aria-label": "Quitar de la cola", onclick: () => { S.queue = S.queue.filter((x) => x !== q); saveQueue(); renderQueue(); } }, ico("x"))))));
 }
 function sendQueuedNow(id) {
   const q = S.queue.find((x) => x.id === id); if (!q) return;
-  S.queue = [q, ...S.queue.filter((x) => x !== q)];            // pasa la primera
-  if (S.streaming) { S.sendNow = true; S.streaming.abort(); }  // al cortarse, el final de send() la manda
+  S.queue = [q, ...S.queue.filter((x) => x !== q)]; saveQueue();  // pasa la primera
+  if (S.streaming) { S.sendNow = true; stopActive(); }  // al cortarse, el final de send() la manda
   else { S.queue.shift(); renderQueue(); dispatchMessage(q.text, q.att); }
 }
 // Al acabar una respuesta: si no la paraste tú, se envía lo siguiente de la cola de esa conversación
@@ -916,7 +1001,7 @@ function nextFromQueue(conv) {
   renderQueue();
   if (stopped || S.streaming || S.convId !== conv) return;
   const q = queueFor(conv)[0]; if (!q) return;
-  S.queue = S.queue.filter((x) => x !== q); renderQueue();
+  S.queue = S.queue.filter((x) => x !== q); saveQueue(); renderQueue();
   setTimeout(() => dispatchMessage(q.text, q.att), 150);
 }
 // El botón: ■ para detener; ↑ si hay algo escrito (se pone en cola)
@@ -1043,12 +1128,76 @@ function showChatError(msg) {
       h("button", { class: "ghost small", onclick: () => { card.remove(); openDiagnostics(); } }, "Diagnosticar")));
   $("#messages").append(card); card.scrollIntoView({ block: "nearest" });
 }
-async function send(text, attachments, isContinue = false) {
+// --- Stream resistente a cortes de red --------------------------------------------------------------
+// La generación vive en el servidor; aquí sólo leemos eventos con su id y, si se corta la conexión,
+// volvemos a enganchar desde el último id. La burbuja sigue ahí y las aprobaciones se vuelven a mostrar.
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+function waitVisible() {
+  if (!document.hidden) return Promise.resolve();
+  return new Promise((resolve) => {
+    const off = () => { document.removeEventListener("visibilitychange", off); resolve(); };
+    document.addEventListener("visibilitychange", off);
+  });
+}
+async function pumpStream(response, st) {
+  const reader = response.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+      if (chunk.startsWith(":")) continue;                     // latido
+      let id = null, data = null;
+      for (const line of chunk.split("\n")) {
+        if (line.startsWith("id:")) id = Number(line.slice(3).trim()) || id;
+        else if (line.startsWith("data:")) data = line.slice(5);
+      }
+      if (data == null) continue;
+      if (id != null) st.lastId = id;
+      st.last = Date.now();
+      st.event(JSON.parse(data));
+    }
+  }
+}
+async function followStream(response, cid, st, ctrl) {
+  let res = response, delay = 1000;
+  for (;;) {
+    await pumpStream(res, st);
+    if (st.gotDone || st.stopped || ctrl.signal.aborted) return;
+    if (!cid) return;
+    st.reconnecting(true);
+    await waitVisible();                                       // en segundo plano no gastamos reintentos
+    await sleepMs(delay);
+    delay = Math.min(delay * 2, 60000);                        // 1, 2, 4, 8, 16, 32, 60 s…
+    if (ctrl.signal.aborted) return;
+    let r;
+    try {
+      r = await fetch(`/api/chat/${encodeURIComponent(cid)}/stream?after=${st.lastId}`, { signal: ctrl.signal });
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      continue;
+    }
+    if (r.status === 204) { st.reconnecting(false); return; }   // ya no hay ejecución/reciente
+    if (!r.ok) continue;
+    res = r;
+  }
+}
+// Parar es la única forma de cancelar la generación: desconectar el stream nunca la cancela.
+function stopActive() {
+  const ctrl = S.streaming; if (!ctrl) return;
+  const cid = ctrl.cid || S.live?.conv || S.convId;
+  if (cid && ctrl.cid !== "__attach") api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" }).catch(() => {});
+  ctrl.abort();
+}
+async function send(text, attachments, isContinue = false, attach = null) {
   $("#chat-error")?.remove();
   const { provider, model } = currentModel();
   const box = $("#messages");
   if (!S.conv?.messages?.length) { box.innerHTML = ""; $("#view-chat").classList.remove("is-empty"); $("#welcome-ideas")?.remove(); }
-  if (text || attachments.length) {
+  if (!attach && (text || attachments.length)) {
     const um = { id: 0, role: "user", content: text, meta: { attachments: attachments.map((p) => ({ name: baseName(p), path: p })) } };
     box.append(messageEl(um));
   }
@@ -1077,6 +1226,48 @@ async function send(text, attachments, isContinue = false) {
     liveMd(view, splitThink(content || "").body);
     if (stick) box.scrollTop = box.scrollHeight;
   };
+  // State que se pasa al lector de SSE: conserva el último id para reengancharse sin duplicar eventos.
+  const streamState = {
+    lastId: 0, last: 0, gotDone: false, stopped: false,
+    reconnecting: (on) => { if (!streamState.gotDone) { extra.status = on ? "Reconectando…" : null; if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), 0); } },
+    event: (ev) => {
+      extra.last = Date.now();
+      if (ev.type === "start") {
+        live.conv = ev.conversation_id; ctrl.cid = live.conv; extra.reading = 0;
+        for (const q of S.queue) if (!q.conv && q.live === live) q.conv = live.conv;
+        saveQueue();
+        if (!S.convId && live.isNew) { S.convId = ev.conversation_id; store.set(convKey(live.space), S.convId); }
+        loadConversations();
+      }
+      else if (ev.type === "content") { content += ev.text; extra.status = null; extra.progress = null; }
+      else if (ev.type === "reasoning") { reasoning += ev.text; extra.progress = null; }
+      else if (ev.type === "progress") extra.progress = ev;
+      else if (ev.type === "tool_output") { extra.liveOut = (extra.liveOut || "") + ev.text; if (S.code) { const t = $("#ctab-term"); if (t) renderCodePanel({ tools, todos: extra.todos, liveOut: extra.liveOut }); } }
+      else if (ev.type === "tool_call" || ev.type === "tool_result") {
+        tools.push(ev); extra.progress = null;
+        if (ev.type === "tool_result") { extra.liveOut = ""; if (ev.name === "app_settings" || ev.name === "request_folder_access") S.settings = null; }
+      }
+      else if (ev.type === "approval") { tools.push(ev); notifyApproval(ev); }
+      else if (ev.type === "approval_result") { const a = tools.find((t) => t.id === ev.id); if (a) a.state = ev.approved ? "approved" : "denied"; }
+      else if (ev.type === "route") extra.route = ev;
+      else if (ev.type === "status") extra.status = ev.text;
+      else if (ev.type === "image") extra.images.push(ev.path);
+      else if (ev.type === "todos") extra.todos = ev.items;
+      else if (ev.type === "retract") { if (content.endsWith(ev.text)) content = content.slice(0, content.length - ev.text.length); }
+      else if (ev.type === "file") extra.files.push(ev.path);
+      else if (ev.type === "team_proposal") extra.teams.push(ev.team);
+      else if (ev.type === "compacted") extra.compacted = ev.messages;
+      else if (ev.type === "route_fallback") extra.fallbacks.push(ev.message);
+      else if (ev.type === "budget") toast(ev.pct >= 100 ? `⚠ Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000);
+      else if (ev.type === "error") errorMsg = ev.message;
+      else if (ev.type === "done") { streamState.gotDone = true; streamState.stopped = !!ev.stopped; streamState.reconnecting(false); }
+      if (S.code && (ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "todos")) {
+        renderCodePanel({ tools, todos: extra.todos }); if (ev.type === "tool_result") refreshChanges();
+      }
+      // Un repintado por fotograma como mucho (y menos en respuestas enormes, donde el último párrafo pesa más)
+      if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), content.length > 30000 ? 120 : 0);
+    },
+  };
   try {
     const body = { conversation_id: S.convId, message: text, attachments, provider, model,
       use_tools: $("#tools-toggle").checked, use_web: $("#web-toggle").checked, continue: isContinue,
@@ -1085,56 +1276,18 @@ async function send(text, attachments, isContinue = false) {
     if (S.system !== undefined) body.system = S.system;
     if (!S.convId && S.projectId) body.project_id = S.projectId;
     if (!S.convId) body.kind = space();
-    const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body), signal: ctrl.signal });
-    if (r.status === 401) { showLogin(); throw new Error("No autorizado"); }
-    if (!r.ok) { let d = r.statusText; try { d = (await r.json()).detail; } catch { /* */ } throw new Error(d); }
-    const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) >= 0) {
-        const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
-        if (!chunk.startsWith("data:")) continue;
-        const ev = JSON.parse(chunk.slice(5));
-        extra.last = Date.now();
-        if (ev.type === "start") {
-          live.conv = ev.conversation_id; extra.reading = 0;
-          for (const q of S.queue) if (!q.conv && q.live === live) q.conv = live.conv;
-          if (!S.convId && live.isNew) { S.convId = ev.conversation_id; store.set(convKey(live.space), S.convId); }
-          loadConversations();
-        }
-        else if (ev.type === "content") { content += ev.text; extra.status = null; extra.progress = null; }
-        else if (ev.type === "reasoning") { reasoning += ev.text; extra.progress = null; }
-        else if (ev.type === "progress") extra.progress = ev;
-        else if (ev.type === "tool_output") { extra.liveOut = (extra.liveOut || "") + ev.text; if (S.code) { const t = $("#ctab-term"); if (t) renderCodePanel({ tools, todos: extra.todos, liveOut: extra.liveOut }); } }
-        else if (ev.type === "tool_call" || ev.type === "tool_result") {
-          tools.push(ev); extra.progress = null;
-          if (ev.type === "tool_result") { extra.liveOut = ""; if (ev.name === "app_settings" || ev.name === "request_folder_access") S.settings = null; }
-        }
-        else if (ev.type === "approval") { tools.push(ev); notifyApproval(ev); }
-        else if (ev.type === "approval_result") { const a = tools.find((t) => t.id === ev.id); if (a) a.state = ev.approved ? "approved" : "denied"; }
-        else if (ev.type === "route") extra.route = ev;
-        else if (ev.type === "status") extra.status = ev.text;
-        else if (ev.type === "image") extra.images.push(ev.path);
-        else if (ev.type === "todos") extra.todos = ev.items;
-        else if (ev.type === "retract") { if (content.endsWith(ev.text)) content = content.slice(0, content.length - ev.text.length); }
-        else if (ev.type === "file") extra.files.push(ev.path);
-        else if (ev.type === "team_proposal") extra.teams.push(ev.team);
-        else if (ev.type === "compacted") extra.compacted = ev.messages;
-        else if (ev.type === "route_fallback") extra.fallbacks.push(ev.message);
-        else if (ev.type === "budget") toast(ev.pct >= 100 ? `⚠ Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000);
-        else if (ev.type === "error") errorMsg = ev.message;
-        if (S.code && (ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "todos")) {
-          renderCodePanel({ tools, todos: extra.todos }); if (ev.type === "tool_result") refreshChanges();
-        }
-        // Un repintado por fotograma como mucho (y menos en respuestas enormes, donde el último párrafo pesa más)
-        if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), content.length > 30000 ? 120 : 0);
-      }
+    let r;
+    if (attach) {
+      r = await fetch(`/api/chat/${encodeURIComponent(attach)}/stream?after=0`, { signal: ctrl.signal });
+    } else {
+      r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), signal: ctrl.signal });
     }
+    if (r.status === 401) { showLogin(); throw new Error("No autorizado"); }
+    if (r.status === 204) { if (attach) return; throw new Error("No hay respuesta en curso"); }
+    if (!r.ok) { let d = r.statusText; try { d = (await r.json()).detail; } catch { /* */ } throw new Error(d); }
+    ctrl.cid = attach || live.conv || r.headers.get("X-Conversation-Id") || S.convId;
+    await followStream(r, ctrl.cid, streamState, ctrl);
   } catch (e) {
     if (e.name !== "AbortError") errorMsg = e.message;
   } finally {

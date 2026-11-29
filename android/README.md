@@ -23,6 +23,20 @@ Dos formas de uso:
 - Descargas con la sesión iniciada (se guardan en Descargas).
 - Los enlaces externos (fuentes de la búsqueda web) se abren en el navegador.
 
+## Novedades de la versión 0.46.0
+
+- **Varias direcciones por equipo**: se guardan todas las que descubre el PC (Wi-Fi y Tailscale) y, al abrirlo,
+  la app las prueba en orden y usa la primera que responde; si cambia la red, reconnecta sola sin que hagas nada.
+  En «Editar equipo» puedes ver y cambiar la lista (una dirección por línea).
+- **Encender el PC**: botón «⏻ Encender» en cada equipo (y acceso directo). Envía Wake-on-LAN y espera a que
+  responda. Necesitas haber conectado una vez con el PC encendido para guardar su MAC, activar Wake-on-LAN en la
+  BIOS/adaptador y tener el móvil en la misma red.
+- **Avisos en segundo plano**: mientras el PC responde, la app te avisa cuando termina, falla o pide permiso,
+  aunque tengas la pantalla bloqueada. Si el servidor es antiguo y no ofrece `/api/activity`, simplemente no avisa.
+- **Voz nativa**: graba con el micrófono del móvil (pide permiso la primera vez) y envía el audio al chat del PC.
+- **Accesos directos**: mantén pulsado el icono para «Nuevo chat», «Encender PC» o «Chat directo».
+- **Cerrar sesión borra la contraseña** guardada de ese equipo en el móvil.
+
 ## Instalar
 1. Descarga `G3G3AI-android.apk` de la Release del repositorio.
 2. Ábrelo en el móvil y permite «instalar apps de origen desconocido» para tu navegador o gestor de archivos.

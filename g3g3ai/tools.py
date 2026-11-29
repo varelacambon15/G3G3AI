@@ -42,6 +42,13 @@ OUTPUT_KEEP_DAYS = 7        # los logs de salida completa (DATA_DIR/outputs) se 
 
 # Aprobaciones pendientes: id -> Future[str] ("yes" | "always" | "no").
 PENDING: dict[str, asyncio.Future] = {}
+# Datos de esas mismas aprobaciones para /api/activity (sin tocar disco ni secretos).
+APPROVAL_INFO: dict[str, dict] = {}
+
+
+def pending_approvals() -> list[dict]:
+    """Aprobaciones aún pendientes, con lo justo para avisar al móvil."""
+    return [dict(v) for k, v in list(APPROVAL_INFO.items()) if k in PENDING and not PENDING[k].done()]
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1789,6 +1796,8 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 timed_out = False
                 fut = asyncio.get_running_loop().create_future()
                 PENDING[aid] = fut
+                APPROVAL_INFO[aid] = {"id": aid, "name": name, "args": args, "cid": getattr(ctx, "source", None),
+                                      "ts": time.time()}
                 yield {"type": "approval", "id": aid, "name": name, "args": args, "diff": ctx.preview(name, args),
                        "warnings": strong + soft, "dangerous": bool(strong), "can_always": not strong,
                        "can_rule": name == "run_command" and not strong,
@@ -1800,6 +1809,7 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                     answer, timed_out = "no", True
                 finally:
                     PENDING.pop(aid, None)
+                    APPROVAL_INFO.pop(aid, None)
                 if answer == "always" and not strong:
                     ctx.session_allow.add(name)
                 if answer == "rule" and name == "run_command" and not strong:

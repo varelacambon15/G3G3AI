@@ -176,7 +176,7 @@ function pickModel(value) {
   store.set("recent_models", rec);
   updateModelBtn(); closeModelPicker();
 }
-function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("mousedown", pickerOutside, true); }
+function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("pointerup", pickerOutside, true); }
 function pickerOutside(e) { if (!e.target.closest("#model-picker") && !e.target.closest("#model-btn")) closeModelPicker(); }
 function openModelPicker() {
   if ($("#model-picker")) { closeModelPicker(); return; }
@@ -192,7 +192,7 @@ function openModelPicker() {
   const row = (m) => {
     const fav = MS.favs.includes(m.value);
     const el = h("div", { class: "mp-row" + (m.value === cur ? " cur" : ""), role: "option", onclick: () => pickModel(m.value),
-      onmouseenter: () => showModelInfo(m, el, pop) },
+      onmouseenter: () => showModelInfo(m, el, pop), onpointerdown: () => showModelInfo(m, el, pop) },
       h("span", { class: "mp-ico" }, ico(m.pid === "local" ? "cpu" : "globe")),
       h("span", { class: "mp-name" }, h("b", {}, shortModel(m)), h("small", {}, m.group)),
       m.value === cur ? h("span", { class: "mp-check" }, ico("check")) : null,
@@ -245,7 +245,7 @@ function openModelPicker() {
   fitPicker(pop);
   draw();
   search.focus();
-  setTimeout(() => document.addEventListener("mousedown", pickerOutside, true), 0);
+  setTimeout(() => document.addEventListener("pointerup", pickerOutside, true), 0);
 }
 // Que el selector quepa siempre en la ventana: hacia arriba si hay sitio; si no, hacia abajo; y nunca más alto que el hueco
 function fitPicker(pop) {
@@ -407,7 +407,7 @@ function permMenu(anchor) {
   const r = anchor.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, r.left)) + "px";
   menu.style.top = Math.max(8, r.top - menu.offsetHeight - 6) + "px";
-  setTimeout(() => document.addEventListener("mousedown", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("mousedown", off); } }), 0);
+  setTimeout(() => document.addEventListener("pointerup", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("pointerup", off); } }), 0);
 }
 ["auto-toggle", "web-toggle", "tools-toggle"].forEach((id) => $("#" + id).addEventListener("change", renderActiveTools));
 
@@ -474,8 +474,8 @@ async function openUsagePanel() {
   const { provider } = currentModel();
   const pop = h("div", { class: "usage-pop", role: "dialog", "aria-label": "Uso y gasto" }, h("p", { class: "muted" }, "Consultando…"));
   $(".composer").append(pop); fitPicker(pop);
-  const close = (ev) => { if (!pop.contains(ev.target) && ev.target !== $("#usage-chip")) { closeUsagePanel(); document.removeEventListener("mousedown", close, true); } };
-  setTimeout(() => document.addEventListener("mousedown", close, true), 0);
+  const close = (ev) => { if (!pop.contains(ev.target) && ev.target !== $("#usage-chip")) { closeUsagePanel(); document.removeEventListener("pointerup", close, true); } };
+  setTimeout(() => document.addEventListener("pointerup", close, true), 0);
   let lim = null, err = null, month = null;
   try { lim = await api(`/api/providers/${encodeURIComponent(provider)}/limits?fresh=true`); } catch (e) { err = e.message; }
   try { month = await api("/api/usage"); } catch { /* */ }

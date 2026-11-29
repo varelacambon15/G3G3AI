@@ -169,8 +169,23 @@ class LlamaManager:
                 await asyncio.sleep(0.7)
         self.state, self.error = "error", "Tiempo de espera agotado cargando el modelo."
 
+    @staticmethod
+    def _kill_tree(proc: subprocess.Popen) -> None:
+        """En Windows, terminate() solo cierra el primer proceso: si es un .bat (cmd.exe), el servidor real queda
+        huérfano. taskkill /T cierra también los hijos."""
+        if sys.platform == "win32":
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if proc.poll() is None:
+            proc.kill()
+
     async def _stop_locked(self):
         proc, self.proc = self.proc, None
+        if proc and proc.poll() is None and sys.platform == "win32":
+            await asyncio.to_thread(self._kill_tree, proc)
         if proc and proc.poll() is None:
             proc.terminate()
             try:
@@ -182,7 +197,7 @@ class LlamaManager:
 
     def _kill_sync(self):
         if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+            self._kill_tree(self.proc)
 
     async def unload(self) -> dict:
         async with self._lock:

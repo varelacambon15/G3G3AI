@@ -571,3 +571,68 @@ def test_ai_suggests_a_team_card_and_saves_it(live):
         page.wait_for_function("document.querySelector('#team-pick') && document.querySelector('#team-pick').selectedOptions[0].text === 'Juego 3D'")
         browser.close()
     assert errors == [], errors
+
+
+def test_ui_mobile_sheet_gallery_and_queue(live):
+    """A 375 px: hoja inferior de Code con las mismas pestañas, cámara separada y cola persistente."""
+    base, cfg = live
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        ctx = browser.new_context(viewport={"width": 375, "height": 812}, is_mobile=True, has_touch=True)
+        page = ctx.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        page.wait_for_selector("#input")
+
+        # Galería/archivos (sin capture, múltiple) y cámara (capture) son dos entradas distintas
+        assert page.get_attribute("#gallery-input", "capture") is None
+        assert page.get_attribute("#gallery-input", "multiple") is not None
+        assert page.get_attribute("#camera-input", "capture") == "environment"
+        page.click("#plus-btn")
+        assert page.is_visible("#gallery-btn") and page.is_visible("#camera-btn")
+        page.keyboard.press("Escape")
+
+        panel_parent = page.evaluate("() => document.querySelector('#code-panel').parentElement.id")
+        assert panel_parent == "view-chat"
+
+        page.evaluate("setView('code')")                 # en móvil el menú está plegado
+        page.wait_for_selector("#code-sheet-btn:not(.hidden)", timeout=5000)
+        assert not page.is_visible("#code-panel")        # oculto a <900 px
+        page.click("#code-sheet-btn")
+        page.wait_for_selector("#code-sheet:not(.hidden) #ctab-changes", timeout=5000)
+        assert page.is_visible("#code-sheet [data-ctab=changes]")
+        assert page.is_visible("#code-sheet [data-ctab=term]")
+        assert page.is_visible("#code-sheet [data-ctab=plan]")
+        assert page.evaluate("() => document.querySelector('#code-panel').parentElement.id") == "code-sheet-host"
+        page.eval_on_selector("#code-sheet [data-ctab=term]", "e => e.click()")
+        assert page.is_visible("#code-sheet #ctab-term")
+        # Nada se sale de la pantalla a 375 px (con las áreas táctiles de 44 px)
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        page.eval_on_selector("#code-sheet-close", "e => e.click()")
+        assert not page.is_visible("#code-sheet")
+        assert page.evaluate("() => document.querySelector('#code-panel').parentElement.id") == "view-chat"
+
+        # Cola persistente tras recargar la página
+        page.evaluate("""async () => {
+            const ms = await (await fetch('/api/models/local')).json();
+            await fetch('/api/llama/load', {method:'POST', headers:{'Content-Type':'application/json'},
+                                            body: JSON.stringify({path: ms.find(m => !m.mmproj).path})});
+        }""")
+        for _ in range(60):
+            if page.evaluate("async () => (await (await fetch('/api/llama/status')).json()).state") == "ready":
+                break
+            time.sleep(0.25)
+        page.evaluate("setView('chat')")
+        page.fill("#input", "respuesta lenta")
+        page.click("#send-btn")
+        page.fill("#input", "mensaje en cola")
+        page.click("#send-btn")                         # mientras responde, pasa a la cola
+        page.wait_for_function("S.queue.some(q => q.text === 'mensaje en cola')", timeout=5000)
+        page.reload()
+        page.wait_for_selector("#input")
+        page.wait_for_function("S.queue.some(q => q.text === 'mensaje en cola')", timeout=5000)
+        assert page.is_visible("#queue .q-text")
+        assert "mensaje en cola" in page.inner_text("#queue")
+        assert not errors, errors
+        browser.close()

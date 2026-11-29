@@ -156,6 +156,14 @@ async function loadSettings() {
   acc.append(h("p", {}, "Conecta el móvil o portátil a la misma red Wi-Fi y abre:"));
   for (const u of st.urls) acc.append(h("code", { class: "access-url" }, st.token ? `${u}/?token=${st.token}` : u));
   if (!st.urls.length) acc.append(h("p", { class: "muted" }, "No se detectó ninguna IP de red local."));
+  const ts = (st.net?.tailscale) || [];
+  if (ts.length) {
+    const url = `http://${ts[0]}:${st.net.port || S.settings.port}`;
+    acc.append(h("p", {}, "Enlace para fuera de casa: ", h("code", { class: "access-url" }, url),
+      h("button", { class: "ghost small", onclick: () => copyText(url, "Enlace copiado") }, ico("copy"), "Copiar")));
+  } else {
+    acc.append(h("p", { class: "muted" }, "Para acceder fuera de casa instala Tailscale en el PC y en el móvil, inicia sesión en ambos con la misma cuenta y vuelve aquí: aparecerá tu enlace 100.x automáticamente."));
+  }
   acc.append(h("p", {}, "Contraseña: ", st.token ? h("code", {}, st.token) : h("span", { class: "muted" }, "(sólo visible desde el propio equipo)")));
   acc.append(h("p", { class: "muted" }, "Consejo: en el móvil usa «Añadir a pantalla de inicio» para tenerla como app. Para acceder fuera de casa, instala Tailscale en ambos dispositivos. ",
     "Otras apps compatibles con OpenAI pueden usar ", h("code", {}, `${st.urls[0] || "http://IP:" + S.settings.port}/v1`), " con la contraseña como API key."));
@@ -557,7 +565,11 @@ async function saveSettings(quiet = false) {
     if (!quiet) loadSettings();
   } catch (e) { setSaveState("error", e.message); toast(e.message, 6000); }
 }
-$("#logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); location.href = "/"; });
+$("#logout").addEventListener("click", async () => {
+  await api("/api/logout", { method: "POST" });
+  if (window.G3Native?.forgetToken) { try { window.G3Native.forgetToken(); } catch { /* navegador */ } }   // app Android: olvida el token
+  location.href = "/";
+});
 
 
 // --- Tus datos en la nube: carpeta de OneDrive / Google Drive + contraseña ---------------------------

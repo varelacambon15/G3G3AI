@@ -13,6 +13,8 @@ import socket
 import sys
 import tempfile
 import time
+import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -44,7 +46,7 @@ from .context import HistoryBuilder
 from .sync import INTERVAL as SYNC_INTERVAL, Sync, SyncError, new_key as new_sync_key
 from . import providers as providers_mod
 from .providers import ProviderError, chat_stream, complete, complete_messages, list_models
-from .tools import ToolContext, resolve_approval, tool_events
+from .tools import ToolContext, pending_approvals, resolve_approval, tool_events
 
 log = logging.getLogger("g3g3ai.server")
 
@@ -86,6 +88,40 @@ def lan_addresses() -> list[str]:
     except OSError:
         pass
     return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def tailscale_addresses() -> list[str]:
+    """IPs de Tailscale (100.64.0.0/10), sin depender de paquetes ni de consultar la red."""
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("100.100.100.100", 1))     # la ruta de Tailscale, si existe, elige esta IP de origen
+        ip = s.getsockname()[0]
+        s.close()
+        if ip.startswith("100.") and 64 <= int(ip.split(".")[1]) <= 127:
+            ips.add(ip)
+    except (OSError, ValueError, IndexError):
+        pass
+    for ip in lan_addresses():
+        if ip.startswith("100."):
+            try:
+                if 64 <= int(ip.split(".")[1]) <= 127:
+                    ips.add(ip)
+            except (ValueError, IndexError):
+                pass
+    return sorted(ips)
+
+
+def net_info(port: int) -> dict:
+    """Datos para conectarse desde fuera y para el Wake-on-LAN; nunca secretos."""
+    macs = []
+    try:
+        node = uuid.getnode()
+        if not (node >> 40) & 1:              # si el bit de multicast está puesto es un valor aleatorio
+            macs = [":".join(f"{(node >> bit) & 0xff:02X}" for bit in (40, 32, 24, 16, 8, 0))]
+    except Exception:  # noqa: BLE001
+        pass
+    return {"lan": lan_addresses(), "tailscale": tailscale_addresses(), "macs": macs, "port": port}
 
 
 async def with_keepalive(agen, every: float = 15.0):
@@ -180,6 +216,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     mail_index = MailIndex(cfg)
     session_allow: dict[str, set] = {}  # conversación -> herramientas permitidas «siempre»
     session_state: dict[str, dict] = {}  # conversación -> {"read": archivos leídos, "todos": plan de la tarea}
+    # Generaciones en curso: viven aunque el cliente se desconecte, para poder reengancharse después.
+    # Cada entrada: {seq, events, done, task, started, finished, changed, title, text}.
+    RUNS: dict[str, dict] = {}
+    ACTIVITY: deque = deque(maxlen=1000)   # avisos recientes (done/error) para /api/activity
+    RUN_TTL = 600                          # los runs terminados se conservan 10 minutos
 
     def state_for(cid: str, conv: dict | None = None) -> dict:
         if cid not in session_state:
@@ -190,6 +231,40 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                     break
             session_state[cid] = {"read": {}, "todos": todos}
         return session_state[cid]
+
+    def prune_runs() -> None:
+        """Sólo se conservan durante 10 minutos las ejecuciones ya terminadas."""
+        now = time.time()
+        for cid, run in list(RUNS.items()):
+            if run["done"] and now - run["finished"] > RUN_TTL:
+                RUNS.pop(cid, None)
+
+    def activity_add(kind: str, cid: str, title: str, text: str, approval_id: str | None = None) -> None:
+        ACTIVITY.append({"type": kind, "cid": cid, "title": (title or "Conversación")[:120],
+                         "text": " ".join((text or "").split())[:140], "ts": int(time.time() * 1000),
+                         "approval_id": approval_id})
+
+    async def run_stream(cid: str, after: int):
+        """Reenvía los eventos posteriores a `after` y sigue en vivo hasta el done."""
+        run = RUNS.get(cid)
+        if run is None:
+            return
+        last_ping = time.time()
+        try:
+            while True:
+                events = list(run["events"])
+                for seq, ev in events:
+                    if seq > after:
+                        yield f"id: {seq}\n" + (ev if isinstance(ev, str) else sse(ev))
+                        after = seq
+                if run["done"] and (not events or events[-1][0] <= after):
+                    break
+                if time.time() - last_ping >= 15:
+                    yield ": ping\n\n"
+                    last_ping = time.time()
+                await asyncio.sleep(0.05)           # sondeo corto: nunca se pierde un aviso del productor
+        except (asyncio.CancelledError, GeneratorExit):
+            pass                                    # desconectar al cliente NO cancela la generación
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -413,8 +488,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         ips = lan_addresses()
         port = cfg["port"]
         link = pairing.pair_link(ips, port, code)
+        urls = [f"http://{ip}:{port}" for ip in ips + tailscale_addresses()]   # primero la LAN, luego Tailscale
         return {"code": code, "expires": expires, "link": link, "name": device_name(), "port": port,
-                "urls": [f"http://{ip}:{port}" for ip in ips],
+                "urls": urls,
                 "qr": qrlib.svg(link, dark="#1f1e1d", light="#ffffff") if link else None}
 
     @app.post("/api/pair")
@@ -436,7 +512,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             return HTMLResponse(pairing.PAGE.split("<a class=\"btn p\"")[0].replace("__NAME__", _html.escape(device_name()))
                                 + "<p>Este código ya no vale. Genera uno nuevo en el PC: <b>Ajustes → Acceso → Conectar el móvil</b>.</p>"
                                 "</main></body></html>", status_code=410)
-        urls = [f"http://{ip}:{cfg['port']}" for ip in lan_addresses()]
+        urls = [f"http://{ip}:{cfg['port']}" for ip in lan_addresses() + tailscale_addresses()]
         page = (pairing.PAGE.replace("__NAME__", _html.escape(device_name()))
                 .replace("__INTENT__", _html.escape(pairing.app_intent(urls, code, device_name()), quote=True))
                 .replace("__CODE__", code))
@@ -474,6 +550,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             "default_threads": default_threads(),
             "hostname": socket.gethostname(),
             "urls": [f"http://{ip}:{port}" for ip in lan_addresses()],
+            "net": net_info(port),   # LAN, Tailscale y MAC para conectarse desde fuera / despertar el PC
             # El token completo sólo se muestra en el propio dispositivo.
             "token": cfg["token"] if is_local else None,
             "disk_free": shutil.disk_usage(hub.models_dir).free,
@@ -633,22 +710,27 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         return list(dict.fromkeys(out))
 
     # --- Conversaciones ------------------------------------------------------------
+    def with_running(c: dict) -> dict:
+        run = RUNS.get(c["id"])
+        c["running"] = bool(run and not run["done"])
+        return c
+
     @app.get("/api/conversations")
     async def conversations():
-        return db.list_conversations()
+        return [with_running(c) for c in db.list_conversations()]
 
     @app.post("/api/conversations")
     async def new_conversation(body: dict | None = None):
         body = body or {}
-        return db.create_conversation(provider=body.get("provider"), model=body.get("model"),
-                                      system=body.get("system"))
+        return with_running(db.create_conversation(provider=body.get("provider"), model=body.get("model"),
+                                                   system=body.get("system")))
 
     @app.get("/api/conversations/{cid}")
     async def get_conversation(cid: str):
         c = db.get_conversation(cid)
         if not c:
             raise HTTPException(404, "No existe")
-        return c
+        return with_running(c)
 
     # --- Proyectos ----------------------------------------------------------------------
     def _check_files(paths) -> list[str]:
@@ -1742,6 +1824,38 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             finish = None
             used_in = used_out = 0
             billed: dict = {}
+            # Guardado incremental: el texto parcial se guarda en la conversación cada ~3 s para que, si el móvil
+            # se queda sin red, al recargar no aparezca una respuesta vacía. Al terminar se limpia la marca.
+            mid_partial = turn_mid or last_user_id
+            last_save = time.time()
+
+            def partial_meta() -> dict:
+                # Se relee la meta actual: el constructor del historial puede añadir descripciones de imágenes.
+                c = db.get_conversation(cid) or {}
+                return dict(next((m.get("meta") or {} for m in (c.get("messages") or [])
+                                  if m["id"] == mid_partial), {}))
+
+            def mark_partial(text: str | None) -> None:
+                if mid_partial is None:
+                    return
+                meta = partial_meta()
+                if text is None:
+                    meta.pop("streaming", None)
+                else:
+                    meta["streaming"] = {"text": text[:20000], "ts": time.time()}
+                try:
+                    db.update_message_meta(mid_partial, meta)
+                except Exception:  # noqa: BLE001  (el guardado parcial nunca debe tumbar la respuesta)
+                    log.debug("No se pudo actualizar el texto parcial", exc_info=True)
+
+            def save_partial() -> None:
+                nonlocal last_save
+                now = time.time()
+                if not content or now - last_save < 3:
+                    return
+                last_save = now
+                mark_partial(content)
+
             providers_mod.SESSION.set(cid)      # cabecera de sesión de OpenCode Go (también en títulos y resúmenes)
             yield sse({"type": "start", "conversation_id": cid})
             if pid == LOCAL_PROVIDER and not llama.ready:   # se escribió sin modelo cargado: se carga solo
@@ -1849,6 +1963,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                                 todos = ev["items"]
                             elif ev["type"] == "content":
                                 content += ev["text"]
+                                save_partial()
                             elif ev["type"] == "reasoning":
                                 reasoning += ev["text"]
                             elif ev["type"] in ("tool_call", "tool_result"):
@@ -1883,6 +1998,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                             break
                         yield sse({"type": "route_fallback", "message": f"{shown}: {msg}"})
             finally:
+                mark_partial(None)                     # ya está el mensaje definitivo: no dejar el parcial
                 if content or reasoning or trace or made or team_props:
                     meta = {"provider": route["provider"] if route else pid,
                             "model": route["model"] if route else model,
@@ -1909,8 +2025,91 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                                "limit": s["budget"]})
             yield sse({"type": "done", **stats})
 
-        return StreamingResponse(gen(), media_type="text/event-stream",
+        # La generación vive en su propia tarea: si el navegador se desconecta, sigue hasta el final y se guarda.
+        prune_runs()
+        previous = RUNS.get(cid)
+        if previous and previous["task"] and not previous["task"].done():
+            previous["task"].cancel()
+        run = {"seq": 0, "events": deque(maxlen=5000), "done": False, "task": None,
+               "started": time.time(), "finished": 0.0, "changed": asyncio.Event(),
+               "title": conv["title"], "text": ""}
+        RUNS[cid] = run
+
+        def signal() -> None:
+            run["changed"].set()
+            run["changed"] = asyncio.Event()     # nueva señal: quien ya esperaba no se queda sin despertar
+
+        def emit(ev: dict) -> None:
+            run["seq"] += 1
+            run["events"].append((run["seq"], ev))
+            kind = ev.get("type")
+            if kind == "content":
+                run["text"] += ev.get("text") or ""
+            elif kind in ("done", "error"):
+                activity_add(kind, cid, run["title"], run["text"] if kind == "done" else (ev.get("message") or ""))
+            signal()
+
+        def emit_raw(chunk: str) -> None:
+            run["events"].append((0, chunk))     # latidos: no tienen seq, no se reenvían al enganchar
+            signal()
+
+        async def produce() -> None:
+            try:
+                async for chunk in gen():
+                    if chunk.startswith(": ping"):
+                        continue                    # run_stream manda sus propios latidos: no llenar el registro
+                    if chunk.startswith("data: "):
+                        emit(json.loads(chunk[5:]))
+                    else:
+                        emit_raw(chunk)
+            except asyncio.CancelledError:
+                emit({"type": "done", "stopped": True})    # parar es una acción explícita, no una desconexión
+            except Exception as e:  # noqa: BLE001
+                log.exception("Fallo inesperado generando la respuesta de %s", cid)
+                emit({"type": "error", "message": str(e)[:300]})
+                emit({"type": "done"})
+            finally:
+                run["done"] = True
+                run["finished"] = time.time()
+                signal()
+
+        run["task"] = asyncio.create_task(produce())
+        return StreamingResponse(run_stream(cid, -1), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                          "X-Conversation-Id": cid})
+
+    @app.get("/api/chat/{cid}/stream")
+    async def chat_resume(cid: str, after: int = 0):
+        """Engancharse a una respuesta en curso (o terminada hace menos de 10 minutos)."""
+        prune_runs()
+        if cid not in RUNS:
+            return Response(status_code=204)
+        return StreamingResponse(run_stream(cid, max(-1, after)), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/chat/{cid}/stop")
+    async def chat_stop(cid: str):
+        """Parar la generación: sólo por una acción del usuario, nunca por desconectar el stream."""
+        run = RUNS.get(cid)
+        if not run or run["done"]:
+            return {"ok": False}
+        if run["task"] and not run["task"].done():
+            run["task"].cancel()
+        return {"ok": True}
+
+    @app.get("/api/activity")
+    async def activity(since: int = 0):
+        """Avisos para la app del móvil: respuestas terminadas y aprobaciones aún pendientes."""
+        items = [dict(e) for e in ACTIVITY if e["type"] in ("done", "error") and e["ts"] > since]
+        for ap in pending_approvals():
+            cid = ap.get("cid") or ""
+            title = (RUNS.get(cid) or {}).get("title") or (db.get_conversation(cid) or {}).get("title") or "Conversación"
+            args = ap.get("args") or {}
+            text = str(args.get("command") or args.get("path") or args.get("query") or ap.get("name") or "")
+            items.append({"type": "approval", "cid": cid, "title": title, "text": text[:140],
+                          "ts": int(ap["ts"] * 1000), "approval_id": ap["id"]})
+        return {"now": int(time.time() * 1000), "running": sum(1 for r in RUNS.values() if not r["done"]),
+                "items": items}
 
     # --- Memoria -------------------------------------------------------------------
     def mem_call(fn, *a):
@@ -2245,7 +2444,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     @app.post("/api/voice/transcribe")
     async def voice_transcribe(request: Request):
         from . import voice
-        wav = await request.body()
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            form = await request.form()          # la app Android sube el WAV como audio.wav
+            up = form.get("audio.wav") or form.get("file")
+            wav = await up.read() if hasattr(up, "read") else b""
+        else:
+            wav = await request.body()           # el navegador envía el WAV crudo como audio/wav
         if len(wav) > 50_000_000:
             raise HTTPException(413, "Grabación demasiado larga")
         try:

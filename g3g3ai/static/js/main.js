@@ -10,9 +10,18 @@ async function init() {
   const v = store.get("view", "chat");
   setView(v, true);
   S.code = v === "code";
-  const last = store.get(convKey(), null);
+  const deep = new URLSearchParams(location.search).get("c") || (location.hash.match(/c=([^&]+)/) || [])[1];
+  const last = deep || store.get(convKey(), null);
   const lc = last && convCache.find((x) => x.id === last);
+  if (deep && lc && convSpace(lc) !== space()) {     // aviso del móvil de una conversación del otro apartado
+    const target = convSpace(lc) === "code" ? "code" : "chat";
+    setView(target, true); S.code = target === "code";
+  }
   if (lc && convSpace(lc) === space()) await openConversation(last).catch(newChat); else newChat();
+  if (deep) {
+    const param = location.search.includes("c=") ? "search" : "hash";
+    history.replaceState(null, "", location.pathname + (param === "search" ? "" : location.search));
+  }
   api("/api/onboarding").then((o) => { if (o.needed) openWizard(); }).catch(() => {});
   renderActiveTools(); setSending(false);
   setInterval(refreshStatus, 8000);
@@ -42,7 +51,7 @@ function openPalette() {
   const list = h("div", { class: "mp-list", role: "listbox" });
   const box = h("div", { class: "model-picker palette-box" }, input, list,
     h("div", { class: "mp-foot muted small" }, "↑↓ para moverte · Enter para abrir · Esc para cerrar"));
-  const wrap = h("div", { id: "palette", class: "palette", onmousedown: (e) => { if (e.target === wrap) wrap.remove(); } }, box);
+  const wrap = h("div", { id: "palette", class: "palette", onpointerup: (e) => { if (e.target === wrap) wrap.remove(); } }, box);
   let rows = [], hi = 0, ticket = 0;
   const row = (icon, title, sub, run) => {
     const el = h("div", { class: "mp-row", role: "option", onclick: () => { wrap.remove(); run(); } },
