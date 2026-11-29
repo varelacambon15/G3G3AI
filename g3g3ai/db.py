@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import unicodedata
 import time
 import uuid
 from pathlib import Path
+
+log = logging.getLogger("g3g3ai.db")
+
+# Columnas añadidas después de la primera versión del esquema (ALTER TABLE). Se aplican al abrir la base de datos.
+MIGRATIONS = (
+    ("conversations", "summary TEXT"), ("conversations", "summary_upto INTEGER"),
+    ("messages", "uid TEXT"), ("conversations", "workdir TEXT"),
+    ("conversations", "project_id TEXT"), ("projects", "team_id TEXT"),
+    ("conversations", "pinned REAL"), ("conversations", "favorite INTEGER"),
+    ("conversations", "marked REAL"), ("conversations", "kind TEXT"),
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -91,17 +103,18 @@ class _Result:
 class DB:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        existed = path.exists() and path.stat().st_size > 0  # ¿había datos que se puedan perder al migrar?
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("norm", 1, norm, deterministic=True)   # búsqueda sin tildes ni mayúsculas
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
+        self.ok = self._quick_check()
         self.conn.executescript(SCHEMA)
-        for table, col in (("conversations", "summary TEXT"), ("conversations", "summary_upto INTEGER"),
-                           ("messages", "uid TEXT"), ("conversations", "workdir TEXT"),
-                           ("conversations", "project_id TEXT"), ("projects", "team_id TEXT"),
-                           ("conversations", "pinned REAL"), ("conversations", "favorite INTEGER"),
-                           ("conversations", "marked REAL"), ("conversations", "kind TEXT")):  # columnas añadidas después
+        pending = [(t, c) for t, c in MIGRATIONS if c.split()[0] not in self._columns(t)]
+        if pending and existed:  # sólo se copia si de verdad hay algo que migrar y datos que conservar
+            self._backup(path)
+        for table, col in MIGRATIONS:  # columnas añadidas después
             try:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
                 if col == "kind TEXT":   # las conversaciones que ya tenían carpeta de trabajo se crearon en Code
@@ -113,6 +126,41 @@ class DB:
             self.conn.execute("UPDATE messages SET uid=? WHERE id=?", (uuid.uuid4().hex, mid))
         self.conn.commit()
         self.lock = threading.Lock()
+
+    def _columns(self, table: str) -> set[str]:
+        return {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+
+    def _quick_check(self) -> bool:
+        """Comprobación rápida de integridad (no bloquea el arranque: sólo se deja constancia)."""
+        try:
+            rows = [str(r[0]) for r in self.conn.execute("PRAGMA quick_check")]
+        except sqlite3.DatabaseError as e:
+            log.error("La base de datos no pasó la comprobación de integridad: %s", e)
+            return False
+        if rows != ["ok"]:
+            log.error("La base de datos no pasó la comprobación de integridad: %s", "; ".join(rows[:5]))
+            return False
+        return True
+
+    def _backup(self, path: Path) -> None:
+        """Copia consistente de la base de datos antes de aplicarle migraciones (API de backup de sqlite3)."""
+        dest = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            dst = sqlite3.connect(dest)
+            try:
+                self.conn.backup(dst)
+            finally:
+                dst.close()
+        except sqlite3.Error as e:
+            log.error("No se pudo copiar la base de datos antes de migrar: %s", e)
+            return
+        copies = sorted(path.parent.glob(f"{path.name}.bak-*"))
+        for old in copies[:-3]:  # se conservan las 3 más recientes
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        log.info("Copia de seguridad de la base de datos antes de migrar: %s", dest.name)
 
     def _q(self, sql, args=()):
         # Todo, también leer las filas, dentro del candado: la conexión es compartida entre hilos y algunas consultas

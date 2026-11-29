@@ -186,10 +186,13 @@ class TaskStore:
 
 
 class Scheduler:
-    """Bucle que ejecuta las tareas vencidas, de una en una. `runner(task) -> (status, conversation_id)`."""
+    """Bucle que ejecuta las tareas vencidas, de una en una. `runner(task) -> (status, conversation_id)`.
 
-    def __init__(self, store: TaskStore, runner):
-        self.store, self.runner = store, runner
+    `daily` (opcional) es una función sin argumentos que se ejecuta al arrancar y cada 24 horas en un hilo aparte
+    (por ejemplo, la limpieza de las copias de «deshacer»)."""
+
+    def __init__(self, store: TaskStore, runner, daily=None):
+        self.store, self.runner, self.daily = store, runner, daily
         self.running: set[str] = set()
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -209,10 +212,14 @@ class Scheduler:
                 nxt = next_run(t["schedule"], now)
                 self.store.db._q("UPDATE tasks SET next_run=?, enabled=? WHERE id=?",
                                  (nxt, 1 if nxt is not None else 0, t["id"]))
+        next_daily = 0.0  # 0 = toca ya (al arrancar)
         while True:
             try:
                 for t in self.store.due(time.time()):
                     await self.run_now(t)
+                if self.daily and time.time() >= next_daily:
+                    next_daily = time.time() + 86400
+                    await asyncio.to_thread(self.daily)   # en un hilo: no retrasa ni bloquea el servidor
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001  (una tarea que falla no debe parar el planificador)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import time
 import uuid
@@ -12,6 +13,7 @@ import httpx
 
 HF = "https://huggingface.co"
 SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+log = logging.getLogger("g3g3ai.hub")
 
 
 def _headers(token: str | None) -> dict:
@@ -173,6 +175,7 @@ class Hub:
             d["status"] = "cancelled"
         except Exception as e:  # noqa: BLE001
             d["status"], d["error"] = "error", str(e)
+            log.warning("Hub: falló la descarga de %s: %s", d["repo"], str(e)[:300])
 
     async def _remote_hashes(self, c: httpx.AsyncClient, repo: str) -> dict[str, str]:
         """SHA-256 que publica Hugging Face para los archivos LFS (vacío si no lo da: se descarga igual)."""

@@ -16,9 +16,11 @@ import webbrowser
 
 def _fix_stdio(log_dir) -> None:
     # En un .exe sin consola, stdout/stderr son None y uvicorn falla al configurar el registro.
+    # Archivo aparte del g3g3ai.log del registro (logsetup): dos escritores sobre el mismo archivo no se
+    # llevan bien en Windows al rotarlo.
     if sys.stdout is None or sys.stderr is None:
         log_dir.mkdir(parents=True, exist_ok=True)
-        f = open(log_dir / "g3g3ai.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        f = open(log_dir / "g3g3ai-console.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
         sys.stdout = sys.stdout or f
         sys.stderr = sys.stderr or f
 

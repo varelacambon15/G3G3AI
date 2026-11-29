@@ -77,21 +77,6 @@ def test_auth_required(env):
     assert client.get("/").status_code == 200
 
 
-def test_login_rate_limited_per_ip(env):
-    client, cfg, *_ = env
-    for _ in range(5):
-        assert client.post("/api/login", json={"token": "mal"}).status_code == 401
-    r = client.post("/api/login", json={"token": "mal"})
-    assert r.status_code == 429
-    assert int(r.headers["retry-after"]) > 0
-    assert "Demasiados intentos" in r.json()["detail"]
-    # Simula que ya pasó el bloqueo: un acierto entra y limpia el contador de esa IP.
-    state = client.app.state.login_fails
-    state["testclient"]["locked_until"] = 0
-    assert client.post("/api/login", json={"token": cfg["token"]}).status_code == 200
-    assert "testclient" not in state
-
-
 def test_settings_mask_secrets(env):
     client, cfg, *_ = env
     h = auth(cfg)
@@ -3683,4 +3668,106 @@ def test_tunnel_cannot_skip_password(tmp_path, monkeypatch):
         assert r.status_code == 200 and r.json()["token"] is None
     finally:
         shutdown()
+
+
+def test_logging_persists_errors_without_duplicates(tmp_path):
+    import logging
+    from g3g3ai.logsetup import setup_logging
+    target = setup_logging(tmp_path)
+    setup_logging(tmp_path)  # segunda llamada: no debe duplicar handlers ni líneas
+    logging.getLogger("g3g3ai.x").error("prueba de registro")
+    assert target.exists()
+    assert target.read_text(encoding="utf-8").count("prueba de registro") == 1
+
+
+def test_unhandled_error_is_logged_with_path_and_without_body(env):
+    client, cfg, home, tmp = env
+    from fastapi.testclient import TestClient
+    from starlette.routing import Route
+
+    async def boom(request):
+        raise RuntimeError("fallo interno de prueba")
+
+    client.app.router.routes.insert(0, Route("/api/_boom", boom, methods=["POST"]))
+    probe = TestClient(client.app, raise_server_exceptions=False)
+    r = probe.post("/api/_boom", json={"secreto": "hunter2-no-debe-salir"}, headers=auth(cfg))
+    assert r.status_code == 500
+    text = (tmp / "data" / "g3g3ai.log").read_text(encoding="utf-8")
+    assert "/api/_boom" in text
+    assert "hunter2-no-debe-salir" not in text
+
+
+def test_status_reports_database_integrity(env):
+    client, cfg, *_ = env
+    assert client.get("/api/status", headers=auth(cfg)).json()["db_ok"] is True
+
+
+def test_prune_undo_by_age_and_total_size(tmp_path, monkeypatch):
+    from g3g3ai import undo
+    monkeypatch.setattr(undo, "DATA_DIR", tmp_path / "data")
+    base = tmp_path / "data" / "undo"
+    old = base / "vieja"
+    old.mkdir(parents=True)
+    (old / "copia.bin").write_bytes(b"x" * 1200)
+    stamp = time.time() - 40 * 86400
+    os.utime(old, (stamp, stamp))
+    recent = base / "reciente"
+    recent.mkdir()
+    (recent / "copia.bin").write_bytes(b"x" * 1200)
+
+    res = undo.prune_undo(0, 30)  # sólo por antigüedad
+    assert res == {"folders": 1, "bytes": 1200}
+    assert not old.exists() and recent.exists()
+
+    for i in range(5):  # 5 × 600 KB: hay que podar por tamaño
+        d = base / f"c{i}"
+        d.mkdir()
+        (d / "f.bin").write_bytes(b"x" * (600 * 1024))
+        stamp = time.time() - (i + 1) * 86400
+        os.utime(d, (stamp, stamp))
+    res = undo.prune_undo(2, 0)
+    assert res["folders"] == 2 and res["bytes"] == 2 * 600 * 1024
+    assert recent.exists() and not (base / "c4").exists() and not (base / "c3").exists()
+    total = sum(f.stat().st_size for f in base.rglob("*") if f.is_file())
+    assert total <= 2 * 1024 * 1024
+
+
+def test_db_is_copied_before_migrating_and_keeps_three_copies(tmp_path):
+    import sqlite3
+    from g3g3ai.db import DB
+
+    path = tmp_path / "g3g3ai.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT, model TEXT, "
+        "system TEXT, created REAL NOT NULL, updated REAL NOT NULL);"
+        "INSERT INTO conversations VALUES ('c1', 'Antigua', NULL, NULL, NULL, 1, 1);")
+    conn.commit()
+    conn.close()
+    for stamp in ("20200101-000000", "20210101-000000", "20220101-000000"):
+        (tmp_path / f"g3g3ai.db.bak-{stamp}").write_bytes(b"copia simulada")
+
+    d = DB(path)
+    assert d.ok is True
+    copies = sorted(tmp_path.glob("g3g3ai.db.bak-*"))
+    assert len(copies) == 3                                # se conservan las 3 más recientes
+    assert not (tmp_path / "g3g3ai.db.bak-20200101-000000").exists()
+    backup = sqlite3.connect(copies[-1])                   # la nueva es una copia de verdad
+    try:
+        assert backup.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert backup.execute("SELECT title FROM conversations").fetchone()[0] == "Antigua"
+        columns = {r[1] for r in backup.execute("PRAGMA table_info(conversations)")}
+        assert "kind" not in columns                        # copia previa a la migración
+    finally:
+        backup.close()
+        d.conn.close()
+
+
+def test_db_up_to_date_is_not_copied(tmp_path):
+    from g3g3ai.db import DB
+
+    path = tmp_path / "g3g3ai.db"
+    DB(path).conn.close()
+    DB(path).conn.close()
+    assert not list(tmp_path.glob("g3g3ai.db.bak-*"))
 

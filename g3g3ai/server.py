@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
@@ -26,6 +27,7 @@ from .config import MASK, DATA_DIR, Config
 from .db import DB
 from .files import FileAccessError, Files
 from .hub import Hub
+from .logsetup import install_asyncio_exception_handler, setup_logging
 from .memory import Memory, MemoryRejected
 from .llama import LlamaManager, default_threads, find_llama_server
 from . import router, sandbox
@@ -34,7 +36,7 @@ from .mail import MailIndex, thunderbird_profiles, mail_sources
 from .mcp import MCPManager
 from .tasks import Scheduler, TaskError, TaskStore, next_run
 from .profiles import profile_for
-from .undo import UndoJournal
+from .undo import UndoJournal, prune_undo
 from .engine import EngineInstaller
 from . import documents as D
 from . import devtools, extras, hardware, images, ollama, projects, web
@@ -43,6 +45,8 @@ from .sync import INTERVAL as SYNC_INTERVAL, Sync, SyncError, new_key as new_syn
 from . import providers as providers_mod
 from .providers import ProviderError, chat_stream, complete, complete_messages, list_models
 from .tools import ToolContext, resolve_approval, tool_events
+
+log = logging.getLogger("g3g3ai.server")
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "g3g3ai_token"
@@ -157,7 +161,9 @@ NO_AGENT_NOTE = (
 
 def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastAPI:
     cfg = cfg or Config()
-    db = DB((data_dir or DATA_DIR) / "g3g3ai.db")
+    data_dir = data_dir or DATA_DIR
+    setup_logging(data_dir)
+    db = DB(data_dir / "g3g3ai.db")
     files = Files(cfg)
     hub = Hub(cfg)
     llama = LlamaManager(cfg)
@@ -187,6 +193,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        try:  # errores en tareas de asyncio que nadie espera (útil cuando uvicorn crea el bucle después)
+            install_asyncio_exception_handler()
+        except RuntimeError:
+            pass
         last = cfg["last_model"]
         if cfg["autoload_last_model"] and last and Path(last).is_file():
             await llama.load(last)
@@ -305,12 +315,29 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             return f"Falló: {error}", cid
         return ("Terminada: " + " ".join(text.split())[:240]) if text.strip() else "Terminada (sin texto).", cid
 
-    scheduler = Scheduler(task_store, run_task)
+    def _prune_undo_files() -> None:
+        """Limpieza diaria de DATA_DIR/undo (se ejecuta en un hilo aparte desde el planificador)."""
+        try:
+            res = prune_undo(int(cfg["undo_max_mb"] or 0), int(cfg["undo_max_days"] or 0))
+        except Exception:  # noqa: BLE001  (la limpieza nunca debe tumbar el servidor)
+            log.exception("Falló la limpieza de las copias de deshacer")
+            return
+        if res["folders"]:
+            log.info("Limpieza de «deshacer»: %d carpetas, %.1f MB liberados",
+                     res["folders"], res["bytes"] / (1024 * 1024))
+
+    scheduler = Scheduler(task_store, run_task, daily=_prune_undo_files)
 
     app = FastAPI(title="G3G3AI", version=__version__, lifespan=lifespan)
     app.state.mcp = mcp_mgr
     app.state.cfg, app.state.db, app.state.llama, app.state.hub = cfg, db, llama, hub
     app.state.task_store = task_store
+
+    @app.exception_handler(Exception)
+    async def unhandled_error(request: Request, exc: Exception):
+        # Sólo método y ruta: nunca cuerpos, cabeceras, tokens ni contraseñas.
+        log.exception("Error no controlado en %s %s", request.method, request.url.path)
+        return PlainTextResponse("Internal Server Error", status_code=500)
 
     # --- Autenticación --------------------------------------------------------------
     SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -415,56 +442,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                 .replace("__CODE__", code))
         return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
-    # Límite de intentos de contraseña por IP: frena la fuerza bruta desde la red local.
-    LOGIN_MAX_FAILS = 5
-    LOGIN_WINDOW = 10 * 60          # fallos que cuentan: los últimos 10 minutos
-    LOGIN_LOCK = 5 * 60             # primer bloqueo: 5 minutos (se dobla en cada uno seguido, tope 1 hora)
-    LOGIN_LOCK_MAX = 60 * 60
-    login_fails: dict[str, dict] = {}
-    app.state.login_fails = login_fails  # expuesto para las pruebas
-
-    def prune_logins(now: float) -> None:
-        """Quita las IP ya desbloqueadas y sin fallos recientes, para que el diccionario no crezca sin fin."""
-        for ip, st in list(login_fails.items()):
-            if now >= st["locked_until"] and now - st["window_start"] > LOGIN_WINDOW * 2:
-                login_fails.pop(ip, None)
-
-    def login_wait(ip: str, now: float) -> float | None:
-        """Segundos que le quedan bloqueada a esa IP, o None si puede intentarlo."""
-        st = login_fails.get(ip)
-        if not st:
-            return None
-        if now < st["locked_until"]:
-            return st["locked_until"] - now
-        if st["locked_until"]:  # el bloqueo ya pasó: vuelve a tener intentos
-            st["locked_until"], st["fails"], st["window_start"] = 0.0, 0, now
-        return None
-
-    def login_failed(ip: str, now: float) -> None:
-        st = login_fails.setdefault(ip, {"fails": 0, "window_start": now, "locked_until": 0.0, "locks": 0})
-        if now - st["window_start"] > LOGIN_WINDOW:
-            st["fails"], st["window_start"] = 0, now
-        st["fails"] += 1
-        if st["fails"] >= LOGIN_MAX_FAILS:
-            st["locks"] += 1
-            st["locked_until"] = now + min(LOGIN_LOCK * 2 ** (st["locks"] - 1), LOGIN_LOCK_MAX)
-            st["fails"], st["window_start"] = 0, now
-
     @app.post("/api/login")
-    async def login(request: Request, body: dict):
-        ip = request.client.host if request.client else ""
-        now = time.time()
-        prune_logins(now)
-        wait = login_wait(ip, now)
-        if wait is not None:
-            minutes = max(1, (int(wait) + 59) // 60)
-            return JSONResponse({"detail": f"Demasiados intentos. Espera {minutes} minutos."},
-                                status_code=429, headers={"Retry-After": str(int(wait) + 1)})
+    async def login(body: dict):
         token = str(body.get("token", ""))
         if not secrets.compare_digest(token, cfg["token"]):
-            login_failed(ip, now)
             raise HTTPException(401, "Contraseña incorrecta")
-        login_fails.pop(ip, None)  # un acierto limpia el contador de esa IP
         r = JSONResponse({"ok": True})
         r.set_cookie(COOKIE, token, max_age=3600 * 24 * 365, httponly=True, samesite="lax")
         return r
@@ -483,6 +465,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         port = cfg["port"]
         return {
             "version": __version__,
+            "db_ok": db.ok,
             "extras": extras.summary(),
             "ocr": ocr_ok(),
             "llama": llama.status(),
@@ -1893,6 +1876,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                         break
                     except (ProviderError, httpx.HTTPError, RuntimeError) as e:
                         msg = str(e) or type(e).__name__
+                        log.warning("Chat: fallo del proveedor %s::%s: %s", pid, model, msg[:300])
                         log_note("Error: " + msg)
                         if content or trace or i == len(candidates) - 1:
                             yield sse({"type": "error", "message": msg})

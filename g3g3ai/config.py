@@ -80,7 +80,11 @@ DEFAULTS: dict = {
     # Rutas protegidas: nadie las ve desde G3G3AI (ni la IA ni la interfaz remota).
     "blocked_paths": [],  # se rellena con default_blocked() al crear la configuración
     # Tamaño máximo de un archivo que se sube desde la interfaz o el móvil (en MB; 0 = sin límite).
-    "upload_max_mb": 512,
+    "upload_max_mb": 0,
+    # Copias de «deshacer» que se conservan (DATA_DIR/undo): se borran las conversaciones más antiguas al pasar el
+    # límite total o los días indicados (0 = sin límite en cada caso).
+    "undo_max_mb": 0,
+    "undo_max_days": 0,
     # Aislamiento de comandos (Linux: bubblewrap). "auto" = usarlo si está disponible.
     "command_sandbox": "auto",
     # Visión: modelo que describe imágenes a los modelos que no las ven ("" = el local si tiene visión)
