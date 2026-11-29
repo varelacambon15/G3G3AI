@@ -14,6 +14,11 @@ from pathlib import Path
 
 TEXT_LIMIT = 200_000  # caracteres máximos leídos de un archivo de texto
 
+# Límites de grep_files: al llegar a cualquiera, se corta y se explica por qué (ver Files.grep).
+GREP_DEADLINE = 60        # segundos de búsqueda
+GREP_MAX_FILES = 100_000  # archivos revisados como máximo
+GREP_MAX_TEXT = 10_000_000  # bytes por archivo de texto (los documentos van aparte)
+
 
 DOC_SEARCH_EXT = {".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".docx", ".docm", ".dotx", ".pptx", ".pptm", ".pdf",
                   ".odt", ".ods", ".odp"}
@@ -195,8 +200,9 @@ class Files:
         return out
 
     def grep(self, pattern: str, path: str | None = None, glob: str = "", ignore_case: bool = False,
-             max_results: int = 100, context: int = 0) -> dict:
-        """Busca un texto o una expresión regular DENTRO de los archivos de texto de una carpeta."""
+             max_results: int = 500, context: int = 0) -> dict:
+        """Busca un texto o una expresión regular DENTRO de los archivos de texto de una carpeta.
+        Se corta (con `truncated` y `reason`) al llegar a los 60 s, a 100.000 archivos o a `max_results`."""
         import re
         import time
         base = self.resolve(path)
@@ -208,8 +214,9 @@ class Files:
             note = "(el patrón no era una expresión regular válida: se buscó como texto literal)"
         globs = [g.strip().lower() for g in glob.split(",") if g.strip()]
         skip_dirs = {"node_modules", "__pycache__", "venv", ".venv", "dist", "build", "target", "site-packages"}
-        results, scanned, files_with, truncated = [], 0, set(), False
-        deadline = time.time() + 20
+        results, scanned, files_with = [], 0, set()
+        truncated, reason = False, ""
+        deadline = time.time() + GREP_DEADLINE
         files = [base] if base.is_file() else []
         if base.is_dir():
             for dirpath, dirnames, filenames in os.walk(base):
@@ -225,12 +232,15 @@ class Files:
                 continue
             if fp.name.startswith(".") and not base.is_file() or self.is_blocked(fp):
                 continue
-            if scanned >= 20000 or time.time() > deadline:
-                truncated = True
+            if time.time() > deadline:
+                truncated, reason = True, f"el límite de tiempo ({GREP_DEADLINE} s)"
+                break
+            if scanned >= GREP_MAX_FILES:
+                truncated, reason = True, f"el límite de archivos revisados ({GREP_MAX_FILES})"
                 break
             doc = fp.suffix.lower() in DOC_SEARCH_EXT
             try:
-                if fp.stat().st_size > (40_000_000 if doc else 2_000_000):
+                if fp.stat().st_size > (40_000_000 if doc else GREP_MAX_TEXT):
                     continue
                 if doc:                       # Excel, Word, PowerPoint, PDF: se busca en su texto (mismas líneas que read_file)
                     text = _doc_search_text(fp)
@@ -254,11 +264,12 @@ class Files:
                     shown = f"[hoja «{sheet}»] {line}" if sheet and not line.startswith("--- Hoja ") else line
                     results.append({"path": str(fp), "line": i + 1, "text": shown, "block": block})
                     if len(results) >= max_results:
-                        truncated = True
+                        truncated, reason = True, f"el límite de resultados ({max_results})"
                         break
             if len(results) >= max_results:
                 break
-        return {"results": results, "files": len(files_with), "scanned": scanned, "truncated": truncated, "note": note}
+        return {"results": results, "files": len(files_with), "scanned": scanned, "truncated": truncated,
+                "reason": reason, "note": note}
 
     def safe_child(self, directory: str | None, filename: str) -> Path:
         name = Path(filename).name  # evita ../ en el nombre subido

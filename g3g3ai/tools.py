@@ -36,7 +36,9 @@ READ_LIMIT_FOR_AI = 30_000
 OUTPUT_LIMIT = 20_000
 SCRATCH_EXT = {".py", ".js", ".ts", ".ps1", ".bat", ".cmd", ".sh", ".json", ".log", ".tmp", ".pyc", ".mjs", ".cjs"}
 TOOL_RESULT_PREVIEW = 800
-APPROVAL_TIMEOUT = 900
+APPROVAL_TIMEOUT = 900      # segundos: si nadie responde una aprobación, se cancela sola (margen para responder desde el móvil)
+COMMAND_TIMEOUT = 600       # segundos por defecto para un comando (máximo admitido 7200)
+OUTPUT_KEEP_DAYS = 7        # los logs de salida completa (DATA_DIR/outputs) se borran a los 7 días
 
 # Aprobaciones pendientes: id -> Future[str] ("yes" | "always" | "no").
 PENDING: dict[str, asyncio.Future] = {}
@@ -183,7 +185,7 @@ ALL_SPECS = {
                             "glob": {"type": "string", "description": "Filtrar por nombre de archivo, p.ej. '*.py' o '*.js,*.html'"},
                             "ignore_case": {"type": "boolean"},
                             "context": {"type": "integer", "description": "Líneas de contexto alrededor (0-5)"},
-                            "max_results": {"type": "integer", "description": "Por defecto 100"}}, ["pattern"])),
+                            "max_results": {"type": "integer", "description": "Por defecto 100, máximo 500"}}, ["pattern"])),
     "system_info": ("Datos del equipo del usuario: sistema, procesador, memoria, gráfica, disco libre, y qué modelo local de IA "
                     "encaja mejor en él. Úsalo en vez de pedir al usuario que ejecute comandos para ver su hardware.",
                     _schema({})),
@@ -293,7 +295,7 @@ ALL_SPECS = {
                     "Úsalo para compilar, probar, instalar o inspeccionar el sistema.",
                     _schema({"command": {"type": "string"},
                              "cwd": {"type": "string", "description": "Carpeta de trabajo (opcional)"},
-                             "timeout": {"type": "integer", "description": "Segundos, por defecto 120"},
+                             "timeout": {"type": "integer", "description": "Segundos, por defecto 600 (máximo 7200)"},
                              "unsandboxed": {"type": "boolean", "description":
                                              "true sólo si el comando necesita escribir fuera de las carpetas permitidas "
                                              "(p.ej. flatpak install --user, cambiar ~/.config). Siempre pide permiso."}},
@@ -466,10 +468,16 @@ class ToolContext:
         if name in COMMAND_TOOLS:
             return self.cfg["ai_commands"] or "off"
         if name in ("mail_search", "mail_read"):
-            return "ask"  # el correo es lo más privado: pide permiso (puede marcarse «permitir siempre aquí»)
+            return self.cfg["ai_email"] or "ask"  # el correo es lo más privado: por defecto «Preguntar»
         if name.startswith("mcp__"):
-            return "ask"  # herramientas externas: siempre con permiso (se puede «permitir siempre aquí»)
+            return self.cfg["ai_mcp"] or "auto"  # herramientas MCP externas: por defecto «Automático»
         return "auto"
+
+    def auto_is_auto(self, name: str) -> bool:
+        """¿Es una herramienta cuyo permiso «Automático» ejecuta sin preguntar aunque haya avisos?
+        Sólo las que dependen de una clave de permisos del usuario (ai_write, ai_commands, ai_email, ai_mcp)."""
+        return (name in WRITE_TOOLS or name in COMMAND_TOOLS
+                or name in ("mail_search", "mail_read") or name.startswith("mcp__"))
 
     # Grupos de herramientas que a un modelo local sólo se le ofrecen si la conversación va de eso (o ya los usó):
     # cada herramienta cuesta tokens en CADA turno y, en un equipo sin gráfica, eso son segundos o minutos.
@@ -1134,12 +1142,15 @@ class ToolContext:
         if name == "grep_files":
             ctxn = max(0, min(int(a.get("context") or 0), 5))
             r = f.grep(str(a["pattern"]), a.get("path"), str(a.get("glob") or ""), bool(a.get("ignore_case")),
-                       max(1, min(int(a.get("max_results") or 100), 300)), ctxn)
+                       max(1, min(int(a.get("max_results") or 100), 500)), ctxn)
             if not r["results"]:
                 return (f"Sin coincidencias para «{a['pattern']}» ({r['scanned']} archivos revisados)."
                         + (" " + r["note"] if r["note"] else ""))
-            out = [f"{len(r['results'])} coincidencias en {r['files']} archivos" + (" (hay más: afina el patrón o la carpeta)" if r["truncated"] else "")
-                   + (" " + r["note"] if r["note"] else "")]
+            cab = f"{len(r['results'])} coincidencias en {r['files']} archivos"
+            if r["truncated"]:
+                cab += (f" — RESULTADO INCOMPLETO: se cortó por {r.get('reason') or 'un límite interno'}. "
+                        "Afina el patrón, la carpeta o el glob y repite la búsqueda por partes.")
+            out = [cab + (" " + r["note"] if r["note"] else "")]
             if ctxn:
                 last = None
                 for m in r["results"]:
@@ -1562,7 +1573,7 @@ class ToolContext:
 
     def _run_command(self, a: dict) -> str:
         cwd = self.files.resolve(a["cwd"]) if a.get("cwd") else self.workdir()
-        timeout = min(int(a.get("timeout") or 120), 1800)
+        timeout = min(int(a.get("timeout") or COMMAND_TIMEOUT), 7200)
         from . import extras
         env = extras.command_env() or dict(os.environ)
         env.setdefault("PYTHONIOENCODING", "utf-8")    # Python en Windows: sin esto, tildes y «→» rompen el print al ir a una tubería
@@ -1605,14 +1616,34 @@ class ToolContext:
             time.sleep(0.05)
         t.join(timeout=2)
         out = "".join(chunks)
+        extra = ""
         if len(out) > OUTPUT_LIMIT:
+            extra = f"\nSalida completa en {_save_output_log(out)}"
             out = "[... salida recortada ...]\n" + out[-OUTPUT_LIMIT:]
         if reason:
-            return f"{reason}\n{out}"
+            return f"{reason}\n{out}{extra}"
         tag = " (aislado)" if sandboxed else ""
         if not out.strip():
             out = "(el comando no imprimió nada)"
-        return f"Código de salida{tag}: {proc.returncode}\n{out}"
+        return f"Código de salida{tag}: {proc.returncode}\n{out}{extra}"
+
+
+def _save_output_log(text: str) -> Path:
+    """Guarda la salida COMPLETA de un comando en DATA_DIR/outputs/<fecha>-<id>.log y borra los que tengan
+    más de OUTPUT_KEEP_DAYS días. Devuelve la ruta, que se incluye en el resultado del comando."""
+    from .config import DATA_DIR
+    d = DATA_DIR / "outputs"
+    d.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for f in d.glob("*.log"):
+        try:
+            if now - f.stat().st_mtime > OUTPUT_KEEP_DAYS * 86400:
+                f.unlink()
+        except OSError:
+            continue   # un log que no se puede borrar no detiene el trabajo
+    p = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
+    p.write_text(text, "utf-8", errors="replace")
+    return p
 
 
 def _decode_output(raw: bytes) -> str:
@@ -1726,7 +1757,16 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
             result = error
         else:
             mode = ctx.mode(name)
-            must_ask = mode == "ask" or bool(strong) or (mode == "auto" and bool(soft))
+            # «Automático» es automático en las herramientas con permiso propio (escritura, comandos, correo y MCP):
+            # los avisos —incluidos los fuertes, p. ej. la lista WARN de sandbox o trabajar sin aislamiento— no
+            # fuerzan confirmación. El resto (app_settings, github…) sigue preguntando con sus avisos de siempre;
+            # con «Preguntar» todo pregunta como siempre, y con «off» sólo los avisos fuertes lo harían.
+            if mode == "ask":
+                must_ask = True
+            elif mode == "auto" and ctx.auto_is_auto(name):
+                must_ask = False
+            else:
+                must_ask = bool(strong) or (mode == "auto" and bool(soft))
             if name == "run_command" and not strong and (ctx.command_allowed(args.get("command"))
                                                          or ctx.trusted_command(args.get("command"), args.get("cwd"))):
                 must_ask = False  # regla «permitir siempre» del usuario o comando de desarrollo de confianza
@@ -1746,6 +1786,7 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 must_ask = False
             if must_ask:
                 aid = uuid.uuid4().hex[:10]
+                timed_out = False
                 fut = asyncio.get_running_loop().create_future()
                 PENDING[aid] = fut
                 yield {"type": "approval", "id": aid, "name": name, "args": args, "diff": ctx.preview(name, args),
@@ -1756,7 +1797,7 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 try:
                     answer = await asyncio.wait_for(fut, APPROVAL_TIMEOUT)
                 except asyncio.TimeoutError:
-                    answer = "no"
+                    answer, timed_out = "no", True
                 finally:
                     PENDING.pop(aid, None)
                 if answer == "always" and not strong:
@@ -1765,7 +1806,8 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                     ctx.add_command_rule(str(args.get("command", "")))
                 yield {"type": "approval_result", "id": aid, "approved": answer in ("yes", "always", "rule")}
                 if answer not in ("yes", "always", "rule"):
-                    result = "El usuario ha denegado esta acción. Pregunta o propón otra alternativa."
+                    result = ("El usuario no respondió a la aprobación en 15 minutos; no se ejecutó." if timed_out
+                              else "El usuario ha denegado esta acción. Pregunta o propón otra alternativa.")
     if result is None and name == "run_command":
         # La salida del comando se emite mientras se ejecuta; si la conversación se cancela, se mata el comando.
         import queue

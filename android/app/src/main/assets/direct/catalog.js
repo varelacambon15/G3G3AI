@@ -148,6 +148,18 @@ window.G3_CATALOG = [
   "needs_key": true
  },
  {
+  "id": "zai-coding",
+  "name": "Z.ai GLM Coding Plan",
+  "type": "openai",
+  "base_url": "https://api.z.ai/api/coding/paas/v4",
+  "key_url": "https://z.ai/manage-apikey/apikey-list",
+  "description": "Modelos GLM con tu suscripción GLM Coding Plan: gasta la cuota del plan (5 horas/semana/mes) en vez de pago por uso.",
+  "tags": [
+   "suscripción"
+  ],
+  "needs_key": true
+ },
+ {
   "id": "qwen",
   "name": "Alibaba Qwen (DashScope)",
   "type": "openai",

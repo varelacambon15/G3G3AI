@@ -134,8 +134,10 @@ DEFAULTS: dict = {
     "voice_model": "ggml-small-q5_1.bin",
     "voice_binary": "",         # ruta a whisper-cli (vacío = autodetectar)
     # Permisos del modo agente: "off" | "ask" (pide confirmación) | "auto"
-    "ai_write": "ask",
-    "ai_commands": "ask",
+    "ai_write": "auto",
+    "ai_commands": "auto",
+    "ai_email": "ask",          # el correo es lo más privado: por defecto pide permiso
+    "ai_mcp": "auto",           # herramientas MCP externas (servidores propios del usuario)
     "agent_workdir": str(HOME / "G3G3AI-trabajo"),
     # Modo Auto: alterna entre un modelo rápido (local) y uno potente (API).
     "router_mode": "smart",  # smart | local_first | api_first
@@ -143,8 +145,8 @@ DEFAULTS: dict = {
     "router_strong": "deepseek::deepseek-chat",
     # Chat
     "default_system_prompt": BASE_PROMPT,
-    # Pasos máximos (llamadas a herramientas) por respuesta del agente
-    "agent_max_steps": 40,
+    # Pasos máximos (llamadas a herramientas) por respuesta del agente (0 = sin límite)
+    "agent_max_steps": 100,
     "temperature": 0.7,
     "max_tokens": 8192,
     # Proveedores API externos.
@@ -255,7 +257,8 @@ class Config:
             except (OSError, json.JSONDecodeError):
                 pass
         changed = self._migrate()
-        if not self.data.get("blocked_paths"):
+        # Una lista vacía GUARDADA se respeta (el usuario la quitó a propósito); sólo se rellena si la clave no existe.
+        if "blocked_paths" not in self._stored_keys or self.data.get("blocked_paths") is None:
             self.data["blocked_paths"] = default_blocked()
             changed = True
         if not self.data.get("token"):

@@ -19,7 +19,8 @@ import httpx
 
 from . import tools as T
 
-MAX_TOOL_STEPS = 25
+MAX_TOOL_STEPS = 100          # pasos con herramientas por defecto (sincronizado con «agent_max_steps» en config)
+HARD_STEP_CAP = 500           # tope duro interno incluso con «sin límite»: corta bucles sin fin
 ANTHROPIC_MIN_TOKENS = 16000
 OPENAI_MIN_TOKENS = 8192      # los modelos que razonan gastan parte del límite antes de responder
 MAX_CONTINUATIONS = 3         # reanudaciones automáticas si la respuesta se corta por longitud
@@ -99,12 +100,17 @@ def extract_text_tool_calls(content: str, names: set) -> tuple[list[tuple[str, s
 
 
 def steps_for(ctx) -> int:
+    """Pasos con herramientas de una respuesta: el valor configurado («agent_max_steps»); 0 = sin límite
+    para el usuario, aunque se aplica un tope duro interno (HARD_STEP_CAP) por seguridad contra bucles."""
     if not ctx:
         return MAX_CONTINUATIONS + 2  # charla normal: sólo hacen falta reanudaciones por longitud
     try:
-        return max(5, int(ctx.cfg["agent_max_steps"] or MAX_TOOL_STEPS))
+        n = int(ctx.cfg["agent_max_steps"])
     except (TypeError, ValueError):
-        return MAX_TOOL_STEPS
+        n = MAX_TOOL_STEPS
+    if n <= 0:
+        return HARD_STEP_CAP
+    return max(5, min(n, HARD_STEP_CAP))
 
 
 def limit_message(ctx) -> str:
@@ -368,7 +374,82 @@ def limits_kind(p: dict) -> str | None:
         return "openrouter"
     if "api.deepseek.com" in b:
         return "deepseek"
+    if "api.z.ai" in b or "open.bigmodel.cn" in b:
+        return "zai"   # pago por uso y suscripción GLM Coding Plan comparten el monitor de cuota
     return None
+
+
+_ZAI_METER_NAMES = [
+    ("hour", "5 horas"), ("5h", "5 horas"), ("rolling", "5 horas"),
+    ("week", "Semana"), ("month", "Mes"), ("mcp", "Herramientas MCP"), ("tool", "Herramientas MCP"),
+]
+
+
+def _zai_meter_name(tid: str) -> str:
+    """Nombre legible de un medidor de Z.ai a partir de su tipo (formato no garantizado)."""
+    t = str(tid or "").lower()
+    for k, n in _ZAI_METER_NAMES:
+        if k in t:
+            return n
+    return (str(tid or "").replace("_", " ").strip().capitalize() or "Uso")
+
+
+def _zai_reset(v) -> str | None:
+    """nextResetTime en milisegundos o segundos → ISO 8601 UTC (lo que pinta la interfaz ya entiende)."""
+    import time as _time
+    if v in (None, "", 0):
+        return None
+    if isinstance(v, (int, float)):
+        ts = v / 1000 if v > 1e11 else v
+        try:
+            return _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(ts))
+        except (ValueError, OverflowError):
+            return None
+    return str(v)
+
+
+def _zai_meters(payload, code: int) -> dict:
+    """Convierte la respuesta del monitor de cuota de Z.ai (formato NO garantizado) en medidores.
+    Busca en data.limits (o data) elementos con type/unit, percentage/percent o usage/currentValue más
+    total/limit, y nextResetTime. Si no se reconoce nada, lanza ProviderError; nunca muestra la clave."""
+    d = payload.get("data") if isinstance(payload, dict) else None
+    items = None
+    if isinstance(d, dict) and isinstance(d.get("limits"), list):
+        items = d["limits"]
+    elif isinstance(d, list):
+        items = d
+    elif isinstance(payload, dict) and isinstance(payload.get("limits"), list):
+        items = payload["limits"]
+    meters = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        pct = _num(it.get("percentage"))
+        if pct is None:
+            pct = _num(it.get("percent"))
+        if pct is not None and 0 < pct < 1:
+            pct *= 100   # alguna respuesta lo da como fracción (0.35) en vez de porcentaje
+        if pct is None:
+            used = _num(it.get("usage"))
+            if used is None:
+                used = _num(it.get("currentValue"))
+            if used is None:
+                used = _num(it.get("used"))
+            total = _num(it.get("total"))
+            if total is None:
+                total = _num(it.get("limit"))
+            if used is not None and total:
+                pct = used / total * 100
+        if pct is None:
+            continue
+        tid = str(it.get("type") or it.get("unit") or it.get("name") or it.get("id") or "uso")
+        pct = max(0.0, min(100.0, pct))
+        meters.append({"id": tid, "name": _zai_meter_name(tid), "percent": int(round(pct)),
+                       "status": "rate-limited" if pct >= 100 else "ok",
+                       "resets_at": _zai_reset(it.get("nextResetTime") or it.get("next_reset_time"))})
+    if not meters:
+        raise ProviderError(f"No se pudo interpretar la respuesta del monitor de cuota de Z.ai (HTTP {code}).")
+    return {"kind": "zai", "meters": meters}
 
 
 async def provider_limits(p: dict, fresh: bool = False) -> dict:
@@ -409,6 +490,19 @@ async def provider_limits(p: dict, fresh: bool = False) -> dict:
             d = (r.json() or {}).get("data") or {}
             out = {"kind": kind, "credits": {"used": d.get("usage"), "limit": d.get("limit"),
                                               "remaining": d.get("limit_remaining"), "currency": "USD"}}
+        elif kind == "zai":
+            m = re.match(r"(https?://[^/]+)", p.get("base_url") or "")
+            url = (m.group(1) if m else "https://api.z.ai") + "/api/monitor/usage/quota/limit"
+            apikey = p.get("api_key") or ""
+            hh = {k: v for k, v in h.items() if k != "Authorization"}
+            # El plan de Z.ai autentica con la clave tal cual (sin «Bearer»); si pide OAuth, se reintenta con él.
+            r = await c.get(url, headers={**hh, "Authorization": apikey})
+            if r.status_code == 401 and apikey:
+                r = await c.get(url, headers={**hh, "Authorization": f"Bearer {apikey}"})
+            if r.status_code in (401, 403):
+                raise ProviderError(f"La clave de Z.ai no es válida para consultar el plan (HTTP {r.status_code}).")
+            r.raise_for_status()
+            out = _zai_meters(r.json(), r.status_code)
         else:
             r = await c.get("https://api.deepseek.com/user/balance", headers=h)
             r.raise_for_status()

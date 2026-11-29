@@ -18,7 +18,7 @@ import time
 import uuid
 
 CHECK_EVERY = 20      # segundos entre comprobaciones del planificador
-MIN_INTERVAL = 5      # minutos
+MIN_INTERVAL = 1      # minutos
 CATCH_UP = 6 * 3600   # una tarea vencida hace menos de esto se ejecuta al arrancar; más antigua, se salta a la siguiente
 
 SCHEMA = """
@@ -47,7 +47,7 @@ def validate_schedule(s) -> dict:
         except (TypeError, ValueError):
             raise TaskError("Indica cada cuántos minutos")
         if n < MIN_INTERVAL:
-            raise TaskError(f"El intervalo mínimo es {MIN_INTERVAL} minutos")
+            raise TaskError(f"El intervalo mínimo es {MIN_INTERVAL} minuto" + ("s" if MIN_INTERVAL != 1 else ""))
         return {"kind": "interval", "minutes": n}
     if kind == "daily":
         m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(s.get("time", "")))

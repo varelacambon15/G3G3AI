@@ -30,7 +30,9 @@ const FIELDS = [
   ["autoload_last_model", "Cargar el último modelo al arrancar", "checkbox"],
   ["file_roots", "Carpetas visibles (una por línea)", "lines", "La interfaz y la IA sólo pueden ver (leer) estas carpetas."],
   ["ai_write", "Agente: escribir/editar archivos", "perm"],
-  ["ai_commands", "Agente: ejecutar comandos", "perm", "«Preguntar» muestra cada acción para que la apruebes (también desde el móvil). Con aislamiento activo, los comandos sólo pueden escribir en las carpetas modificables; sin él, siempre se pide confirmación. Los comandos peligrosos se bloquean."],
+  ["ai_commands", "Agente: ejecutar comandos", "perm", "«Preguntar» muestra cada acción para que la apruebes (también desde el móvil); «Automático» las ejecuta sin preguntar. Los comandos peligrosos (borrar el sistema, formatear…) se bloquean siempre, y en Linux el aislamiento sigue activo."],
+  ["ai_email", "Agente: buscar y leer tu correo", "perm", "«Preguntar» pide permiso en cada búsqueda o lectura (puedes marcar «permitir siempre» en esa conversación); «Automático» no pregunta. Sólo lectura: nunca envía nada."],
+  ["ai_mcp", "Agente: herramientas MCP externas", "perm", "Herramientas de los servidores MCP que configures. «Preguntar» pide permiso cada vez; «Automático» las ejecuta sin preguntar."],
   ["agent_max_steps", "Pasos máximos del agente por respuesta", "number", "Cada llamada a una herramienta es un paso. Si se agota, escribe «continúa»."],
   ["agent_workdir", "Carpeta de trabajo del agente", "text", "Debe estar dentro de las carpetas que la IA puede modificar."],
   ["ai_game_write", "🎮 La IA puede trabajar con los juegos de Steam", "checkbox", "Lee y, pidiendo permiso cada vez, modifica las carpetas de los juegos y sus prefijos de Proton. Antes de cambiar un archivo guarda una copia «.g3g3ai-original»."],
@@ -228,7 +230,7 @@ const ADVANCED_KEYS = new Set(("context_budget router_mode router_fast router_st
 const SETTINGS_SECTION = {};
 for (const [sec, keys] of Object.entries({
   local: "image_provider image_model image_mode image_size image_dir sd_steps sd_cfg sd_max_side models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_extra_args autoload_last_model hf_token agent_temperature local_thinking voice_engine voice_language voice_binary",
-  agent: "file_roots ai_write ai_commands agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile github_token",
+  agent: "file_roots ai_write ai_commands ai_email ai_mcp agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile github_token",
   mail: "mcp_servers mail_paths mcp_default_model", data: "monthly_budget_usd model_prices", access: "localhost_without_token port",
 })) for (const k of keys.split(" ")) SETTINGS_SECTION[k] = sec;
 const SETTINGS_TITLES = { general: "General", providers: "", agent: "Agente y permisos", local: "Modelos locales e imágenes", mail: "Correo e integraciones", data: "Datos y uso", access: "Acceso" };
