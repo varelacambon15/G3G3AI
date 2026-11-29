@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 import uuid
@@ -164,15 +165,34 @@ class Hub:
                 for f in d["files"]:
                     r = await c.head(f"{HF}/{d['repo']}/resolve/main/{f}")
                     d["total"] += int(r.headers.get("content-length") or r.headers.get("x-linked-size") or 0)
+                hashes = await self._remote_hashes(c, d["repo"])
                 for f in d["files"]:
-                    await self._download_one(c, d, f, dest_dir / Path(f).name)
+                    await self._download_one(c, d, f, dest_dir / Path(f).name, hashes.get(f))
             d["status"] = "done"
         except asyncio.CancelledError:
             d["status"] = "cancelled"
         except Exception as e:  # noqa: BLE001
             d["status"], d["error"] = "error", str(e)
 
-    async def _download_one(self, c: httpx.AsyncClient, d: dict, f: str, target: Path):
+    async def _remote_hashes(self, c: httpx.AsyncClient, repo: str) -> dict[str, str]:
+        """SHA-256 que publica Hugging Face para los archivos LFS (vacío si no lo da: se descarga igual)."""
+        try:
+            r = await c.get(f"{HF}/api/models/{repo}/tree/main", params={"recursive": "true"})
+            r.raise_for_status()
+            out = {}
+            for f in r.json():
+                lfs = f.get("lfs") or {}
+                digest = str(lfs.get("sha256") or lfs.get("oid") or "")
+                if digest.startswith("sha256:"):
+                    digest = digest[7:]
+                if digest and f.get("path"):
+                    out[f["path"]] = digest
+            return out
+        except Exception:  # noqa: BLE001  (sin hashes no se puede verificar, pero no se impide la descarga)
+            return {}
+
+    async def _download_one(self, c: httpx.AsyncClient, d: dict, f: str, target: Path,
+                            expected: str | None = None):
         if target.exists():
             d["done"] += target.stat().st_size
             return
@@ -180,25 +200,44 @@ class Hub:
         have = part.stat().st_size if part.exists() else 0
         headers = {"Range": f"bytes={have}-"} if have else {}
         url = f"{HF}/{d['repo']}/resolve/main/{f}"
+        sha = hashlib.sha256()
+
+        def check() -> None:
+            """Compara con el hash publicado; si no coincide, borra el archivo para poder reintentarlo."""
+            if expected and sha.hexdigest().lower() != expected.lower():
+                target.unlink(missing_ok=True)
+                part.unlink(missing_ok=True)
+                raise ValueError("El archivo descargado está dañado (hash distinto). Vuelve a descargarlo.")
+
         async with c.stream("GET", url, headers=headers) as r:
             if r.status_code == 416:  # ya completo
+                with open(part, "rb") as src:
+                    for chunk in iter(lambda: src.read(1 << 20), b""):
+                        sha.update(chunk)
                 part.rename(target)
+                check()
                 d["done"] += have
                 return
             r.raise_for_status()
             if have and r.status_code != 206:
                 have = 0  # el servidor no admite reanudar
+            if have:  # el hash debe cubrir el archivo entero: recalcula lo que ya estaba descargado
+                with open(part, "rb") as src:
+                    for chunk in iter(lambda: src.read(1 << 20), b""):
+                        sha.update(chunk)
             d["done"] += have
             t0, b0 = time.time(), d["done"]
             with open(part, "ab" if have else "wb") as out:
                 async for chunk in r.aiter_bytes(1 << 20):
                     out.write(chunk)
+                    sha.update(chunk)
                     d["done"] += len(chunk)
                     dt = time.time() - t0
                     if dt > 1:
                         d["speed"] = (d["done"] - b0) / dt
                         t0, b0 = time.time(), d["done"]
         part.rename(target)
+        check()
 
     def cancel(self, did: str) -> None:
         t = self._tasks.get(did)

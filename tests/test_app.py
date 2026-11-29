@@ -77,6 +77,21 @@ def test_auth_required(env):
     assert client.get("/").status_code == 200
 
 
+def test_login_rate_limited_per_ip(env):
+    client, cfg, *_ = env
+    for _ in range(5):
+        assert client.post("/api/login", json={"token": "mal"}).status_code == 401
+    r = client.post("/api/login", json={"token": "mal"})
+    assert r.status_code == 429
+    assert int(r.headers["retry-after"]) > 0
+    assert "Demasiados intentos" in r.json()["detail"]
+    # Simula que ya pasó el bloqueo: un acierto entra y limpia el contador de esa IP.
+    state = client.app.state.login_fails
+    state["testclient"]["locked_until"] = 0
+    assert client.post("/api/login", json={"token": cfg["token"]}).status_code == 200
+    assert "testclient" not in state
+
+
 def test_settings_mask_secrets(env):
     client, cfg, *_ = env
     h = auth(cfg)
@@ -103,6 +118,22 @@ def test_files_sandbox(env):
     r = client.post("/api/files/upload", headers=h, data={"dir": str(home / "docs")},
                     files={"file": ("../../evil.txt", b"x")})
     assert r.status_code == 200 and r.json()["path"] == str(home / "docs" / "evil.txt")
+
+
+def test_upload_over_limit_leaves_no_partial_file(env):
+    client, cfg, home, *_ = env
+    h = auth(cfg)
+    cfg.data["upload_max_mb"] = 1
+    docs = home / "docs"
+    too_big = b"x" * (1024 * 1024 + 1)
+    r = client.post("/api/files/upload", headers=h, data={"dir": str(docs)},
+                    files={"file": ("grande.bin", too_big)})
+    assert r.status_code == 413 and "máximo" in r.json()["detail"]
+    assert not (docs / "grande.bin").exists()
+    assert not [p for p in docs.iterdir() if p.name.startswith("grande.bin")]  # tampoco el temporal
+    ok = client.post("/api/files/upload", headers=h, data={"dir": str(docs)},
+                     files={"file": ("pequeno.txt", b"hola")})
+    assert ok.status_code == 200 and (docs / "pequeno.txt").read_bytes() == b"hola"
 
 
 def test_local_model_chat_and_tools(env):
@@ -1091,6 +1122,83 @@ def test_hub_search_enriched(env, monkeypatch):
     from g3g3ai.hub import quant_info
     assert quant_info("Q4_K_M")[1] == 3 and quant_info("Q8_0")[1] > quant_info("Q3_K_S")[1]
     assert client.get("/api/hardware", headers=h).json()["recommendation"]["summary"]["budget_gb"] > 0
+
+
+class _FakeStream:
+    def __init__(self, resp):
+        self.resp = resp
+
+    async def __aenter__(self):
+        return self.resp
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeResponse:
+    def __init__(self, data: bytes, status: int = 200):
+        self._data, self.status_code = data, status
+        self.headers = {"content-length": str(len(data))}
+
+    async def aiter_bytes(self, n=1 << 20):
+        for i in range(0, len(self._data), n):
+            yield self._data[i:i + n]
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(str(self.status_code), request=httpx.Request("GET", "http://x"),
+                                        response=httpx.Response(self.status_code))
+
+
+class _FakeHubClient:
+    def __init__(self, data: bytes, status: int = 200):
+        self.data, self.status = data, status
+
+    def stream(self, *a, **kw):
+        return _FakeStream(_FakeResponse(self.data, self.status))
+
+
+def test_hub_download_verifies_sha256(env):
+    import asyncio
+    import hashlib
+    from g3g3ai import hub as hubmod
+
+    _, cfg, _, tmp = env
+    hub = hubmod.Hub(cfg)
+    body = b"GGUF" + b"0123456789" * 100
+    good = hashlib.sha256(body).hexdigest()
+
+    def attempt(expected, folder):
+        dest = tmp / folder
+        dest.mkdir()
+        target = dest / "modelo.gguf"
+        d = {"repo": "org/repo", "files": ["modelo.gguf"], "done": 0, "total": len(body), "speed": 0.0}
+        asyncio.run(hub._download_one(_FakeHubClient(body), d, "modelo.gguf", target, expected))
+        return target
+
+    assert attempt(good, "hash_ok").read_bytes() == body
+    with pytest.raises(ValueError, match="dañado"):
+        attempt("0" * 64, "hash_mal")
+    assert not list((tmp / "hash_mal").iterdir())            # ni el archivo ni el temporal
+    assert attempt(None, "sin_hash").read_bytes() == body    # sin hash publicado se descarga igual
+
+
+def test_hub_resumed_download_hashes_the_whole_file(env):
+    import asyncio
+    import hashlib
+    from g3g3ai import hub as hubmod
+
+    _, cfg, _, tmp = env
+    hub = hubmod.Hub(cfg)
+    body = b"GGUF" + b"0123456789" * 100
+    good = hashlib.sha256(body).hexdigest()
+    dest = tmp / "reanudado"
+    dest.mkdir()
+    target = dest / "modelo.gguf"
+    target.with_name(target.name + ".part").write_bytes(body[:20])  # ya había media descarga
+    d = {"repo": "org/repo", "files": ["modelo.gguf"], "done": 0, "total": len(body), "speed": 0.0}
+    asyncio.run(hub._download_one(_FakeHubClient(body[20:], status=206), d, "modelo.gguf", target, good))
+    assert target.read_bytes() == body
 
 
 def test_model_favorites_and_hidden_are_saved_and_synced(env):

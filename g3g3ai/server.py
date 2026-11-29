@@ -10,6 +10,7 @@ import platform
 import re
 import socket
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -414,11 +415,56 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                 .replace("__CODE__", code))
         return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
+    # Límite de intentos de contraseña por IP: frena la fuerza bruta desde la red local.
+    LOGIN_MAX_FAILS = 5
+    LOGIN_WINDOW = 10 * 60          # fallos que cuentan: los últimos 10 minutos
+    LOGIN_LOCK = 5 * 60             # primer bloqueo: 5 minutos (se dobla en cada uno seguido, tope 1 hora)
+    LOGIN_LOCK_MAX = 60 * 60
+    login_fails: dict[str, dict] = {}
+    app.state.login_fails = login_fails  # expuesto para las pruebas
+
+    def prune_logins(now: float) -> None:
+        """Quita las IP ya desbloqueadas y sin fallos recientes, para que el diccionario no crezca sin fin."""
+        for ip, st in list(login_fails.items()):
+            if now >= st["locked_until"] and now - st["window_start"] > LOGIN_WINDOW * 2:
+                login_fails.pop(ip, None)
+
+    def login_wait(ip: str, now: float) -> float | None:
+        """Segundos que le quedan bloqueada a esa IP, o None si puede intentarlo."""
+        st = login_fails.get(ip)
+        if not st:
+            return None
+        if now < st["locked_until"]:
+            return st["locked_until"] - now
+        if st["locked_until"]:  # el bloqueo ya pasó: vuelve a tener intentos
+            st["locked_until"], st["fails"], st["window_start"] = 0.0, 0, now
+        return None
+
+    def login_failed(ip: str, now: float) -> None:
+        st = login_fails.setdefault(ip, {"fails": 0, "window_start": now, "locked_until": 0.0, "locks": 0})
+        if now - st["window_start"] > LOGIN_WINDOW:
+            st["fails"], st["window_start"] = 0, now
+        st["fails"] += 1
+        if st["fails"] >= LOGIN_MAX_FAILS:
+            st["locks"] += 1
+            st["locked_until"] = now + min(LOGIN_LOCK * 2 ** (st["locks"] - 1), LOGIN_LOCK_MAX)
+            st["fails"], st["window_start"] = 0, now
+
     @app.post("/api/login")
-    async def login(body: dict):
+    async def login(request: Request, body: dict):
+        ip = request.client.host if request.client else ""
+        now = time.time()
+        prune_logins(now)
+        wait = login_wait(ip, now)
+        if wait is not None:
+            minutes = max(1, (int(wait) + 59) // 60)
+            return JSONResponse({"detail": f"Demasiados intentos. Espera {minutes} minutos."},
+                                status_code=429, headers={"Retry-After": str(int(wait) + 1)})
         token = str(body.get("token", ""))
         if not secrets.compare_digest(token, cfg["token"]):
+            login_failed(ip, now)
             raise HTTPException(401, "Contraseña incorrecta")
+        login_fails.pop(ip, None)  # un acierto limpia el contador de esa IP
         r = JSONResponse({"ok": True})
         r.set_cookie(COOKIE, token, max_age=3600 * 24 * 365, httponly=True, samesite="lax")
         return r
@@ -2299,11 +2345,31 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         return {"ok": True}
 
     @app.post("/api/files/upload")
-    async def file_upload(dir: str = Form(""), file: UploadFile = File(...)):
+    async def file_upload(request: Request, dir: str = Form(""), file: UploadFile = File(...)):
         target = fa(files.safe_child, dir, file.filename or "archivo")
-        with open(target, "wb") as out:
-            while chunk := await file.read(1 << 20):
-                out.write(chunk)
+        max_mb = int(cfg["upload_max_mb"] or 0)
+        limit = max_mb * 1024 * 1024
+        # Rechazo rápido si la petición ya declara más de lo permitido (1 MB de margen para el formulario).
+        declared = request.headers.get("content-length") or ""
+        if limit and declared.isdigit() and int(declared) > limit + (1 << 20):
+            raise HTTPException(413, f"El archivo supera el máximo de {max_mb} MB.")
+        # Se escribe en un temporal: si se pasa del tope no queda ningún archivo a medias.
+        tmp: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, dir=str(target.parent),
+                                             prefix=target.name + ".", suffix=".part") as out:
+                tmp = Path(out.name)
+                size = 0
+                while chunk := await file.read(1 << 20):
+                    size += len(chunk)
+                    if limit and size > limit:
+                        raise HTTPException(413, f"El archivo supera el máximo de {max_mb} MB.")
+                    out.write(chunk)
+            os.replace(tmp, target)
+        except BaseException:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+            raise
         return {"path": str(target), "name": target.name, "size": target.stat().st_size}
 
     @app.post("/api/files/write")

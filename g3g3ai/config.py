@@ -79,6 +79,8 @@ DEFAULTS: dict = {
     "write_roots": [str(HOME / "G3G3AI-trabajo")],
     # Rutas protegidas: nadie las ve desde G3G3AI (ni la IA ni la interfaz remota).
     "blocked_paths": [],  # se rellena con default_blocked() al crear la configuración
+    # Tamaño máximo de un archivo que se sube desde la interfaz o el móvil (en MB; 0 = sin límite).
+    "upload_max_mb": 512,
     # Aislamiento de comandos (Linux: bubblewrap). "auto" = usarlo si está disponible.
     "command_sandbox": "auto",
     # Visión: modelo que describe imágenes a los modelos que no las ven ("" = el local si tiene visión)
