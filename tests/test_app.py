@@ -4067,3 +4067,57 @@ def test_activity_lists_pending_approvals(env):
     threading.Thread(target=approver).start()
     sse(client.post("/api/chat", headers=h, json={"message": "ejecuta un comando", "use_tools": True}))
     assert seen and any(e["type"] == "approval" and e["approval_id"] and "echo hola-g3" in e["text"] for e in seen[0]["items"])
+
+
+def test_task_write_scope_api_and_validation(env):
+    """Carpetas de escritura y «solo crear» por tarea: se guardan, vuelven igual y se validan."""
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    obra = tmp / "obra"; obra.mkdir()
+    sched = {"kind": "daily", "time": "03:00"}
+    r = client.post("/api/tasks", headers=h, json={"name": "Nóminas", "prompt": "guarda los pdf", "schedule": sched,
+                                                   "mode": "edits", "level": "semi",
+                                                   "write_roots": [str(obra)], "create_only": True})
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    t = next(x for x in client.get("/api/tasks", headers=h).json()["tasks"] if x["id"] == tid)
+    assert t["write_roots"] == [str(obra.resolve())] and t["create_only"] is True
+    # Reglas: ni raíz de unidad, ni relativa, ni la carpeta personal
+    for bad in ([str(Path(tmp.anchor))], ["rel/carpeta"], [str(Path.home())]):
+        r = client.post("/api/tasks", headers=h, json={"name": "x", "prompt": "x", "schedule": sched, "write_roots": bad})
+        assert r.status_code == 400, (bad, r.text)
+    # Sin carpetas propias: se guarda como antes
+    r = client.post("/api/tasks", headers=h, json={"name": "Normal", "prompt": "x", "schedule": sched})
+    assert r.status_code == 200 and r.json().get("write_roots") in (None, [])
+
+
+def test_task_files_override_limits_writes_to_task_folders(env):
+    from g3g3ai.files import Files
+    client, cfg, home, tmp = env
+    obra = tmp / "obra"; obra.mkdir()
+    files = Files(cfg, write_override=[obra])
+    assert files.can_ai_write((obra / "factura.pdf").resolve())
+    # Aunque los ajustes generales permitan escribir en home, la tarea no sale de su carpeta
+    assert (home).resolve() in [p.resolve() for p in Files(cfg).write_roots]
+    assert not files.can_ai_write((home / "hola.txt").resolve())
+
+
+def test_task_create_only_never_overwrites_or_runs_commands(env):
+    import asyncio
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    client, cfg, home, tmp = env
+    obra = tmp / "obra"; obra.mkdir()
+    (obra / "ya.txt").write_text("original")
+    cfg.data.update(ai_write="auto")
+    ctx = ToolContext(Files(cfg, write_override=[obra]), cfg, agent=True, web=False)
+    ctx.unattended = True
+    ctx.task_create_only = True
+    r = asyncio.run(ctx.run("write_file", {"path": str(obra / "ya.txt"), "content": "cambiado"}))
+    assert r.startswith("Error") and (obra / "ya.txt").read_text() == "original"
+    r = asyncio.run(ctx.run("write_file", {"path": str(obra / "nuevo.txt"), "content": "hola"}))
+    assert not r.startswith("Error") and (obra / "nuevo.txt").read_text() == "hola"
+    assert ctx.mode("run_command") == "off" and ctx.mode("edit_file") == "off"
+    # Fuera de la carpeta de la tarea no se puede escribir
+    r = asyncio.run(ctx.run("write_file", {"path": str(home / "intruso.txt"), "content": "x"}))
+    assert r.startswith("Error") and not (home / "intruso.txt").exists()

@@ -1,8 +1,18 @@
 // G3G3AI · Tareas, Equipo, «Comprobar todo», asistente inicial y medidor de contexto.
+function taskModelShort(t) {
+  const v = `${t.provider || "local"}::${t.model || ""}`;
+  const cat = (typeof MS !== "undefined" && MS.catalog) ? MS.catalog : [];
+  const m = cat.find((x) => x.value === v);
+  if (m && typeof shortModel === "function") return shortModel(m);
+  if ((t.provider || "") === "auto") return "Auto";
+  if ((t.provider || "") === "local" || !t.provider) return "Modelo local";
+  return (t.model || "").split("/").pop() || t.model || "";
+}
 // Parte 3/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Tareas programadas ---------------------------------------------------------------------
 const fmtWhen = (ts) => ts ? new Date(ts * 1000).toLocaleString(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
 async function loadTasks() {
+  if (typeof renderTaskModelSelect === "function") renderTaskModelSelect();
   const box = $("#task-list"); box.innerHTML = "";
   try {
     const { tasks } = await api("/api/tasks");
@@ -14,6 +24,10 @@ async function loadTasks() {
         h("div", { class: "grow" },
           h("b", {}, (t.running ? "⏳ " : "") + t.name), " ", h("span", { class: "muted" }, `· ${t.when}${t.mode === "edits" ? " · puede editar" : ""}${t.level ? " · " + { manual: "🔒 Manual", semi: "🤝 Semi-auto", auto: "⚡ Auto" }[t.level] : ""}`),
           h("div", { class: "muted" }, `${t.provider || "local"} · ${t.model || ""} · próxima: ${t.enabled ? fmtWhen(t.next_run) : "pausada"}`),
+          (Array.isArray(t.write_roots) && t.write_roots.length) || t.create_only || t.model ? h("div", { class: "muted" },
+            [Array.isArray(t.write_roots) && t.write_roots.length ? `Escribe solo en: ${t.write_roots.join(", ")}` : null,
+             t.create_only ? "solo crea archivos nuevos" : null,
+             t.model ? `Modelo: ${taskModelShort(t)}` : null].filter(Boolean).join(" · ")) : null,
           t.last_status ? h("div", { class: "muted" }, `Última (${fmtWhen(t.last_run)}): ${t.last_status}`) : null),
         h("div", { class: "row" },
           t.last_conv ? h("button", { class: "ghost small", onclick: async () => { setView("chat"); await openConversation(t.last_conv); } }, "Ver resultado") : null,
@@ -39,18 +53,46 @@ function taskWhenInput() {
 }
 taskWhenInput();
 $("#task-form").elements.kind.addEventListener("change", taskWhenInput);
+function syncTaskCreateOnly() {
+  const f = $("#task-form");
+  if (!f) return;
+  const co = !!f.elements.create_only?.checked;
+  const editsInput = f.elements.edits;
+  const editsLabel = editsInput ? editsInput.closest("label") : null;
+  if (co) {
+    if (editsInput) editsInput.checked = false;
+    if (editsLabel) editsLabel.classList.add("hidden");
+  } else if (editsLabel) {
+    editsLabel.classList.remove("hidden");
+  }
+}
+const _taskCreateOnlyEl = document.querySelector("#task-form [name=create_only]");
+if (_taskCreateOnlyEl) _taskCreateOnlyEl.addEventListener("change", syncTaskCreateOnly);
+syncTaskCreateOnly();
+
 $("#task-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target, kind = f.elements.kind.value, when = f.elements.when.value;
   const days = [...f.querySelectorAll("input[name=day]:checked")].map((x) => +x.value);
   if (kind === "daily" && !days.length) { toast("Marca al menos un día"); return; }
+  if (f.elements.edits.checked && f.elements.create_only.checked) { toast("No puedes marcar «Puede editar» y «Solo crear» a la vez"); return; }
   const schedule = kind === "daily" ? { kind, time: when, days: days.length === 7 ? undefined : days } : kind === "interval" ? { kind, minutes: +when } : { kind, at: new Date(when).getTime() / 1000 };
-  const { provider, model } = currentModel();
+  const modelChoice = f.elements.model.value;
+  let provider, model;
+  if (modelChoice) {
+    const [p, ...rest] = modelChoice.split("::");
+    provider = p; model = rest.join("::");
+  } else {
+    ({ provider, model } = currentModel());
+  }
+  const writeRoots = f.elements.write_roots.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const write_roots = writeRoots.length ? writeRoots : null;
+  const create_only = !!f.elements.create_only.checked;
   try {
     await api("/api/tasks", { method: "POST", body: { name: f.elements.name.value, prompt: f.elements.prompt.value, schedule,
       provider, model, workdir: f.elements.workdir.value.trim() || null, mode: f.elements.edits.checked ? "edits" : "plan",
-      level: f.elements.level.value } });
-    f.reset(); taskWhenInput(); toast("Tarea creada"); loadTasks();
+      level: f.elements.level.value, write_roots, create_only } });
+    f.reset(); taskWhenInput(); syncTaskCreateOnly(); toast("Tarea creada"); loadTasks();
   } catch (er) { toast(er.message, 6000); }
 });
 // Aviso cuando una tarea termina (sondeo suave mientras la página está abierta)

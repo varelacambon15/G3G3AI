@@ -289,6 +289,42 @@ def test_ui_end_to_end(live):
     assert errors == [], errors
 
 
+def test_task_form_new_fields(live):
+    base, cfg = live
+    errors: list[str] = []
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        page.click("[data-view=tasks]")
+        page.wait_for_selector("#task-form")
+        assert page.locator("#task-form select[name=model]").count() == 1
+        assert page.locator("#task-form textarea[name=write_roots]").count() == 1
+        assert page.locator("#task-form input[name=create_only]").count() == 1
+        page.check("#task-form [name=create_only]")
+        assert not page.is_checked("#task-form [name=edits]")
+        assert not page.is_visible("#task-form [name=edits]")
+        page.uncheck("#task-form [name=create_only]")
+        page.fill("#task-form [name=name]", "Tarea solo crear")
+        page.fill("#task-form [name=prompt]", "Crea un archivo nuevo")
+        page.select_option("#task-form [name=kind]", "interval")
+        page.fill("#task-form [name=when]", "30")
+        folder = str(Path(cfg["write_roots"][0]) / "sub")
+        page.fill("#task-form [name=write_roots]", folder)
+        page.check("#task-form [name=create_only]")
+        page.click("#task-form button.primary")
+        page.wait_for_selector("#task-list >> text=Tarea solo crear", timeout=5000)
+        tasks = page.evaluate("async () => (await (await fetch('/api/tasks')).json()).tasks")
+        t = next(x for x in tasks if x["name"] == "Tarea solo crear")
+        assert isinstance(t["write_roots"], list) and t["write_roots"] == [folder] or t["write_roots"] == [str(Path(folder).resolve())]
+        assert t["create_only"] is True
+        assert "solo crea archivos nuevos" in page.inner_text("#task-list")
+        assert "Escribe solo en:" in page.inner_text("#task-list")
+        browser.close()
+    assert errors == [], errors
+
+
 def test_first_run_wizard_and_check_everything(live):
     base, cfg = live
     cfg.set("onboarded", False)

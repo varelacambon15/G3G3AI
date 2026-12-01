@@ -57,8 +57,12 @@ def _expand(entries) -> list[Path]:
 
 
 class Files:
-    def __init__(self, cfg):
+    def __init__(self, cfg, write_override=None):
         self.cfg = cfg
+        if write_override is None:
+            self._write_override = None
+        else:
+            self._write_override = [Path(p).resolve() for p in write_override]
 
     # Listas ---------------------------------------------------------------------
     @property
@@ -67,6 +71,8 @@ class Files:
 
     @property
     def write_roots(self) -> list[Path]:
+        if self._write_override is not None:
+            return list(self._write_override)
         return _expand(self.cfg["write_roots"])
 
     @property

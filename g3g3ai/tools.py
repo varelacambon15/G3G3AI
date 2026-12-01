@@ -263,7 +263,8 @@ ALL_SPECS = {
                         "(el encargo completo y autosuficiente), y cuándo: time «HH:MM» con days (p.ej. [\"lunes\", "
                         "\"viernes\"] o \"laborables\"; vacío = todos los días), o every_minutes, o at «AAAA-MM-DD HH:MM» "
                         "para una sola vez; can_edit=true si debe poder crear o modificar archivos. Se ejecuta sin "
-                        "supervisión: lo que necesite permiso se deniega. También se gestionan en la sección «Tareas».",
+                        "supervisión: lo que necesite permiso se deniega. También se gestionan en la sección «Tareas». "
+                         "Usa el modelo de este chat.",
                         _schema({"action": {"type": "string", "enum": ["list", "create", "delete"]},
                                  "name": {"type": "string"}, "prompt": {"type": "string"},
                                  "time": {"type": "string", "description": "HH:MM"},
@@ -447,6 +448,9 @@ class ToolContext:
         self.mail = None             # MailIndex (búsqueda en el correo), lo fija el servidor si está activada
         self.tasks = None            # TaskStore (tareas programadas), lo fija el servidor
         self.task_level = None       # tarea programada con permisos propios: manual | semi | auto
+        self.task_create_only = False  # tarea «solo crear»: no sobrescribe ni edita
+        self.chat_provider = None    # proveedor del chat que crea la tarea (para scheduled_tasks)
+        self.chat_model = None      # modelo del chat que crea la tarea
         self.cloud = False           # el modelo elegido es de una API en la nube
         self.mcp = None              # MCPManager (herramientas externas), lo fija el servidor
         self.unattended = False      # tarea en segundo plano: nadie puede aprobar nada, todo lo que pida permiso se deniega
@@ -459,6 +463,8 @@ class ToolContext:
 
     # Permisos ------------------------------------------------------------------
     def mode(self, name: str) -> str:
+        if self.task_create_only and name in ("edit_file", "run_command", "build_exe"):
+            return "off"
         if self.auto_all and (name in WRITE_TOOLS or name in COMMAND_TOOLS):
             return "auto"
         if self.task_level == "auto" and (name in WRITE_TOOLS or name in COMMAND_TOOLS):
@@ -618,7 +624,9 @@ class ToolContext:
         if self.agent:
             out += ["list_dir", "read_file", "search_files", "grep_files", "compare_dirs", "todo_write", "system_info", "attach_file"]
             if not plan and self.mode("write_file") != "off" and self.files.write_roots:
-                out += ["write_file", "edit_file", "create_document"]
+                out += ["write_file", "create_document"]
+                if self.mode("edit_file") != "off":
+                    out.append("edit_file")
             if not plan and self.mode("run_command") != "off" and (not self.auto_all or self.sandboxed):
                 out.append("run_command")
                 from .devtools import devenv_python
@@ -1174,6 +1182,8 @@ class ToolContext:
             p = f.resolve(a["path"], "ai_write")
             if p.is_dir():
                 return f"Error: «{p}» es una carpeta."
+            if self.task_create_only and p.exists():
+                return f"Error: esta tarea solo crea archivos nuevos; «{p}» ya existe."
             eol, bom = "\n", False
             if p.exists():
                 err = self._check_read(p)
@@ -1199,7 +1209,7 @@ class ToolContext:
             if act == "create":
                 try:
                     t = self.tasks.create(str(a.get("name") or "Tarea"), str(a.get("prompt") or ""), self._task_schedule(a),
-                                          None, None, None, "edits" if a.get("can_edit") else "plan",
+                                          self.chat_provider, self.chat_model, None, "edits" if a.get("can_edit") else "plan",
                                           a.get("permissions") if a.get("permissions") in ("manual", "semi", "auto") else "semi")
                 except TK.TaskError as e:
                     return f"Error: {e}"

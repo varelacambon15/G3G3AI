@@ -128,6 +128,7 @@ async function loadProviders() {
     for (const m of models) MS.catalog.push({ value: `${p.id}::${m}`, label: `${m}`, group: p.name, pid: p.id });
   }
   renderModelSelect(prev, empty);
+  renderTaskModelSelect();
 }
 function renderModelSelect(prev, empty = []) {
   const sel = $("#model-select");
@@ -152,6 +153,20 @@ function renderModelSelect(prev, empty = []) {
   sel.append(h("optgroup", { label: "──────" }, h("option", { value: "__manage__" }, "⚙ Gestionar modelos…" + (nHidden ? ` (${nHidden} ocultos)` : ""))));
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
   updateFavButton();
+}
+function renderTaskModelSelect() {
+  const sel = document.querySelector("#task-form select[name=model], #task-form [name=model]");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = "";
+  sel.append(h("option", { value: "" }, "Modelo del chat actual"));
+  const groups = new Map();
+  for (const m of MS.catalog || []) {
+    if (!groups.has(m.group)) groups.set(m.group, h("optgroup", { label: m.group }));
+    groups.get(m.group).append(h("option", { value: m.value }, m.label));
+  }
+  for (const g of groups.values()) sel.append(g);
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
 }
 // --- Selector de modelos con buscador ---------------------------------------------------------
 const shortModel = (m) => {

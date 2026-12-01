@@ -367,6 +367,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             return f"No se ejecutó: el proveedor «{pid}» no está disponible o no tiene clave.", None
         body = {"message": task["prompt"], "provider": pid, "model": model, "use_tools": True, "use_web": True,
                 "mode": task["mode"], "unattended": True, "task_level": task.get("level"),
+                "task_scope": {"write_roots": task["write_roots"] or None,
+                               "create_only": bool(task["create_only"])},
                 "system": (cfg["default_system_prompt"] or "") + "\n\nTrabajas en SEGUNDO PLANO, sin supervisión: nadie puede "
                           "aprobar acciones. Si algo se deniega, sigue sin ello. Termina con un informe breve de lo que hiciste y encontraste."}
         if task.get("workdir"):
@@ -871,7 +873,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         try:
             return task_store.create(str(body.get("name", "")), str(body.get("prompt", "")), body.get("schedule"),
                                      body.get("provider"), body.get("model"), body.get("workdir"), body.get("mode", "plan"),
-                                     body.get("level"))
+                                     body.get("level"), body.get("write_roots"), bool(body.get("create_only", False)))
         except TaskError as e:
             raise HTTPException(400, str(e))
 
@@ -879,7 +881,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     async def tasks_update(tid: str, body: dict):
         try:
             t = task_store.update(tid, **{k: v for k, v in body.items() if k in
-                                          ("name", "prompt", "schedule", "provider", "model", "workdir", "mode", "enabled", "level")})
+                                          ("name", "prompt", "schedule", "provider", "model", "workdir", "mode", "enabled", "level",
+                                           "write_roots", "create_only")})
         except TaskError as e:
             raise HTTPException(400, str(e))
         if not t:
@@ -1687,6 +1690,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         conv = db.get_conversation(cid)
 
         unattended = bool(body.get("unattended"))
+        scope = body.get("task_scope") or {}
+        has_scope = isinstance(scope, dict) and ("write_roots" in scope or "create_only" in scope)
+        run_files = Files(cfg, write_override=scope.get("write_roots")) if has_scope else files
         project = db.get_project(conv["project_id"]) if conv.get("project_id") else None
         opts = {"temperature": body.get("temperature", cfg["temperature"]),
                 "max_tokens": body.get("max_tokens", cfg["max_tokens"])}
@@ -1702,11 +1708,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         def make_ctx(chosen_pid: str, chosen_model: str = ""):
             mem = memory if (memory_for(chosen_pid) and cfg["memory_auto"]) else None
             img = image_gen if cfg["image_provider"] else None
-            docs = (cfg["ai_write"] or "off") != "off" and bool(files.write_roots)   # crear Word/Excel/PDF siempre
+            docs = (cfg["ai_write"] or "off") != "off" and bool(run_files.write_roots)   # crear Word/Excel/PDF siempre
             if not (agent or use_web or mem or img or docs or not unattended):
                 return None
             delegate = local_complete if (agent and chosen_pid != LOCAL_PROVIDER and llama.ready) else None
-            tc = ToolContext(files, cfg, delegate, agent=agent, web=use_web,
+            tc = ToolContext(run_files, cfg, delegate, agent=agent, web=use_web,
                              session_allow=session_allow.setdefault(cid, set()), memory=mem, source=cid,
                              image_gen=img, state=state_for(cid, conv), perm_mode=perm_mode,
                              workdir=conv.get("workdir") or None, checkpoint=turn_mid or last_user_id)
@@ -1721,6 +1727,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             tc.focus = " ".join(recent + [text or ""])[-4000:]
             tc.unattended = unattended
             tc.task_level = body.get("task_level") if unattended else None
+            tc.task_create_only = bool(scope.get("create_only")) if (unattended and isinstance(scope, dict)) else False
+            tc.chat_provider = chosen_pid
+            tc.chat_model = chosen_model
             tc.profile = profile_for(chosen_pid, (llama.status()["model"] or "") if chosen_pid == LOCAL_PROVIDER else chosen_model,
                                      chosen_pid == LOCAL_PROVIDER,
                                      cfg["agent_profile"] or "auto")

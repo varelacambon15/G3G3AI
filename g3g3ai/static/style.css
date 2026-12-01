@@ -256,6 +256,7 @@ input.switch:checked::after { left: 18px; }
 .form-grid { display: grid; grid-template-columns: minmax(150px, 240px) 1fr; gap: 10px 16px; align-items: center; }
 .form-grid label { font-size: 14px; color: var(--muted); }
 .form-grid .hint { grid-column: 2; font-size: 12px; color: var(--muted); margin-top: -6px; }
+.form-grid textarea { width: 100%; resize: vertical; }
 .provider-box { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
 .provider-box .form-grid { margin-top: 8px; }
 .provider-box details summary { cursor: pointer; font-size: 13px; }

@@ -304,7 +304,17 @@
                 </select>
               </label>
               <label id="task-when-wrap">Hora <input name="when" type="time" value="03:00"></label>
+              <label>Modelo
+                <select name="model">
+                  <option value="">Modelo del chat actual</option>
+                </select>
+              </label>
               <label>Carpeta del proyecto (opcional) <input name="workdir" placeholder="C:\Proyectos\app"></label>
+              <label>Carpetas donde puede escribir (una por línea)
+                <textarea name="write_roots" rows="3" placeholder="V:\2026 - DOM\..."></textarea>
+              </label>
+              <p class="muted">Vacío = las carpetas de Ajustes. Si pones carpetas, la tarea escribe SOLO ahí (y no toca las de Ajustes). Usa rutas completas, por ejemplo V:\2026 - DOM\...</p>
+              <label class="check"><input type="checkbox" name="create_only"> Solo crear archivos nuevos (no modifica, sobrescribe ni borra; sin comandos)</label>
               <label class="check"><input type="checkbox" name="edits"> Puede editar archivos (sin preguntar, solo en carpetas permitidas)</label>
               <label>Qué puede hacer sola
                 <select name="level">
