@@ -67,7 +67,10 @@ class Files:
     # Listas ---------------------------------------------------------------------
     @property
     def roots(self) -> list[Path]:
-        return _expand(self.cfg["file_roots"])
+        base = _expand(self.cfg["file_roots"])
+        if self._write_override is not None:   # tarea con carpetas propias: puede leer también esas carpetas
+            base = base + [p for p in self._write_override if p not in base]
+        return base
 
     @property
     def write_roots(self) -> list[Path]:

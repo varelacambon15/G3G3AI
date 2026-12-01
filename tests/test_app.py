@@ -4121,3 +4121,26 @@ def test_task_create_only_never_overwrites_or_runs_commands(env):
     # Fuera de la carpeta de la tarea no se puede escribir
     r = asyncio.run(ctx.run("write_file", {"path": str(home / "intruso.txt"), "content": "x"}))
     assert r.startswith("Error") and not (home / "intruso.txt").exists()
+
+
+def test_task_folders_are_readable_only_for_that_task(env):
+    """Una tarea con carpetas propias puede leer esas carpetas; el resto de rutas siguen fuera."""
+    from g3g3ai.files import Files, FileAccessError
+    client, cfg, home, tmp = env
+    obra = tmp / "obra"; obra.mkdir()
+    (obra / "factura.pdf").write_text("x")
+    files = Files(cfg, write_override=[obra])
+    assert files.resolve(str(obra / "factura.pdf"), "read").name == "factura.pdf"
+    assert files.resolve(str(obra), "read").is_dir()
+    # Sin la tarea, la carpeta de la obra no es legible
+    try:
+        Files(cfg).resolve(str(obra / "factura.pdf"), "read")
+        raise AssertionError("debería estar fuera")
+    except FileAccessError:
+        pass
+    # La tarea tampoco lee fuera de sus carpetas
+    try:
+        files.resolve(str(tmp / "fuera.txt"), "read")
+        raise AssertionError("debería estar fuera")
+    except FileAccessError:
+        pass
