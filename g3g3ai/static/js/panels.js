@@ -69,6 +69,15 @@ function syncTaskCreateOnly() {
 }
 const _taskCreateOnlyEl = document.querySelector("#task-form [name=create_only]");
 if (_taskCreateOnlyEl) _taskCreateOnlyEl.addEventListener("change", syncTaskCreateOnly);
+const _taskEditsEl = document.querySelector("#task-form [name=edits]");
+if (_taskEditsEl) _taskEditsEl.addEventListener("change", () => {
+  // Marcar una opción desmarca la otra: «solo crear» y «puede editar» se excluyen.
+  const f = $("#task-form");
+  if (_taskEditsEl.checked && f?.elements.create_only) {
+    f.elements.create_only.checked = false;
+    syncTaskCreateOnly();
+  }
+});
 syncTaskCreateOnly();
 
 // Formulario de tareas: sirve para crear y para editar (S.editTaskId = id de la tarea que se edita)
@@ -93,7 +102,7 @@ function taskFormBody(f) {
 function resetTaskForm() {
   const f = $("#task-form");
   S.editTaskId = null;
-  f.reset(); taskWhenInput(); syncTaskCreateOnly();
+  f.reset(); taskWhenInput(); renderTaskModelSelect(); syncTaskCreateOnly();
   f.querySelector("button.primary").textContent = "Crear tarea";
   f.querySelector("#task-cancel-edit")?.remove();
 }
@@ -116,7 +125,15 @@ function startEditTask(t) {
   }
   f.elements.workdir.value = t.workdir || "";
   const wanted = `${t.provider || "local"}::${t.model || ""}`;
-  if ([...f.elements.model.options].some((o) => o.value === wanted)) f.elements.model.value = wanted;
+  f.elements.model.value = "";
+  renderTaskModelSelect();   // limpia opciones «oculto» de una edición anterior
+  if (t.model && ![...f.elements.model.options].some((o) => o.value === wanted)) {
+    // El modelo guardado está oculto (o ya no aparece): se conserva como opción para no perderlo.
+    const known = (MS.catalog || []).find((m) => m.value === wanted);
+    const label = known ? `${known.label} · ${known.group} (oculto)` : `${t.model || wanted} (oculto)`;
+    f.elements.model.append(h("optgroup", { label: "Oculto" }, h("option", { value: wanted }, label)));
+  }
+  f.elements.model.value = wanted;
   f.elements.write_roots.value = (t.write_roots || []).join("\n");
   f.elements.create_only.checked = !!t.create_only;
   f.elements.edits.checked = t.mode === "edits" && !t.create_only;

@@ -346,10 +346,10 @@ function renderMessages() {
     const hello = hr < 6 ? "Buenas noches" : hr < 13 ? "Buenos días" : hr < 21 ? "Buenas tardes" : "Buenas noches";
     const ideas = [
       ["doc", "Resumir un documento", "Resume el documento que te adjunto en 5 puntos clave.", "attach"],
-      ["globe", "Buscar en la web", "Busca las últimas novedades sobre ", "web"],
+      ["globe", "Buscar en la web", "Busca las últimas novedades sobre ", "web", () => !S.settings || !!S.settings.web_provider],
       ["folder", "Revisar una carpeta", "Revisa la carpeta … y dime qué contiene y qué falta.", "agent"],
-      ["mail", "Buscar en mi correo", "Busca en mi correo el último mensaje de ", "agent"],
-    ];
+      ["mail", "Buscar en mi correo", "Busca en mi correo el último mensaje de ", "agent", () => S.settings?.mail_enabled !== false],
+    ].filter(([, , , , when]) => !when || when());   // sólo lo que de verdad está configurado
     $("#view-chat").classList.add("is-empty");
     box.append(h("div", { class: "empty-state" },
       h("h1", { class: "greeting" }, ico("spark", "logo"), hello)));

@@ -415,6 +415,142 @@ def test_sandbox_blocks_writes_outside(env, tmp_path):
     assert "CLAVE" not in r
 
 
+# --- Rutas protegidas en comandos y «Control total del equipo» --------------------------------
+def test_protected_refs(env, monkeypatch):
+    """protected_refs detecta las rutas protegidas que menciona un comando (con ~, $env:, %APPDATA%…) y no
+    se dispara con comandos normales."""
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    appdata = home / "AppData" / "Roaming"
+    appdata.mkdir(parents=True)
+    monkeypatch.setenv("APPDATA", str(appdata))
+    cfg.data["blocked_paths"] = [str(home / ".ssh"), str(appdata / "G3G3AI"), ".env", "*.pem",
+                                 "id_rsa*", "id_ed25519*", "credentials.json"]
+    f = Files(cfg)
+    ssh = str(home / ".ssh" / "config")
+    for cmd in [f"type {ssh}",
+                "cat ~/.ssh/id_rsa",
+                "powershell Get-Content $env:USERPROFILE/.ssh/config",
+                'copy "%APPDATA%\\G3G3AI\\config.json" x.txt',
+                f"python leer.py {ssh.replace(chr(92), '/')}",
+                "more < id_ed25519"]:
+        assert f.protected_refs(cmd), cmd
+    for cmd in ["ssh deck@192.168.1.20 ls", "python calc.py", "git status", f"dir {home / 'Documents'}"]:
+        assert not f.protected_refs(cmd), cmd
+
+
+def test_protected_command_always_asks(env):
+    """Un comando que toca rutas protegidas pide permiso (dangerous) aunque los comandos estén en «Automático»,
+    y no se ejecuta sin aprobarlo. Un comando normal no pide nada."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import PENDING, ToolContext, resolve_approval, tool_events
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "config").write_text("Host deck")
+    cfg.data.update(ai_commands="auto", agent_workdir=str(home), blocked_paths=[str(home / ".ssh")])
+
+    async def run(cmd):
+        ctx = ToolContext(Files(cfg), cfg)
+        evs, sink = [], []
+
+        async def denier():
+            while not PENDING:
+                await asyncio.sleep(0.01)
+            resolve_approval(next(iter(PENDING)), "no")
+
+        t = asyncio.create_task(denier())
+        async for ev in tool_events(ctx, "run_command", {"command": cmd}, sink):
+            evs.append(ev)
+        t.cancel()
+        return evs, sink[0]
+
+    evs, res = asyncio.run(run(f"type {home / '.ssh' / 'config'}"))
+    ap = next(e for e in evs if e["type"] == "approval")
+    assert ap["dangerous"] and not ap["can_always"] and not ap["can_rule"] and not ap["can_trust"]
+    assert res.startswith("El usuario ha denegado") and "Host deck" not in res
+    evs, res = asyncio.run(run("python --version"))
+    assert not any(e["type"] == "approval" for e in evs)
+
+
+def test_full_control(env):
+    """«Control total del equipo»: archivos en cualquier sitio, lo protegido pide confirmación (dangerous),
+    la configuración de G3G3AI se deniega siempre y el prompt cambia."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.config import CONFIG_DIR
+    from g3g3ai.files import Files
+    from g3g3ai.tools import PENDING, ToolContext, resolve_approval, tool_events
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "config").write_text("Host deck")
+    cfg.data.update(full_control=True, file_roots=[str(home)], write_roots=[str(home / "trabajo")],
+                    blocked_paths=[str(home / ".ssh")], ai_write="auto", ai_commands="auto")
+
+    async def run(name, args, answer=None):
+        ctx = ToolContext(Files(cfg), cfg)
+        evs, sink = [], []
+        t = None
+        if answer:
+            async def answerer():
+                while not PENDING:
+                    await asyncio.sleep(0.01)
+                resolve_approval(next(iter(PENDING)), answer)
+            t = asyncio.create_task(answerer())
+        async for ev in tool_events(ctx, name, args, sink):
+            evs.append(ev)
+        if t:
+            t.cancel()
+        return evs, sink[0]
+
+    # leer fuera de las carpetas visibles funciona (todas las unidades están permitidas)
+    outside = tmp / "fuera-de-raiz.txt"
+    outside.write_text("contenido de prueba", "utf-8")
+    evs, res = asyncio.run(run("read_file", {"path": str(outside)}))
+    assert "contenido de prueba" in res and not any(e["type"] == "approval" for e in evs)
+    # …pero lo protegido pide confirmación (dangerous) y sólo se lee si se aprueba
+    evs, res = asyncio.run(run("read_file", {"path": str(home / ".ssh" / "config")}, answer="yes"))
+    ap = next(e for e in evs if e["type"] == "approval")
+    assert ap["dangerous"] and not ap["can_always"] and "Host deck" in res
+    # la configuración de G3G3AI se deniega siempre, también con control total
+    evs, res = asyncio.run(run("read_file", {"path": str(CONFIG_DIR / "config.json")}))
+    assert res.startswith("Bloqueado") and not any(e["type"] == "approval" for e in evs)
+    # el prompt explica el modo y no pide carpetas por precaución
+    hint = ToolContext(Files(cfg), cfg).system_hint()
+    assert "control total" in hint.lower() and "request_folder_access" not in hint
+    cfg.data["full_control"] = False
+    hint = ToolContext(Files(cfg), cfg).system_hint()
+    assert "control total" not in hint.lower() and "request_folder_access" in hint
+
+
+def test_full_control_ignored_when_unattended(env):
+    """Con «Control total» pero en una tarea sin supervisión el comportamiento es el de siempre."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    cfg.data.update(full_control=True, file_roots=[str(home)], write_roots=[str(home)], blocked_paths=[])
+    ctx = ToolContext(Files(cfg), cfg)
+    ctx.unattended = True
+    assert asyncio.run(ctx.run("read_file", {"path": str(tmp / "fuera.txt")})).startswith("Error")
+    assert "contenido" in asyncio.run(ctx.run("read_file", {"path": str(home / "hola.txt")}))
+
+
+def test_app_settings_full_control_needs_strong_confirmation(env):
+    """La IA no puede activarse el «Control total» ni tocar las rutas protegidas sin confirmación fuerte."""
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    cfg.data.update(blocked_paths=["~/.ssh"])
+    ctx = ToolContext(Files(cfg), cfg)
+    err, strong, soft = ctx.precheck("app_settings", {"action": "set", "changes": {"full_control": True}})
+    assert err is None and any("full_control" in s for s in strong)     # aviso fuerte → pregunta con dangerous
+    err, strong, soft = ctx.precheck("app_settings", {"action": "set",
+                                                      "changes": {"blocked_paths": ["~/.ssh", "~/.gnupg"]}})
+    assert err is None and any("blocked_paths" in s for s in strong)
+
+
 # --- Web ------------------------------------------------------------------------------
 DDG_SAMPLE = """
 <div class="result results_links results_links_deep web-result ">
@@ -2456,7 +2592,10 @@ def test_request_folder_access_and_save_attachments(env, monkeypatch):
     out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
     assert (dest / "cedula 1.pdf").read_bytes() == b"%PDF-1.4\n" and "Guardados 1" in out
     out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
-    assert (dest / "cedula 1 (2).pdf").exists()                                     # no se pisa lo que ya había
+    assert not (dest / "cedula 1 (2).pdf").exists() and "Ya estaban" in out           # mismo archivo: no se duplica
+    (dest / "cedula 1.pdf").write_bytes(b"otro contenido")                              # mismo nombre, otro contenido
+    out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
+    assert (dest / "cedula 1 (2).pdf").read_bytes() == b"%PDF-1.4\n"                    # no se pisa lo que ya había
     assert ctx.precheck("mail_save_attachments", {"ids": [mid], "folder": str(tmp / "fuera")})[0].startswith("Error")
     # los resultados de búsqueda avisan de que el extracto no es el correo completo
     assert "INCOMPLETOS" in asyncio.run(ctx.run("mail_search", {"sender": "jmoreno"}))

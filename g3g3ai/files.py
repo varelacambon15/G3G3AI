@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from pathlib import Path
 
 TEXT_LIMIT = 200_000  # caracteres máximos leídos de un archivo de texto
@@ -56,6 +57,50 @@ def _expand(entries) -> list[Path]:
     return out
 
 
+# --- Rutas protegidas mencionadas en comandos -------------------------------------------------
+# Es heurístico: un script o un programa puede leer lo que quiera sin que se vea en su línea de comandos.
+# Esto sólo detecta lo que se nombra directamente (prefijos de rutas protegidas y nombres de archivo).
+
+_CMD_SPLIT = re.compile(r"[\s\"'`;&|<>]+")   # espacios, comillas y separadores de shell (sin «:»: lo llevan las rutas)
+
+_REF_VAR_RX = re.compile(r"%(?P<pct>\w+)%|\$env:(?P<env>\w+)|\$\{(?P<brc>\w+)\}|\$(?P<dol>\w+)", re.I)
+
+_REF_VARS = {   # variables que se expanden en las rutas (sin distinguir mayúsculas)
+    "home": lambda: os.path.expanduser("~"),
+    "userprofile": lambda: os.environ.get("USERPROFILE") or os.path.expanduser("~"),
+    "appdata": lambda: os.environ.get("APPDATA") or str(Path(os.path.expanduser("~")) / "AppData" / "Roaming"),
+    "localappdata": lambda: os.environ.get("LOCALAPPDATA") or str(Path(os.path.expanduser("~")) / "AppData" / "Local"),
+}
+
+
+def _expand_ref(token: str) -> str:
+    """Expande ~, $HOME, %USERPROFILE%, %APPDATA%, %LOCALAPPDATA%, $env:USERPROFILE… (sin distinguir mayúsculas)."""
+    def sub(m: re.Match) -> str:
+        name = (m.group("pct") or m.group("env") or m.group("brc") or m.group("dol") or "").lower()
+        fn = _REF_VARS.get(name)
+        return fn() if fn else m.group(0)
+    t = _REF_VAR_RX.sub(sub, token)
+    return os.path.expanduser(t) if t.startswith("~") else t
+
+
+def _norm_ref(s: str) -> str:
+    """Normaliza para comparar: \\ y / equivalentes y sin distinguir mayúsculas."""
+    return s.replace("\\", "/").lower().rstrip("/")
+
+
+def _command_tokens(command: str) -> list[str]:
+    """Palabras de un comando: separadas por espacios, comillas y ; & | < >."""
+    return [t for t in _CMD_SPLIT.split(str(command or "")) if t]
+
+
+def _all_drives() -> list[Path]:
+    """Unidades existentes (Windows: C:\\, D:\\…; POSIX: /), para el «Control total»."""
+    if os.name == "nt":
+        import string
+        return [Path(f"{c}:\\") for c in string.ascii_uppercase if os.path.isdir(f"{c}:\\")]
+    return [Path("/")]
+
+
 class Files:
     def __init__(self, cfg, write_override=None):
         self.cfg = cfg
@@ -63,6 +108,20 @@ class Files:
             self._write_override = None
         else:
             self._write_override = [Path(p).resolve() for p in write_override]
+        # «Control total del equipo» (ajuste full_control): con él, esta instancia amplía roots/write_roots con
+        # todas las unidades y resolve() ya no deniega las rutas protegidas (el aviso pasa al precheck). Lo fija
+        # ToolContext; puede ser un callable que decide en cada momento (el chat interactivo lo activa; las tareas
+        # programadas, los ayudantes y las tareas con carpetas propias, no). El Files de la interfaz web no cambia.
+        self._full_control = False
+
+    @property
+    def full_control(self) -> bool:
+        v = self._full_control
+        return bool(v() if callable(v) else v)
+
+    @full_control.setter
+    def full_control(self, value) -> None:
+        self._full_control = value
 
     # Listas ---------------------------------------------------------------------
     @property
@@ -70,13 +129,18 @@ class Files:
         base = _expand(self.cfg["file_roots"])
         if self._write_override is not None:   # tarea con carpetas propias: puede leer también esas carpetas
             base = base + [p for p in self._write_override if p not in base]
+        if self.full_control:                   # «Control total»: todo el equipo (las carpetas configuradas van primero)
+            base = base + [d for d in _all_drives() if d not in base]
         return base
 
     @property
     def write_roots(self) -> list[Path]:
         if self._write_override is not None:
             return list(self._write_override)
-        return _expand(self.cfg["write_roots"])
+        base = _expand(self.cfg["write_roots"])
+        if self.full_control:
+            base = base + [d for d in _all_drives() if d not in base]
+        return base
 
     @property
     def game_roots(self) -> list[Path]:
@@ -113,8 +177,59 @@ class Files:
         name = p.name.lower()
         return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
+    def hard_blocked(self) -> list[Path]:
+        """Rutas que se deniegan SIEMPRE, también con «Control total»: la configuración de G3G3AI y su base de
+        datos (guardan la contraseña y las claves API; la IA ya tiene app_settings para ver los ajustes)."""
+        from .config import CONFIG_DIR, DATA_DIR
+        return [CONFIG_DIR, DATA_DIR / "g3g3ai.db"]
+
+    def is_hard_blocked(self, p: Path) -> bool:
+        return any(is_under(p, b) for b in self.hard_blocked())
+
+    def protected_refs(self, command: str) -> list[str]:
+        """Rutas o patrones protegidos que menciona un comando (también la configuración y la base de datos de
+        G3G3AI, que se deniegan siempre). Es heurístico: sólo ve lo que se nombra en la línea de comandos."""
+        paths, patterns = self._blocked()
+        return self._scan_refs(command, paths + self.hard_blocked(), patterns)
+
+    def hard_refs(self, command: str) -> list[str]:
+        """Rutas que un comando menciona de la configuración o la base de datos de G3G3AI (se deniegan siempre)."""
+        return self._scan_refs(command, self.hard_blocked(), [])
+
+    def _scan_refs(self, command: str, paths: list[Path], patterns: list[str]) -> list[str]:
+        """Palabras del comando que apuntan a una ruta protegida (prefijo de una ruta absoluta) o a un nombre
+        protegido (id_rsa*, *.pem, .env…). Devuelve las palabras tal aparecen, sin repeticiones."""
+        refs: list[str] = []
+        for tok in _command_tokens(command):
+            e = _expand_ref(tok)
+            if os.path.isabs(e):
+                try:
+                    e = str(Path(e).resolve())   # para comparar con las rutas protegidas ya resueltas
+                except (OSError, RuntimeError):
+                    pass
+            t = _norm_ref(e)
+            if not t:
+                continue
+            hit = None
+            for b in paths:
+                bn = _norm_ref(str(b))
+                if bn and (t == bn or t.startswith(bn + "/")):
+                    hit = tok
+                    break
+            if hit is None:
+                name = t.rsplit("/", 1)[-1]
+                if any(fnmatch.fnmatch(name, pat) for pat in patterns):
+                    hit = tok
+            if hit and hit not in refs:
+                refs.append(hit)
+        return refs
+
     def can_ai_write(self, p: Path) -> bool:
-        return any(is_under(p, r) for r in self.write_roots + self.game_roots) and not self.is_blocked(p)
+        if self.is_hard_blocked(p):
+            return False
+        # Con «Control total» una ruta protegida no se deniega aquí: precheck añade el aviso fuerte y se pregunta.
+        return (any(is_under(p, r) for r in self.write_roots + self.game_roots)
+                and (self.full_control or not self.is_blocked(p)))
 
     # Resolución -------------------------------------------------------------------
     def resolve(self, path: str | None, scope: str = "read") -> Path:
@@ -128,7 +243,9 @@ class Files:
         if not p.is_absolute():
             p = roots[0] / p
         p = p.resolve()
-        if self.is_blocked(p):
+        if self.is_hard_blocked(p):
+            raise FileAccessError(f"Bloqueado por seguridad: {p} (configuración o base de datos de G3G3AI)")
+        if self.is_blocked(p) and not self.full_control:
             raise FileAccessError(f"Ruta protegida: {p}")
         if not any(is_under(p, r) for r in roots):
             if scope == "ai_write":

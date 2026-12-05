@@ -138,6 +138,10 @@ DEFAULTS: dict = {
     "ai_commands": "auto",
     "ai_email": "ask",          # el correo es lo más privado: por defecto pide permiso
     "ai_mcp": "auto",           # herramientas MCP externas (servidores propios del usuario)
+    # «Control total del equipo»: la IA lee, crea, mueve y borra archivos en cualquier carpeta y ejecuta cualquier
+    # comando sin preguntar. Sólo en el chat interactivo (las tareas programadas no se ven afectadas) y con
+    # salvaguardas: lo peligroso sigue bloqueado y las rutas protegidas (claves, contraseñas, correo) preguntan.
+    "full_control": False,
     "agent_workdir": str(HOME / "G3G3AI-trabajo"),
     # Modo Auto: alterna entre un modelo rápido (local) y uno potente (API).
     "router_mode": "smart",  # smart | local_first | api_first

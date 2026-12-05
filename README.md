@@ -94,6 +94,8 @@ Junto al selector de modelo hay tres casillas: **🔀 Auto**, **🌐 Web** (busc
 
 **Permisos** (Ajustes): escribir/editar y ejecutar comandos pueden estar en *Desactivado*, *Preguntar* (por defecto) o *Automático*. Con *Preguntar* verás el cambio exacto o el comando, con **Permitir**, **Permitir siempre aquí** (no vuelve a preguntar por esa herramienta en esa conversación) y **Denegar**. Si la pestaña está en segundo plano, recibirás una notificación.
 
+**Control total del equipo** (Ajustes → «Control total del equipo»): si quieres que la IA trabaje sin barreras —leer, mover y modificar archivos en **cualquier** carpeta y ejecutar cualquier comando (SSH a otros equipos, scripts, programas) sin preguntar—, activa esta casilla (te pide confirmación). Se aplica sólo al chat interactivo: las tareas programadas no se ven afectadas. Las salvaguardas siguen activas: los comandos destructivos (formatear, borrar el sistema) están bloqueados siempre, tocar claves, contraseñas, correo u otras **rutas protegidas** siempre te pide confirmación (también cuando el comando va dentro de un script), la configuración y la base de datos de G3G3AI están bloqueadas incluso con control total, y los cambios de archivos se pueden deshacer.
+
 **Comandos:**
 - 🛡 **Aislamiento Linux:** se ejecutan con *bubblewrap*, el mismo aislamiento que usa Flatpak. Ven el sistema en solo lectura, solo pueden escribir en las carpetas modificables (y en un `/tmp` temporal), y las rutas protegidas aparecen vacías. El aislamiento no puede ocultar las rutas protegidas por patrón (como `.env`): solo las indicadas con ruta completa.
 - **Sin aislamiento (Windows, macOS):** se pide confirmación siempre, aunque estén en *Automático*. «Permitir siempre aquí» sí lo evita dentro de una conversación.
@@ -305,7 +307,7 @@ Descomprime y abre `G3G3AI.exe`: la app los usa sola (los verás en «Comprobar 
 
 ### 🚀 Primer arranque y «Comprobar todo»
 - **Asistente inicial:** la primera vez (o desde Ajustes → «Asistente inicial») te guía en cuatro pasos: elegir IA (proveedor en la nube con el catálogo, o modelo en tu equipo con la recomendación para tu hardware), elegir la carpeta de trabajo, activar el correo si tienes Thunderbird y una comprobación final.
-- **Comprobar todo** (Ajustes, arriba): prueba de verdad el modelo local, cada proveedor, la búsqueda web, los servidores MCP, la conexión con Claude Code, las carpetas, los permisos, el correo y el disco, y te dice en claro qué falla, cómo arreglarlo y con un botón que te lleva al sitio.
+- **Comprobar todo** (Ajustes, arriba): prueba de verdad el modelo local, cada proveedor, la búsqueda web, los servidores MCP, la conexión con Claude Code, las carpetas, los permisos, el correo y el disco, avisa si alguna ruta del **Modo Auto** no está disponible y te dice en claro qué falla, cómo arreglarlo y con un botón que te lleva al sitio.
 
 ### ☁ Proveedores
 Ajustes → **Proveedores** → «Añadir»: un catálogo con buscador de más de 20 proveedores listos para usar — **OpenCode Go** y **OpenCode Zen**, OpenRouter, Anthropic (Claude), OpenAI, DeepSeek, Google Gemini, Groq, Cerebras, Mistral, xAI (Grok), Moonshot (Kimi), Z.ai (GLM), Qwen, Together, Fireworks, Hugging Face, NVIDIA NIM, Perplexity, Ollama y LM Studio — más cualquier servidor compatible con OpenAI (otro equipo con G3G3AI, vLLM, LiteLLM…). Eliges uno, pegas la clave (con enlace directo a dónde conseguirla), pulsas **Probar conexión** y **Añadir**. Las claves nunca se devuelven en claro a la interfaz.
@@ -327,7 +329,7 @@ Arriba aparece **Claude Code** como director externo («al revés»): puede usar
 - **Se diagnostica sola:** pregúntale «¿por qué no funciona la búsqueda web?» o «¿por qué me pregunta tanto?». Ejecuta `diagnose` (lo mismo que «Comprobar todo»), te explica la causa real y te propone el ajuste concreto para que lo confirmes.
 
 ### 🕒 Tareas programadas
-En la pestaña **Tareas** el agente trabaja solo a la hora que elijas (cada día a una hora, cada N minutos o una vez), con el modelo que tengas seleccionado, aunque no haya ninguna ventana abierta (G3G3AI debe estar en marcha en ese equipo). Ejemplo: «cada noche a las 03:00 ejecuta los tests y cuéntame qué falla».
+En la pestaña **Tareas** el agente trabaja solo a la hora que elijas (cada día a una hora, cada N minutos o una vez), con el modelo que tengas seleccionado, aunque no haya ninguna ventana abierta (G3G3AI debe estar en marcha en ese equipo). Ejemplo: «cada noche a las 03:00 ejecuta los tests y cuéntame qué falla». Cada tarea puede usar un modelo distinto: el selector muestra los mismos modelos que el chat (favoritos primero, sin embeddings, sin los que ocultes).
 - **Sin supervisión:** nadie puede aprobar acciones, así que todo lo que pediría permiso se **deniega** (comandos fuera de «Comandos permitidos», servidores MCP, escribir en GitHub…) y el agente continúa sin ello y lo cuenta en su informe.
 - **Por defecto solo lee.** Con «puede editar archivos» aplica ediciones dentro de tus carpetas permitidas (deshacibles desde la conversación).
 - El resultado queda en una conversación 🕒; la interfaz avisa al terminar, y puedes ejecutarla ya, pausarla o borrarla. Si G3G3AI estaba apagado, lo vencido hace menos de 6 h se ejecuta al arrancar.

@@ -100,7 +100,32 @@ async function refreshStatus() {
 
 // --- Proveedores y selector de modelo -------------------------------------------------------
 // Favoritos y ocultos del selector (se guardan en el servidor y se sincronizan entre equipos)
-const MS = { favs: [], hidden: [], catalog: [] };  // catalog: [{value, label, group}]
+const MS = { favs: [], hidden: [], catalog: [] };  // catalog: [{value, label, group, pid}]
+// Modelos que no sirven para chatear (embeddings): fuera de los dos selectores.
+const EMBEDDING_RE = /(^|[-_./:])(embedding|embeddings|embed)([-_./:]|$)/i;
+const isEmbeddingModel = (name) => EMBEDDING_RE.test(String(name || ""));
+// Agrupación común al selector del chat y al de Tareas: Favoritos primero y luego un grupo por proveedor.
+// Los ocultos no salen, salvo el valor ya elegido (para no perderlo al editarlo).
+function modelMenuGroups(prev) {
+  const groups = [];
+  const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
+  if (favs.length) groups.push(["⭐ Favoritos", favs]);
+  const byGroup = new Map();
+  for (const m of MS.catalog) {
+    if (MS.favs.includes(m.value)) continue;
+    if (MS.hidden.includes(m.value) && m.value !== prev) continue;
+    if (!byGroup.has(m.group)) byGroup.set(m.group, []);
+    byGroup.get(m.group).push(m);
+  }
+  for (const [group, items] of byGroup) groups.push([group, items]);
+  return groups;
+}
+// Etiqueta con proveedor cuando el mismo nombre aparece en varios proveedores.
+function repeatedModelLabels() {
+  const seen = new Map();
+  for (const m of MS.catalog) seen.set(m.label, (seen.get(m.label) || 0) + 1);
+  return seen;
+}
 async function loadModelPrefs() {
   if (!S.settings) { try { S.settings = await api("/api/settings"); } catch { S.settings = null; } }
   MS.favs = S.settings?.model_favorites || []; MS.hidden = S.settings?.model_hidden || [];
@@ -125,7 +150,10 @@ async function loadProviders() {
       catch (e) { models = []; toast(`${p.name}: ${e.message}`); }
     }
     if (!models.length) empty.push(p.name);
-    for (const m of models) MS.catalog.push({ value: `${p.id}::${m}`, label: `${m}`, group: p.name, pid: p.id });
+    for (const m of models) {
+      if (isEmbeddingModel(m)) continue;   // embeddings: no sirven para conversar y no deben aparecer
+      MS.catalog.push({ value: `${p.id}::${m}`, label: `${m}`, group: p.name, pid: p.id });
+    }
   }
   renderModelSelect(prev, empty);
   renderTaskModelSelect();
@@ -134,20 +162,15 @@ function renderModelSelect(prev, empty = []) {
   const sel = $("#model-select");
   prev = prev || sel.value || store.get("model", "local::local");
   sel.innerHTML = "";
-  const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
-  if (favs.length) {
-    const g = h("optgroup", { label: "⭐ Favoritos" });
-    favs.forEach((m) => g.append(h("option", { value: m.value }, `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}`)));
+  for (const [group, items] of modelMenuGroups(prev)) {
+    const g = h("optgroup", { label: group });
+    for (const m of items) {
+      // En «Favoritos» se añade siempre el proveedor; en el resto sólo si el nombre se repite.
+      const label = group === "⭐ Favoritos" ? `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}` : m.label;
+      g.append(h("option", { value: m.value }, label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
+    }
     sel.append(g);
   }
-  const groups = new Map();
-  for (const m of MS.catalog) {
-    if (MS.favs.includes(m.value)) continue;
-    if (MS.hidden.includes(m.value) && m.value !== prev) continue;  // el seleccionado siempre se ve
-    if (!groups.has(m.group)) groups.set(m.group, h("optgroup", { label: m.group }));
-    groups.get(m.group).append(h("option", { value: m.value }, m.label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
-  }
-  for (const g of groups.values()) sel.append(g);
   for (const name of empty) sel.append(h("optgroup", { label: name }, h("option", { disabled: true }, "(sin modelos — revisa la clave API)")));
   const nHidden = MS.catalog.filter((m) => MS.hidden.includes(m.value)).length;
   sel.append(h("optgroup", { label: "──────" }, h("option", { value: "__manage__" }, "⚙ Gestionar modelos…" + (nHidden ? ` (${nHidden} ocultos)` : ""))));
@@ -160,12 +183,17 @@ function renderTaskModelSelect() {
   const prev = sel.value;
   sel.innerHTML = "";
   sel.append(h("option", { value: "" }, "Modelo del chat actual"));
-  const groups = new Map();
-  for (const m of MS.catalog || []) {
-    if (!groups.has(m.group)) groups.set(m.group, h("optgroup", { label: m.group }));
-    groups.get(m.group).append(h("option", { value: m.value }, m.label));
+  // Las mismas opciones que el selector principal: favoritos, ocultos respetados y un grupo por proveedor.
+  const repeated = repeatedModelLabels();
+  for (const [group, items] of modelMenuGroups(prev)) {
+    const g = h("optgroup", { label: group });
+    for (const m of items) {
+      const label = m.label + (repeated.get(m.label) > 1 ? ` · ${m.group}` : "") +
+        (MS.hidden.includes(m.value) ? " (oculto)" : "");
+      g.append(h("option", { value: m.value }, label));
+    }
+    sel.append(g);
   }
-  for (const g of groups.values()) sel.append(g);
   if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
 }
 // --- Selector de modelos con buscador ---------------------------------------------------------

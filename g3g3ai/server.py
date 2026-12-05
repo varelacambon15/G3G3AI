@@ -23,6 +23,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .config import MASK, DATA_DIR, Config
@@ -257,7 +258,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                     if seq > after:
                         yield f"id: {seq}\n" + (ev if isinstance(ev, str) else sse(ev))
                         after = seq
-                if run["done"] and (not events or events[-1][0] <= after):
+                # Se compara con run["seq"] (no con la última instantánea): el productor puede añadir el texto final
+                # y marcar done entre la copia y esta comprobación, y así no se perdería el último tramo.
+                if run["done"] and (run["seq"] == 0 or after >= run["seq"]):
                     break
                 if time.time() - last_ping >= 15:
                     yield ": ping\n\n"
@@ -409,6 +412,14 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     app.state.mcp = mcp_mgr
     app.state.cfg, app.state.db, app.state.llama, app.state.hub = cfg, db, llama, hub
     app.state.task_store = task_store
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException):
+        """Errores HTTP de la API en español; los mensajes propios y la interfaz web se dejan como estaban."""
+        detail = exc.detail
+        if isinstance(detail, str) and (request.url.path == "/api" or request.url.path.startswith("/api/")):
+            detail = {"Not Found": "No encontrado", "Method Not Allowed": "Método no permitido"}.get(detail, detail)
+        return JSONResponse({"detail": detail}, status_code=exc.status_code, headers=getattr(exc, "headers", None))
 
     @app.exception_handler(Exception)
     async def unhandled_error(request: Request, exc: Exception):
@@ -1101,7 +1112,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         related = {"local": ["llama_ctx", "llama_gpu_layers", "llama_threads", "autoload_last_model"],
                    "web": ["web_provider"], "folders": ["write_roots", "file_roots"],
                    "commands": ["commands_trusted", "ai_commands", "command_allow"], "mail": ["mail_enabled", "mail_paths"],
-                   "disk": [], "providers": []}
+                   "disk": [], "providers": [], "router": ["router_mode", "router_fast", "router_strong"]}
 
         def add(cid, title, status, detail, fix="", action=None, order=0):
             checks.append({"id": cid, "title": title, "status": status, "detail": detail, "fix": fix, "action": action,
@@ -1200,13 +1211,48 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                     return r.json()["result"]["serverInfo"]["name"]
             r = await timed(probe(), 15)
             cmd = f"claude mcp add --transport http g3g3ai http://127.0.0.1:{cfg['port']}/mcp"
+            auth_note = ""
+            if not cfg["localhost_without_token"]:
+                # Sin acceso local sin contraseña, /mcp exige la misma contraseña que el resto de la API.
+                cmd += ' --header "Authorization: Bearer TU_CONTRASEÑA"'
+                auth_note = " Sustituye TU_CONTRASEÑA por la de Ajustes → Acceso."
             if isinstance(r, Exception):
                 add("claude", "Conexión con Claude Code", "error", "El servidor MCP no responde: " + why(r), order=8)
             else:
                 add("claude", "Conexión con Claude Code", "ok", "Listo para usarse como subagente.",
-                    "Si aún no lo has hecho, ejecuta una vez: " + cmd, "copy:" + cmd, 8)
+                    "Si aún no lo has hecho, ejecuta una vez: " + cmd + auth_note, "copy:" + cmd, 8)
 
         await asyncio.gather(local_check(), providers_check(), web_check(), mcp_check(), claude_check())
+
+        # --- Modo Auto: las dos rutas (rápida y potente) tienen que poder usarse
+        if cfg["router_mode"] != "off":
+            problems = []
+            for label, choice in (("rápida", cfg["router_fast"]), ("potente", cfg["router_strong"])):
+                rpid, _, rmodel = str(choice or "").partition("::")
+                if provider_available(rpid):
+                    continue
+                if rpid == LOCAL_PROVIDER:
+                    if not find_llama_server(cfg["llama_server_path"]):
+                        motivo = "no hay motor de modelos locales instalado"
+                    elif not llama.ready:
+                        motivo = "no hay ningún modelo local cargado"
+                    else:
+                        motivo = "el modelo local no está disponible"
+                else:
+                    p = cfg.provider(rpid)
+                    if not p:
+                        motivo = f"el proveedor «{rpid}» no existe"
+                    elif not p.get("enabled"):
+                        motivo = f"el proveedor «{p.get('name') or rpid}» está desactivado"
+                    elif not (p.get("api_key") or str(p.get("base_url", "")).startswith("http://")):
+                        motivo = f"el proveedor «{p.get('name') or rpid}» no tiene clave API"
+                    else:
+                        motivo = f"el proveedor «{p.get('name') or rpid}» no está disponible"
+                problems.append(f"la ruta {label} ({rmodel or rpid}) {motivo}")
+            if problems:
+                add("router", "Modo Auto", "warn", "No puede completarse: " + "; ".join(problems) + ".",
+                    "Elige un modelo disponible para cada ruta en Ajustes → General → opciones avanzadas → «Modo Auto».",
+                    "general", 2)
 
         # --- Carpetas y permisos (sin red)
         missing_w = [str(p) for p in cfg["write_roots"] or [] if not Path(os.path.expanduser(str(p))).is_dir()]
@@ -1462,11 +1508,22 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     # Base del prompt de sistema de una conversación (sin la parte que depende del modelo). La usan el chat y el
     # medidor de contexto: si no fuera la misma, el indicador diría menos de lo que de verdad se envía.
     def compose_system(conv: dict, cpid: str, ctx=None, mem_text: str = "", proj_text: str = "",
-                       skills_text: str = "") -> str:
+                       skills_text: str = "", model: str = "") -> str:
         base = conv.get("system") if conv.get("system") is not None else cfg["default_system_prompt"]
         no_agent = "" if (ctx and ctx.agent) else NO_AGENT_NOTE
         features = features_for(cpid, int((llama.params or {}).get("ctx") or cfg["llama_ctx"] or 0))
-        return "\n\n".join(x for x in (base, ARTIFACT_NOTE, features, proj_text, mem_text, skills_text,
+        # El modelo debe saber cuál es: si no, responde que no puede consultarlo.
+        if cpid == LOCAL_PROVIDER:
+            name = llama.status().get("model") or ("" if model == "local" else model)
+        else:
+            name = model
+        name = name or ""
+        if cpid == LOCAL_PROVIDER:
+            provider_name = "Local (llama.cpp)"
+        else:
+            provider_name = (cfg.provider(cpid) or {}).get("name") or cpid
+        model_line = f"Modelo en uso: {name} ({provider_name})." if name else ""
+        return "\n\n".join(x for x in (base, model_line, ARTIFACT_NOTE, features, proj_text, mem_text, skills_text,
                                         ctx.system_hint() if ctx else "", no_agent) if x)
 
     @app.get("/api/conversations/{cid}/context")
@@ -1479,7 +1536,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             ctx.profile = profile_for(provider, model or ((llama.status()["model"] or "") if provider == LOCAL_PROVIDER else ""),
                                       provider == LOCAL_PROVIDER, cfg["agent_profile"] or "auto")
             ctx.compact_specs = provider == LOCAL_PROVIDER
-        system = compose_system(conv, provider, ctx=ctx)
+        system = compose_system(conv, provider, ctx=ctx, model=model)
         return builder.usage(conv, provider, int(cfg["max_tokens"] or 2048), system)
 
     @app.post("/api/conversations/{cid}/compact")
@@ -1489,7 +1546,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         if not conv:
             raise HTTPException(404, "Conversación no encontrada")
         pid, model = body.get("provider") or LOCAL_PROVIDER, body.get("model") or "local"
-        system = compose_system(conv, pid)
+        system = compose_system(conv, pid, model=model)
         before = builder.usage(conv, pid, int(cfg["max_tokens"] or 2048), system)["used"]
         try:
             async for _ in builder.build(conv, pid, model, system, int(cfg["max_tokens"] or 2048), force=True):
@@ -1916,7 +1973,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                         skills_text = ("## Habilidades instaladas (plugins)\nCuando la tarea encaje con una de estas habilidades, "
                                        "cárgala primero con la herramienta skill y sigue sus instrucciones:\n"
                                        + "\n".join(f"- {s['name']}: {s['description']}" for s in sk[:60]))
-                    system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text)
+                    system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text, model=shown)
                     try:
                         history = []
                         async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048):

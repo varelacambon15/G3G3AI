@@ -28,6 +28,7 @@ const FIELDS = [
   ["llama_gpu_layers", "Capas en GPU", "number", "Sólo si compilaste llama.cpp con Vulkan (Adreno)."],
   ["llama_extra_args", "Argumentos extra de llama-server", "text", "p.ej. --flash-attn on --cache-type-k q8_0"],
   ["autoload_last_model", "Cargar el último modelo al arrancar", "checkbox"],
+  ["full_control", "Control total del equipo", "checkbox", "La IA puede leer, mover y modificar archivos en cualquier carpeta y ejecutar cualquier comando (SSH, scripts, programas) sin preguntar. Salvaguardas: lo destructivo (formatear, borrar el sistema) sigue bloqueado; tocar claves, contraseñas o correo siempre te pide confirmación; los cambios de archivos se pueden deshacer. Las tareas programadas no se ven afectadas."],
   ["file_roots", "Carpetas visibles (una por línea)", "lines", "La interfaz y la IA sólo pueden ver (leer) estas carpetas."],
   ["ai_write", "Agente: escribir/editar archivos", "perm"],
   ["ai_commands", "Agente: ejecutar comandos", "perm", "«Preguntar» muestra cada acción para que la apruebes (también desde el móvil); «Automático» las ejecuta sin preguntar. Los comandos peligrosos (borrar el sistema, formatear…) se bloquean siempre, y en Linux el aislamiento sigue activo."],
@@ -190,7 +191,16 @@ async function loadSettings() {
     let inp;
     if (type === "textarea") inp = h("textarea", { name: key, rows: 3 }, v || "");
     else if (type === "lines") inp = h("textarea", { name: key, rows: 2 }, (v || []).join("\n"));
-    else if (type === "checkbox") inp = h("input", { type: "checkbox", name: key, checked: !!v });
+    else if (type === "checkbox") {
+      inp = h("input", { type: "checkbox", name: key, checked: !!v });
+      if (key === "full_control") inp.addEventListener("change", (e) => {
+        // «Control total»: confirmación en español antes de guardar; si cancelas, no se guarda
+        if (e.target.checked && !confirm("¿Activar el Control total del equipo?\n\nLa IA podrá leer, mover y modificar archivos en cualquier carpeta y ejecutar cualquier comando (SSH, scripts, programas) sin preguntar.\n\nSalvaguardas: lo destructivo (formatear, borrar el sistema) sigue bloqueado; tocar claves, contraseñas o correo siempre te pide confirmación; los cambios de archivos se pueden deshacer. Las tareas programadas no se ven afectadas.")) {
+          e.target.checked = false;
+          e.stopPropagation();
+        }
+      });
+    }
     else if (type === "perm") inp = selectEl(key, v, [["off", "Desactivado"], ["ask", "Preguntar cada vez"], ["auto", "Automático (sin preguntar)"]]);
     else if (type === "sandbox") {
       const sb = S.status?.sandbox || {};
@@ -238,7 +248,7 @@ const ADVANCED_KEYS = new Set(("context_budget router_mode router_fast router_st
 const SETTINGS_SECTION = {};
 for (const [sec, keys] of Object.entries({
   local: "image_provider image_model image_mode image_size image_dir sd_steps sd_cfg sd_max_side models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_extra_args autoload_last_model hf_token agent_temperature local_thinking voice_engine voice_language voice_binary",
-  agent: "file_roots ai_write ai_commands ai_email ai_mcp agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile github_token",
+  agent: "full_control file_roots ai_write ai_commands ai_email ai_mcp agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile github_token",
   mail: "mcp_servers mail_paths mcp_default_model", data: "monthly_budget_usd model_prices", access: "localhost_without_token port",
 })) for (const k of keys.split(" ")) SETTINGS_SECTION[k] = sec;
 const SETTINGS_TITLES = { general: "General", providers: "", agent: "Agente y permisos", local: "Modelos locales e imágenes", mail: "Correo e integraciones", data: "Datos y uso", access: "Acceso" };
