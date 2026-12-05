@@ -100,7 +100,32 @@ async function refreshStatus() {
 
 // --- Proveedores y selector de modelo -------------------------------------------------------
 // Favoritos y ocultos del selector (se guardan en el servidor y se sincronizan entre equipos)
-const MS = { favs: [], hidden: [], catalog: [] };  // catalog: [{value, label, group}]
+const MS = { favs: [], hidden: [], catalog: [] };  // catalog: [{value, label, group, pid}]
+// Modelos que no sirven para chatear (embeddings): fuera de los dos selectores.
+const EMBEDDING_RE = /(^|[-_./:])(embedding|embeddings|embed)([-_./:]|$)/i;
+const isEmbeddingModel = (name) => EMBEDDING_RE.test(String(name || ""));
+// Agrupación común al selector del chat y al de Tareas: Favoritos primero y luego un grupo por proveedor.
+// Los ocultos no salen, salvo el valor ya elegido (para no perderlo al editarlo).
+function modelMenuGroups(prev) {
+  const groups = [];
+  const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
+  if (favs.length) groups.push(["⭐ Favoritos", favs]);
+  const byGroup = new Map();
+  for (const m of MS.catalog) {
+    if (MS.favs.includes(m.value)) continue;
+    if (MS.hidden.includes(m.value) && m.value !== prev) continue;
+    if (!byGroup.has(m.group)) byGroup.set(m.group, []);
+    byGroup.get(m.group).push(m);
+  }
+  for (const [group, items] of byGroup) groups.push([group, items]);
+  return groups;
+}
+// Etiqueta con proveedor cuando el mismo nombre aparece en varios proveedores.
+function repeatedModelLabels() {
+  const seen = new Map();
+  for (const m of MS.catalog) seen.set(m.label, (seen.get(m.label) || 0) + 1);
+  return seen;
+}
 async function loadModelPrefs() {
   if (!S.settings) { try { S.settings = await api("/api/settings"); } catch { S.settings = null; } }
   MS.favs = S.settings?.model_favorites || []; MS.hidden = S.settings?.model_hidden || [];
@@ -125,33 +150,51 @@ async function loadProviders() {
       catch (e) { models = []; toast(`${p.name}: ${e.message}`); }
     }
     if (!models.length) empty.push(p.name);
-    for (const m of models) MS.catalog.push({ value: `${p.id}::${m}`, label: `${m}`, group: p.name, pid: p.id });
+    for (const m of models) {
+      if (isEmbeddingModel(m)) continue;   // embeddings: no sirven para conversar y no deben aparecer
+      MS.catalog.push({ value: `${p.id}::${m}`, label: `${m}`, group: p.name, pid: p.id });
+    }
   }
   renderModelSelect(prev, empty);
+  renderTaskModelSelect();
 }
 function renderModelSelect(prev, empty = []) {
   const sel = $("#model-select");
   prev = prev || sel.value || store.get("model", "local::local");
   sel.innerHTML = "";
-  const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
-  if (favs.length) {
-    const g = h("optgroup", { label: "⭐ Favoritos" });
-    favs.forEach((m) => g.append(h("option", { value: m.value }, `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}`)));
+  for (const [group, items] of modelMenuGroups(prev)) {
+    const g = h("optgroup", { label: group });
+    for (const m of items) {
+      // En «Favoritos» se añade siempre el proveedor; en el resto sólo si el nombre se repite.
+      const label = group === "⭐ Favoritos" ? `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}` : m.label;
+      g.append(h("option", { value: m.value }, label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
+    }
     sel.append(g);
   }
-  const groups = new Map();
-  for (const m of MS.catalog) {
-    if (MS.favs.includes(m.value)) continue;
-    if (MS.hidden.includes(m.value) && m.value !== prev) continue;  // el seleccionado siempre se ve
-    if (!groups.has(m.group)) groups.set(m.group, h("optgroup", { label: m.group }));
-    groups.get(m.group).append(h("option", { value: m.value }, m.label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
-  }
-  for (const g of groups.values()) sel.append(g);
   for (const name of empty) sel.append(h("optgroup", { label: name }, h("option", { disabled: true }, "(sin modelos — revisa la clave API)")));
   const nHidden = MS.catalog.filter((m) => MS.hidden.includes(m.value)).length;
   sel.append(h("optgroup", { label: "──────" }, h("option", { value: "__manage__" }, "⚙ Gestionar modelos…" + (nHidden ? ` (${nHidden} ocultos)` : ""))));
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
   updateFavButton();
+}
+function renderTaskModelSelect() {
+  const sel = document.querySelector("#task-form select[name=model], #task-form [name=model]");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = "";
+  sel.append(h("option", { value: "" }, "Modelo del chat actual"));
+  // Las mismas opciones que el selector principal: favoritos, ocultos respetados y un grupo por proveedor.
+  const repeated = repeatedModelLabels();
+  for (const [group, items] of modelMenuGroups(prev)) {
+    const g = h("optgroup", { label: group });
+    for (const m of items) {
+      const label = m.label + (repeated.get(m.label) > 1 ? ` · ${m.group}` : "") +
+        (MS.hidden.includes(m.value) ? " (oculto)" : "");
+      g.append(h("option", { value: m.value }, label));
+    }
+    sel.append(g);
+  }
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
 }
 // --- Selector de modelos con buscador ---------------------------------------------------------
 const shortModel = (m) => {
@@ -176,7 +219,7 @@ function pickModel(value) {
   store.set("recent_models", rec);
   updateModelBtn(); closeModelPicker();
 }
-function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("mousedown", pickerOutside, true); }
+function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("pointerup", pickerOutside, true); }
 function pickerOutside(e) { if (!e.target.closest("#model-picker") && !e.target.closest("#model-btn")) closeModelPicker(); }
 function openModelPicker() {
   if ($("#model-picker")) { closeModelPicker(); return; }
@@ -192,7 +235,7 @@ function openModelPicker() {
   const row = (m) => {
     const fav = MS.favs.includes(m.value);
     const el = h("div", { class: "mp-row" + (m.value === cur ? " cur" : ""), role: "option", onclick: () => pickModel(m.value),
-      onmouseenter: () => showModelInfo(m, el, pop) },
+      onmouseenter: () => showModelInfo(m, el, pop), onpointerdown: () => showModelInfo(m, el, pop) },
       h("span", { class: "mp-ico" }, ico(m.pid === "local" ? "cpu" : "globe")),
       h("span", { class: "mp-name" }, h("b", {}, shortModel(m)), h("small", {}, m.group)),
       m.value === cur ? h("span", { class: "mp-check" }, ico("check")) : null,
@@ -245,7 +288,7 @@ function openModelPicker() {
   fitPicker(pop);
   draw();
   search.focus();
-  setTimeout(() => document.addEventListener("mousedown", pickerOutside, true), 0);
+  setTimeout(() => document.addEventListener("pointerup", pickerOutside, true), 0);
 }
 // Que el selector quepa siempre en la ventana: hacia arriba si hay sitio; si no, hacia abajo; y nunca más alto que el hueco
 function fitPicker(pop) {
@@ -407,7 +450,7 @@ function permMenu(anchor) {
   const r = anchor.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, r.left)) + "px";
   menu.style.top = Math.max(8, r.top - menu.offsetHeight - 6) + "px";
-  setTimeout(() => document.addEventListener("mousedown", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("mousedown", off); } }), 0);
+  setTimeout(() => document.addEventListener("pointerup", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("pointerup", off); } }), 0);
 }
 ["auto-toggle", "web-toggle", "tools-toggle"].forEach((id) => $("#" + id).addEventListener("change", renderActiveTools));
 
@@ -474,8 +517,8 @@ async function openUsagePanel() {
   const { provider } = currentModel();
   const pop = h("div", { class: "usage-pop", role: "dialog", "aria-label": "Uso y gasto" }, h("p", { class: "muted" }, "Consultando…"));
   $(".composer").append(pop); fitPicker(pop);
-  const close = (ev) => { if (!pop.contains(ev.target) && ev.target !== $("#usage-chip")) { closeUsagePanel(); document.removeEventListener("mousedown", close, true); } };
-  setTimeout(() => document.addEventListener("mousedown", close, true), 0);
+  const close = (ev) => { if (!pop.contains(ev.target) && ev.target !== $("#usage-chip")) { closeUsagePanel(); document.removeEventListener("pointerup", close, true); } };
+  setTimeout(() => document.addEventListener("pointerup", close, true), 0);
   let lim = null, err = null, month = null;
   try { lim = await api(`/api/providers/${encodeURIComponent(provider)}/limits?fresh=true`); } catch (e) { err = e.message; }
   try { month = await api("/api/usage"); } catch { /* */ }

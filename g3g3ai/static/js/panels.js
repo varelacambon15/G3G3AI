@@ -1,8 +1,18 @@
 // G3G3AI · Tareas, Equipo, «Comprobar todo», asistente inicial y medidor de contexto.
+function taskModelShort(t) {
+  const v = `${t.provider || "local"}::${t.model || ""}`;
+  const cat = (typeof MS !== "undefined" && MS.catalog) ? MS.catalog : [];
+  const m = cat.find((x) => x.value === v);
+  if (m && typeof shortModel === "function") return shortModel(m);
+  if ((t.provider || "") === "auto") return "Auto";
+  if ((t.provider || "") === "local" || !t.provider) return "Modelo local";
+  return (t.model || "").split("/").pop() || t.model || "";
+}
 // Parte 3/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Tareas programadas ---------------------------------------------------------------------
 const fmtWhen = (ts) => ts ? new Date(ts * 1000).toLocaleString(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
 async function loadTasks() {
+  if (typeof renderTaskModelSelect === "function") renderTaskModelSelect();
   const box = $("#task-list"); box.innerHTML = "";
   try {
     const { tasks } = await api("/api/tasks");
@@ -14,11 +24,16 @@ async function loadTasks() {
         h("div", { class: "grow" },
           h("b", {}, (t.running ? "⏳ " : "") + t.name), " ", h("span", { class: "muted" }, `· ${t.when}${t.mode === "edits" ? " · puede editar" : ""}${t.level ? " · " + { manual: "🔒 Manual", semi: "🤝 Semi-auto", auto: "⚡ Auto" }[t.level] : ""}`),
           h("div", { class: "muted" }, `${t.provider || "local"} · ${t.model || ""} · próxima: ${t.enabled ? fmtWhen(t.next_run) : "pausada"}`),
+          (Array.isArray(t.write_roots) && t.write_roots.length) || t.create_only || t.model ? h("div", { class: "muted" },
+            [Array.isArray(t.write_roots) && t.write_roots.length ? `Escribe solo en: ${t.write_roots.join(", ")}` : null,
+             t.create_only ? "solo crea archivos nuevos" : null,
+             t.model ? `Modelo: ${taskModelShort(t)}` : null].filter(Boolean).join(" · ")) : null,
           t.last_status ? h("div", { class: "muted" }, `Última (${fmtWhen(t.last_run)}): ${t.last_status}`) : null),
         h("div", { class: "row" },
           t.last_conv ? h("button", { class: "ghost small", onclick: async () => { setView("chat"); await openConversation(t.last_conv); } }, "Ver resultado") : null,
           h("button", { class: "ghost small", disabled: t.running, onclick: async () => { await api(`/api/tasks/${t.id}/run`, { method: "POST" }).catch((e) => toast(e.message)); toast("Ejecutando…"); setTimeout(loadTasks, 800); } }, "Ejecutar ahora"),
           h("button", { class: "ghost small", onclick: async () => { await api(`/api/tasks/${t.id}`, { method: "PATCH", body: { enabled: !t.enabled } }); loadTasks(); } }, t.enabled ? "Pausar" : "Reanudar"),
+          h("button", { class: "ghost small", onclick: () => startEditTask(t) }, "Editar"),
           h("button", { class: "danger small", onclick: async () => { if (confirm(`¿Borrar la tarea «${t.name}»?`)) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); loadTasks(); } } }, "Borrar"))));
     }
   } catch (e) { box.append(h("p", { class: "muted" }, e.message)); }
@@ -39,18 +54,114 @@ function taskWhenInput() {
 }
 taskWhenInput();
 $("#task-form").elements.kind.addEventListener("change", taskWhenInput);
+function syncTaskCreateOnly() {
+  const f = $("#task-form");
+  if (!f) return;
+  const co = !!f.elements.create_only?.checked;
+  const editsInput = f.elements.edits;
+  const editsLabel = editsInput ? editsInput.closest("label") : null;
+  if (co) {
+    if (editsInput) editsInput.checked = false;
+    if (editsLabel) editsLabel.classList.add("hidden");
+  } else if (editsLabel) {
+    editsLabel.classList.remove("hidden");
+  }
+}
+const _taskCreateOnlyEl = document.querySelector("#task-form [name=create_only]");
+if (_taskCreateOnlyEl) _taskCreateOnlyEl.addEventListener("change", syncTaskCreateOnly);
+const _taskEditsEl = document.querySelector("#task-form [name=edits]");
+if (_taskEditsEl) _taskEditsEl.addEventListener("change", () => {
+  // Marcar una opción desmarca la otra: «solo crear» y «puede editar» se excluyen.
+  const f = $("#task-form");
+  if (_taskEditsEl.checked && f?.elements.create_only) {
+    f.elements.create_only.checked = false;
+    syncTaskCreateOnly();
+  }
+});
+syncTaskCreateOnly();
+
+// Formulario de tareas: sirve para crear y para editar (S.editTaskId = id de la tarea que se edita)
+function taskFormBody(f) {
+  const kind = f.elements.kind.value, when = f.elements.when.value;
+  const days = [...f.querySelectorAll("input[name=day]:checked")].map((x) => +x.value);
+  const schedule = kind === "daily" ? { kind, time: when, days: days.length === 7 ? undefined : days } : kind === "interval" ? { kind, minutes: +when } : { kind, at: new Date(when).getTime() / 1000 };
+  const modelChoice = f.elements.model.value;
+  let provider, model;
+  if (modelChoice) {
+    const [p, ...rest] = modelChoice.split("::");
+    provider = p; model = rest.join("::");
+  } else {
+    ({ provider, model } = currentModel());
+  }
+  const writeRoots = f.elements.write_roots.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const create_only = !!f.elements.create_only.checked;
+  return { name: f.elements.name.value, prompt: f.elements.prompt.value, schedule, provider, model,
+    workdir: f.elements.workdir.value.trim() || null, mode: (f.elements.edits.checked || create_only) ? "edits" : "plan",
+    level: f.elements.level.value, write_roots: writeRoots.length ? writeRoots : null, create_only, kind, days };
+}
+function resetTaskForm() {
+  const f = $("#task-form");
+  S.editTaskId = null;
+  f.reset(); taskWhenInput(); renderTaskModelSelect(); syncTaskCreateOnly();
+  f.querySelector("button.primary").textContent = "Crear tarea";
+  f.querySelector("#task-cancel-edit")?.remove();
+}
+function startEditTask(t) {
+  const f = $("#task-form");
+  S.editTaskId = t.id;
+  f.elements.name.value = t.name;
+  f.elements.prompt.value = t.prompt || "";
+  f.elements.kind.value = t.schedule.kind;
+  taskWhenInput();
+  if (t.schedule.kind === "daily") {
+    f.elements.when.value = t.schedule.time;
+    const days = t.schedule.days || [0, 1, 2, 3, 4, 5, 6];
+    f.querySelectorAll("input[name=day]").forEach((x) => { x.checked = days.includes(+x.value); });
+  } else if (t.schedule.kind === "interval") {
+    f.elements.when.value = t.schedule.minutes;
+  } else {
+    const d = new Date(t.schedule.at * 1000), pad = (n) => String(n).padStart(2, "0");
+    f.elements.when.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  f.elements.workdir.value = t.workdir || "";
+  const wanted = `${t.provider || "local"}::${t.model || ""}`;
+  f.elements.model.value = "";
+  renderTaskModelSelect();   // limpia opciones «oculto» de una edición anterior
+  if (t.model && ![...f.elements.model.options].some((o) => o.value === wanted)) {
+    // El modelo guardado está oculto (o ya no aparece): se conserva como opción para no perderlo.
+    const known = (MS.catalog || []).find((m) => m.value === wanted);
+    const label = known ? `${known.label} · ${known.group} (oculto)` : `${t.model || wanted} (oculto)`;
+    f.elements.model.append(h("optgroup", { label: "Oculto" }, h("option", { value: wanted }, label)));
+  }
+  f.elements.model.value = wanted;
+  f.elements.write_roots.value = (t.write_roots || []).join("\n");
+  f.elements.create_only.checked = !!t.create_only;
+  f.elements.edits.checked = t.mode === "edits" && !t.create_only;
+  f.elements.level.value = t.level || "semi";
+  syncTaskCreateOnly();
+  f.querySelector("button.primary").textContent = "Guardar cambios";
+  if (!f.querySelector("#task-cancel-edit")) {
+    f.querySelector("button.primary").after(h("button", { type: "button", id: "task-cancel-edit", class: "ghost", onclick: resetTaskForm }, "Cancelar edición"));
+  }
+  f.scrollIntoView({ behavior: "smooth", block: "start" });
+  toast(`Editando «${t.name}»`);
+}
 $("#task-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const f = e.target, kind = f.elements.kind.value, when = f.elements.when.value;
-  const days = [...f.querySelectorAll("input[name=day]:checked")].map((x) => +x.value);
-  if (kind === "daily" && !days.length) { toast("Marca al menos un día"); return; }
-  const schedule = kind === "daily" ? { kind, time: when, days: days.length === 7 ? undefined : days } : kind === "interval" ? { kind, minutes: +when } : { kind, at: new Date(when).getTime() / 1000 };
-  const { provider, model } = currentModel();
+  const f = e.target;
+  const b = taskFormBody(f);
+  if (b.kind === "daily" && !b.days.length) { toast("Marca al menos un día"); return; }
+  if (f.elements.edits.checked && f.elements.create_only.checked) { toast("No puedes marcar «Puede editar» y «Solo crear» a la vez"); return; }
+  const { kind, days, ...body } = b;
   try {
-    await api("/api/tasks", { method: "POST", body: { name: f.elements.name.value, prompt: f.elements.prompt.value, schedule,
-      provider, model, workdir: f.elements.workdir.value.trim() || null, mode: f.elements.edits.checked ? "edits" : "plan",
-      level: f.elements.level.value } });
-    f.reset(); taskWhenInput(); toast("Tarea creada"); loadTasks();
+    if (S.editTaskId) {
+      await api(`/api/tasks/${S.editTaskId}`, { method: "PATCH", body });
+      toast("Tarea actualizada");
+    } else {
+      await api("/api/tasks", { method: "POST", body });
+      toast("Tarea creada");
+    }
+    resetTaskForm(); loadTasks();
   } catch (er) { toast(er.message, 6000); }
 });
 // Aviso cuando una tarea termina (sondeo suave mientras la página está abierta)

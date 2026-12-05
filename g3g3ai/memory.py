@@ -11,9 +11,19 @@ import uuid
 
 MAX_ITEM = 500          # caracteres por recuerdo
 MAX_PROMPT = 3500       # caracteres de memoria en el contexto
+# Sólo se rechazan SECRETOS REALES (por patrón), no palabras sueltas como «token» o «contraseña»:
+# claves de OpenAI/Anthropic (sk-…), GitHub (ghp_, github_pat_), Slack (xox), AWS (AKIA), Google (AIza),
+# claves privadas PEM, tokens JWT y valores pegados tras «password=» / «contraseña:» (8+ caracteres seguidos).
 SECRET = re.compile(
-    r"(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|xox[bp]-[A-Za-z0-9-]{10,}|"
-    r"-----BEGIN [A-Z ]*PRIVATE KEY|(contraseña|password|passwd|pin|token|api[_ -]?key)\s*[:=]\s*\S+)",
+    r"(sk-[A-Za-z0-9_-]{12,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bp]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|(?:contrase[ñn]a|password|passwd)\s*[:=]\s*\S{8,})",
     re.I,
 )
 

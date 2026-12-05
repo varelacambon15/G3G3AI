@@ -33,6 +33,8 @@ PROVIDERS: list[tuple[str, str, str, str, str, str, list[str]]] = [
      "Modelos Kimi, buenos como agentes.", []),
     ("zai", "Z.ai (GLM)", "openai", "https://api.z.ai/api/paas/v4", "https://z.ai/manage-apikey/apikey-list",
      "Modelos GLM.", []),
+    ("zai-coding", "Z.ai GLM Coding Plan", "openai", "https://api.z.ai/api/coding/paas/v4", "https://z.ai/manage-apikey/apikey-list",
+     "Modelos GLM con tu suscripción GLM Coding Plan: gasta la cuota del plan (5 horas/semana/mes) en vez de pago por uso.", ["suscripción"]),
     ("qwen", "Alibaba Qwen (DashScope)", "openai", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
      "https://modelstudio.console.alibabacloud.com/", "Modelos Qwen oficiales.", []),
     ("together", "Together AI", "openai", "https://api.together.xyz/v1", "https://api.together.ai/settings/api-keys",

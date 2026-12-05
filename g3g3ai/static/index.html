@@ -57,6 +57,7 @@
       <button id="menu-btn" class="icon-btn" title="Mostrar barra lateral" aria-label="Mostrar barra lateral" data-icon="menu"></button>
       <span id="top-title" class="top-title"></span>
       <button id="undo-btn" class="ghost small hidden" title="Devuelve los archivos que la IA modificó o creó en esta conversación a como estaban">↩ Deshacer cambios</button>
+      <button id="code-sheet-btn" class="icon-btn hidden" title="Panel de Code" aria-label="Panel de Code" data-icon="code"></button>
       <button id="top-export" class="icon-btn hidden" title="Exportar conversación" aria-label="Exportar conversación" data-icon="download"></button>
       <button id="top-new" class="icon-btn" title="Nueva conversación" aria-label="Nueva conversación" data-icon="new"></button>
     </header>
@@ -77,10 +78,12 @@
                     <button id="plus-btn" class="round-btn" title="Añadir" aria-label="Añadir" data-icon="plus"></button>
                     <div id="plus-menu" class="popover hidden">
                       <button id="attach-btn"><span class="ico" data-icon="clip"></span> Adjuntar archivo o documento</button>
-                      <button id="camera-btn"><span class="ico" data-icon="camera"></span> Hacer o elegir una foto</button>
+                      <button id="gallery-btn"><span class="ico" data-icon="image"></span> Galería / archivos</button>
+                      <button id="camera-btn"><span class="ico" data-icon="camera"></span> Cámara</button>
                       <button id="image-btn"><span class="ico" data-icon="image"></span> Generar una imagen</button>
                     </div>
                   </div>
+                  <input id="gallery-input" type="file" accept="image/*" multiple hidden>
                   <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
                   <div class="menu-anchor">
                     <button id="tools-btn" class="round-btn" title="Herramientas y permisos" aria-label="Herramientas" data-icon="sliders"></button>
@@ -140,6 +143,11 @@
           <div id="ctab-term" class="code-body hidden"></div>
           <div id="ctab-plan" class="code-body hidden"></div>
         </aside>
+        <!-- Hoja inferior de Code en móvil: aquí se mueve el mismo #code-panel (sin duplicar lógica) -->
+        <div id="code-sheet" class="code-sheet hidden" role="dialog" aria-label="Panel de Code">
+          <div class="cs-head"><span class="cs-grab"></span><button id="code-sheet-close" class="icon-btn" aria-label="Cerrar panel">✕</button></div>
+          <div id="code-sheet-host" class="cs-host"></div>
+        </div>
         <!-- Panel de vista previa (HTML / SVG / Mermaid) -->
         <aside id="artifact" class="artifact hidden">
           <div class="artifact-head">
@@ -296,7 +304,16 @@
                 </select>
               </label>
               <label id="task-when-wrap">Hora <input name="when" type="time" value="03:00"></label>
+              <label>Modelo
+                <select name="model">
+                  <option value="">Modelo del chat actual</option>
+                </select>
+              </label>
               <label>Carpeta del proyecto (opcional) <input name="workdir" placeholder="C:\Proyectos\app"></label>
+              <label>Carpetas donde puede escribir (una por línea)
+                <textarea name="write_roots" rows="3" placeholder="V:\2026 - DOM\..."></textarea>
+              </label>
+              <label class="check"><input type="checkbox" name="create_only"> Solo crear archivos nuevos (no modifica, sobrescribe ni borra; sin comandos)</label>
               <label class="check"><input type="checkbox" name="edits"> Puede editar archivos (sin preguntar, solo en carpetas permitidas)</label>
               <label>Qué puede hacer sola
                 <select name="level">

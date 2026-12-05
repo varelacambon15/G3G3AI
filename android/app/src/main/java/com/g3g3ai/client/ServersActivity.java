@@ -83,9 +83,11 @@ public class ServersActivity extends Activity {
         root.addView(hint);
         setContentView(scroll);
 
+        Shortcuts.update(this);
         boolean linked = handleLink(getIntent());
+        boolean waking = handleShortcut(getIntent());
         // Abre directamente el último equipo usado (la flecha atrás vuelve aquí)
-        if (!linked && savedInstanceState == null && !getIntent().getBooleanExtra("noauto", false)) {
+        if (!linked && !waking && savedInstanceState == null && !getIntent().getBooleanExtra("noauto", false)) {
             int last = Servers.lastIndex(this);
             if (last >= 0 && last < Servers.load(this).size()) {
                 open(last);
@@ -98,12 +100,34 @@ public class ServersActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleLink(intent);
+        handleShortcut(intent);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        Shortcuts.update(this);
         render();
+    }
+
+    /** Acceso directo «Encender PC»: enciende el último equipo y abre la conversación cuando responda. */
+    private boolean handleShortcut(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("wol", false)) return false;
+        intent.removeExtra("wol");   // al girar la pantalla no se repite
+        int last = Servers.lastIndex(this);
+        if (last < 0 || last >= Servers.load(this).size()) {
+            Toast.makeText(this, "No hay ningún equipo guardado para encender", Toast.LENGTH_LONG).show();
+        } else {
+            wake(last);
+        }
+        return true;
+    }
+
+    private void wake(int idx) {
+        List<Servers.Server> servers = Servers.load(this);
+        if (idx < 0 || idx >= servers.size()) return;
+        Servers.setLast(this, idx);
+        Wake.start(this, servers.get(idx), () -> open(idx));
     }
 
     /** Enlace del QR: g3g3ai://pair?u=http://IP:8800,...&c=123456&n=Nombre → empareja y abre. */
@@ -140,9 +164,13 @@ public class ServersActivity extends Activity {
             TextView name = text(s.name.isEmpty() ? s.url : s.name, 17, DARK, true);
             final TextView status = text("○ Comprobando…", 13, MUTED, false);
             TextView url = text(s.url + "   ·   mantén pulsado para editar", 12, MUTED, false);
+            TextView wake = text("⏻  Encender", 13, ACCENT, false);
+            wake.setPadding(0, dp(8), 0, 0);
+            wake.setOnClickListener(v -> wake(idx));
             card.addView(name);
             card.addView(status);
             card.addView(url);
+            card.addView(wake);
             card.setOnClickListener(v -> open(idx));
             card.setOnLongClickListener(v -> { edit(idx); return true; });
             listBox.addView(card);
@@ -178,16 +206,31 @@ public class ServersActivity extends Activity {
         }
     }
 
+    /** Abre el equipo probando sus direcciones en orden (LAN y Tailscale) antes de cargar la web. */
     private void open(int idx) {
         List<Servers.Server> servers = Servers.load(this);
         if (idx < 0 || idx >= servers.size()) return;
         Servers.setLast(this, idx);
-        Servers.Server s = servers.get(idx);
-        Intent i = new Intent(this, WebActivity.class);
-        i.putExtra("url", s.url);
-        i.putExtra("token", s.token);
-        i.putExtra("name", s.name);
-        startActivity(i);
+        Shortcuts.update(this);
+        final Servers.Server s = servers.get(idx);
+        if (s.urls.size() > 1) Toast.makeText(this, "Probando direcciones del equipo…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String picked = Net.probe(s.urls, s.token);
+            int pos = picked == null ? 0 : s.urls.indexOf(picked);
+            if (pos < 0) pos = 0;
+            final int urlPos = pos;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                Intent i = new Intent(this, WebActivity.class);
+                i.putExtra("url", s.urls.get(urlPos));
+                i.putStringArrayListExtra("urls", new ArrayList<>(s.urls));
+                i.putExtra("urlpos", urlPos);
+                i.putExtra("token", s.token);
+                i.putExtra("name", s.name);
+                i.putExtra("index", idx);
+                startActivity(i);
+            });
+        }).start();
     }
 
     // --- Buscar equipos en la red y emparejar ---------------------------------------------------
@@ -288,6 +331,7 @@ public class ServersActivity extends Activity {
                     return;
                 }
                 int idx = Servers.upsert(this, fName, fUrl, fToken);
+                Shortcuts.update(this);
                 render();
                 open(idx);
             });
@@ -302,26 +346,41 @@ public class ServersActivity extends Activity {
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), 0);
         EditText name = field("Nombre (p.ej. Portátil)", cur != null ? cur.name : "", InputType.TYPE_CLASS_TEXT);
-        EditText url = field("Dirección (p.ej. 192.168.1.50)", cur != null ? cur.url : "", InputType.TYPE_TEXT_VARIATION_URI);
+        EditText urlsField = multiField("Direcciones (una por línea: Wi-Fi, Tailscale…)",
+                cur == null ? "" : join(cur.urls), InputType.TYPE_TEXT_VARIATION_URI);
+        EditText macsField = multiField("MACs para encender el PC (una por línea)",
+                cur == null ? "" : join(cur.macs), InputType.TYPE_CLASS_TEXT);
         EditText token = field("Contraseña o código de 6 cifras", cur != null ? cur.token : "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         form.addView(name);
-        form.addView(url);
+        form.addView(urlsField);
+        form.addView(macsField);
         form.addView(token);
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle(cur == null ? "Añadir equipo" : "Editar equipo")
                 .setView(form)
                 .setPositiveButton("Guardar", (d, w) -> {
-                    String u = Servers.normalize(url.getText().toString());
-                    if (u.isEmpty()) return;
+                    List<String> urls = splitLines(urlsField.getText().toString());
+                    if (urls.isEmpty()) return;
                     String secret = token.getText().toString().trim();
                     if (secret.matches("\\d{6}")) {   // un código de emparejamiento: se cambia por la contraseña
-                        pairAndAdd(new ArrayList<>(Arrays.asList(u)), secret, name.getText().toString().trim());
+                        pairAndAdd(urls, secret, name.getText().toString().trim());
                         return;
                     }
-                    Servers.Server s = new Servers.Server(name.getText().toString().trim(), u, secret);
-                    if (cur == null) servers.add(s); else servers.set(idx, s);
+                    String nm = name.getText().toString().trim();
+                    int target;
+                    if (cur == null) {
+                        target = servers.size();
+                        servers.add(new Servers.Server(nm, urls.get(0), secret));
+                    } else {
+                        target = idx;
+                        cur.name = nm;
+                        cur.token = secret;
+                        cur.url = Servers.normalize(urls.get(0));
+                    }
                     Servers.save(this, servers);
+                    Servers.setAddresses(this, target, urls, splitLines(macsField.getText().toString()));
+                    Shortcuts.update(this);
                     render();
                 })
                 .setNegativeButton("Cancelar", null);
@@ -330,6 +389,7 @@ public class ServersActivity extends Activity {
                 servers.remove(idx);
                 Servers.save(this, servers);
                 Servers.setLast(this, -1);
+                Shortcuts.update(this);
                 render();
             });
         }
@@ -344,6 +404,32 @@ public class ServersActivity extends Activity {
         e.setInputType(type);
         e.setSingleLine(true);
         return e;
+    }
+
+    private EditText multiField(String hint, String value, int type) {
+        EditText e = field(hint, value, type | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        e.setSingleLine(false);
+        e.setLines(3);
+        e.setGravity(Gravity.TOP);
+        return e;
+    }
+
+    private static List<String> splitLines(String raw) {
+        List<String> out = new ArrayList<>();
+        for (String line : raw.split("\\r?\\n")) {
+            String v = line.trim();
+            if (!v.isEmpty()) out.add(v);
+        }
+        return out;
+    }
+
+    private static String join(List<String> values) {
+        StringBuilder sb = new StringBuilder();
+        for (String v : values) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(v);
+        }
+        return sb.toString();
     }
 
     private TextView text(String t, int sp, int color, boolean bold) {

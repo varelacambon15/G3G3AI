@@ -16,9 +16,10 @@ import json
 import re
 import time
 import uuid
+from pathlib import Path
 
 CHECK_EVERY = 20      # segundos entre comprobaciones del planificador
-MIN_INTERVAL = 5      # minutos
+MIN_INTERVAL = 1      # minutos
 CATCH_UP = 6 * 3600   # una tarea vencida hace menos de esto se ejecuta al arrancar; más antigua, se salta a la siguiente
 
 SCHEMA = """
@@ -47,7 +48,7 @@ def validate_schedule(s) -> dict:
         except (TypeError, ValueError):
             raise TaskError("Indica cada cuántos minutos")
         if n < MIN_INTERVAL:
-            raise TaskError(f"El intervalo mínimo es {MIN_INTERVAL} minutos")
+            raise TaskError(f"El intervalo mínimo es {MIN_INTERVAL} minuto" + ("s" if MIN_INTERVAL != 1 else ""))
         return {"kind": "interval", "minutes": n}
     if kind == "daily":
         m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(s.get("time", "")))
@@ -104,6 +105,51 @@ def describe(s: dict) -> str:
     return "una vez, " + time.strftime("%d/%m/%Y %H:%M", time.localtime(s["at"]))
 
 
+def validate_write_roots(roots) -> list[str]:
+    """Valida y resuelve la lista de carpetas de escritura propias de una tarea.
+
+    Devuelve la lista de rutas absolutas resueltas. Lanza TaskError si alguna no cumple las reglas.
+    """
+    if roots is None:
+        return []
+    if not isinstance(roots, (list, tuple)):
+        raise TaskError("Las carpetas de escritura deben ser una lista")
+    out: list[str] = []
+    seen: set[str] = set()
+    home = Path.home().resolve()
+    for raw in roots:
+        if not isinstance(raw, str) or not raw.strip():
+            raise TaskError("Cada carpeta de escritura debe ser una ruta de texto")
+        p0 = Path(raw.strip())
+        if not p0.is_absolute():
+            raise TaskError(f"La carpeta de escritura debe ser absoluta: {raw}")
+        try:
+            p = p0.resolve()
+        except (OSError, RuntimeError):
+            raise TaskError(f"No se pudo resolver la carpeta: {raw}")
+        # raíz de unidad
+        if p == Path(p.anchor) or p.parent == p:
+            raise TaskError(f"No se puede usar la raíz de una unidad como carpeta de escritura: {p}")
+        # carpeta personal del usuario
+        if p == home:
+            raise TaskError(f"No se puede usar la carpeta personal del usuario como carpeta de escritura: {p}")
+        # debe existir o poder crearse
+        if p.exists():
+            if not p.is_dir():
+                raise TaskError(f"No es una carpeta: {p}")
+        else:
+            cur = p
+            while cur != cur.parent and not cur.exists():
+                cur = cur.parent
+            if not cur.exists() or not cur.is_dir():
+                raise TaskError(f"La carpeta no existe ni se puede crear: {p}")
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
 class TaskStore:
     def __init__(self, db):
         self.db = db
@@ -114,11 +160,31 @@ class TaskStore:
             db._q("ALTER TABLE tasks ADD COLUMN level TEXT")
         except Exception:  # noqa: BLE001  (ya existe)
             pass
+        try:   # carpetas de escritura propias de la tarea
+            db._q("ALTER TABLE tasks ADD COLUMN write_roots TEXT")
+        except Exception:  # noqa: BLE001  (ya existe)
+            pass
+        try:   # «solo crear»: no sobrescribe ni edita
+            db._q("ALTER TABLE tasks ADD COLUMN create_only INTEGER DEFAULT 0")
+        except Exception:  # noqa: BLE001  (ya existe)
+            pass
 
     def _row(self, r) -> dict:
         d = dict(r)
         d["schedule"] = json.loads(d["schedule"])
         d["enabled"] = bool(d["enabled"])
+        wr = d.get("write_roots")
+        if isinstance(wr, str):
+            try:
+                wr = json.loads(wr)
+            except (ValueError, TypeError):
+                wr = None
+        if not wr:
+            wr = None
+        else:
+            wr = [str(x) for x in wr]
+        d["write_roots"] = wr
+        d["create_only"] = bool(d.get("create_only"))
         d["when"] = describe(d["schedule"])
         return d
 
@@ -130,18 +196,23 @@ class TaskStore:
         return self._row(r) if r else None
 
     def create(self, name: str, prompt: str, schedule, provider: str | None, model: str | None,
-               workdir: str | None, mode: str, level: str | None = None) -> dict:
+               workdir: str | None, mode: str, level: str | None = None,
+               write_roots=None, create_only: bool = False) -> dict:
         if not name.strip() or not prompt.strip():
             raise TaskError("Falta el nombre o el encargo")
         sch = validate_schedule(schedule)
         nxt = next_run(sch, time.time())
         if nxt is None:
             raise TaskError("Esa fecha ya pasó")
+        wr = validate_write_roots(write_roots) if write_roots else None
+        if not wr:
+            wr = None
         tid = uuid.uuid4().hex[:10]
-        self.db._q("INSERT INTO tasks (id,name,prompt,schedule,provider,model,workdir,mode,enabled,next_run,created) "
-                   "VALUES (?,?,?,?,?,?,?,?,1,?,?)",
+        self.db._q("INSERT INTO tasks (id,name,prompt,schedule,provider,model,workdir,mode,enabled,next_run,created,"
+                   "write_roots,create_only) VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?)",
                    (tid, name.strip()[:80], prompt.strip(), json.dumps(sch), provider, model, workdir or None,
-                    mode if mode in ("plan", "edits") else "plan", nxt, time.time()))
+                    mode if mode in ("plan", "edits") else "plan", nxt, time.time(),
+                    json.dumps(wr) if wr is not None else None, 1 if create_only else 0))
         if level in LEVELS:
             self.db._q("UPDATE tasks SET level=? WHERE id=?", (level, tid))
         return self.get(tid)
@@ -158,6 +229,16 @@ class TaskStore:
         if "level" in f:
             sets.append("level=?")
             args.append(f["level"] if f["level"] in LEVELS else None)
+        if "write_roots" in f:
+            wr = f["write_roots"]
+            wr = validate_write_roots(wr) if wr else None
+            if not wr:
+                wr = None
+            sets.append("write_roots=?")
+            args.append(json.dumps(wr) if wr is not None else None)
+        if "create_only" in f:
+            sets.append("create_only=?")
+            args.append(1 if f["create_only"] else 0)
         if "schedule" in f:
             sch = validate_schedule(f["schedule"])
             sets += ["schedule=?", "next_run=?"]
@@ -186,10 +267,13 @@ class TaskStore:
 
 
 class Scheduler:
-    """Bucle que ejecuta las tareas vencidas, de una en una. `runner(task) -> (status, conversation_id)`."""
+    """Bucle que ejecuta las tareas vencidas, de una en una. `runner(task) -> (status, conversation_id)`.
 
-    def __init__(self, store: TaskStore, runner):
-        self.store, self.runner = store, runner
+    `daily` (opcional) es una función sin argumentos que se ejecuta al arrancar y cada 24 horas en un hilo aparte
+    (por ejemplo, la limpieza de las copias de «deshacer»)."""
+
+    def __init__(self, store: TaskStore, runner, daily=None):
+        self.store, self.runner, self.daily = store, runner, daily
         self.running: set[str] = set()
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -209,10 +293,14 @@ class Scheduler:
                 nxt = next_run(t["schedule"], now)
                 self.store.db._q("UPDATE tasks SET next_run=?, enabled=? WHERE id=?",
                                  (nxt, 1 if nxt is not None else 0, t["id"]))
+        next_daily = 0.0  # 0 = toca ya (al arrancar)
         while True:
             try:
                 for t in self.store.due(time.time()):
                     await self.run_now(t)
+                if self.daily and time.time() >= next_daily:
+                    next_daily = time.time() + 86400
+                    await asyncio.to_thread(self.daily)   # en un hilo: no retrasa ni bloquea el servidor
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001  (una tarea que falla no debe parar el planificador)

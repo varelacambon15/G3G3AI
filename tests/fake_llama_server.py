@@ -38,9 +38,12 @@ class H(BaseHTTPRequestHandler):
         if req.get("modalities"):
             return self.json_reply({"choices": [{"message": {"role": "assistant", "content": "",
                                     "images": [{"image_url": {"url": "data:image/png;base64," + PNG_B64}}]}}]})
-        if "tope tokens" in str(req["messages"][-1].get("content")) and req.get("max_tokens", 0) > 4096:
+        # Un proveedor que sólo admite 256 tokens de respuesta: sirve para probar el reintento con menos max_tokens.
+        # El umbral tiene que ser menor que lo que se pide a un modelo local (ctx/4 = 2048 con 8192): con 4096 el error
+        # nunca se disparaba y la prueba dejaba de probar el reintento.
+        if "tope tokens" in str(req["messages"][-1].get("content")) and req.get("max_tokens", 0) > 256:
             body = json.dumps({"error": {"message": "This request requires more credits, or fewer max_tokens. "
-                                                    "You requested up to %d tokens, but can only afford 3000" % req["max_tokens"]}}).encode()
+                                                    "You requested up to %d tokens, but can only afford 256" % req["max_tokens"]}}).encode()
             self.send_response(402); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()

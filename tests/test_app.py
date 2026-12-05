@@ -6,6 +6,7 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 
@@ -64,7 +65,13 @@ def auth(cfg):
 
 
 def sse(resp):
-    return [json.loads(l[5:]) for l in resp.text.split("\n\n") if l.startswith("data:")]
+    # Cada bloque puede llevar «id: N» antes del «data:» (stream reanudable).
+    out = []
+    for block in resp.text.split("\n\n"):
+        data = next((l[5:] for l in block.splitlines() if l.startswith("data:")), None)
+        if data is not None:
+            out.append(json.loads(data))
+    return out
 
 
 def test_auth_required(env):
@@ -102,6 +109,22 @@ def test_files_sandbox(env):
     r = client.post("/api/files/upload", headers=h, data={"dir": str(home / "docs")},
                     files={"file": ("../../evil.txt", b"x")})
     assert r.status_code == 200 and r.json()["path"] == str(home / "docs" / "evil.txt")
+
+
+def test_upload_over_limit_leaves_no_partial_file(env):
+    client, cfg, home, *_ = env
+    h = auth(cfg)
+    cfg.data["upload_max_mb"] = 1
+    docs = home / "docs"
+    too_big = b"x" * (1024 * 1024 + 1)
+    r = client.post("/api/files/upload", headers=h, data={"dir": str(docs)},
+                    files={"file": ("grande.bin", too_big)})
+    assert r.status_code == 413 and "máximo" in r.json()["detail"]
+    assert not (docs / "grande.bin").exists()
+    assert not [p for p in docs.iterdir() if p.name.startswith("grande.bin")]  # tampoco el temporal
+    ok = client.post("/api/files/upload", headers=h, data={"dir": str(docs)},
+                     files={"file": ("pequeno.txt", b"hola")})
+    assert ok.status_code == 200 and (docs / "pequeno.txt").read_bytes() == b"hola"
 
 
 def test_local_model_chat_and_tools(env):
@@ -324,6 +347,53 @@ def test_blocked_command_never_runs_and_always_allow(env):
     asyncio.run(main())
 
 
+def test_warn_and_block_with_auto(env):
+    """«Automático» es automático: los comandos WARN se ejecutan sin pedir aprobación (y BLOCK sigue bloqueado
+    en ambos modos). Con «Preguntar» el mismo comando vuelve a pedir permiso."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import PENDING, ToolContext, resolve_approval, tool_events
+    cfg.data.update(ai_commands="auto", agent_workdir=str(home))
+
+    async def run(cmd):
+        ctx = ToolContext(Files(cfg), cfg)
+        evs, sink = [], []
+        async for ev in tool_events(ctx, "run_command", {"command": cmd}, sink):
+            evs.append(ev)
+        return evs, sink[0]
+
+    # auto: un comando WARN («git push» según sandbox.WARN) se ejecuta sin aprobación…
+    evs, res = asyncio.run(run("git push"))
+    assert not any(e["type"] == "approval" for e in evs) and res.startswith("Código de salida")
+    # …y BLOCK sigue bloqueado sin pedir nada
+    evs, res = asyncio.run(run("rm -rf ~"))
+    assert not any(e["type"] == "approval" for e in evs) and res.startswith("Bloqueado")
+
+    # ask: el mismo comando WARN pide aprobación de nuevo (aquí se deniega) y el BLOCK sigue igual
+    cfg.data.update(ai_commands="ask")
+
+    async def run_ask():
+        ctx = ToolContext(Files(cfg), cfg)
+        evs, sink = [], []
+
+        async def denier():
+            while not PENDING:
+                await asyncio.sleep(0.01)
+            resolve_approval(next(iter(PENDING)), "no")
+
+        t = asyncio.create_task(denier())
+        async for ev in tool_events(ctx, "run_command", {"command": "git push"}, sink):
+            evs.append(ev)
+        t.cancel()
+        return evs, sink[0]
+
+    evs, res = asyncio.run(run_ask())
+    assert any(e["type"] == "approval" for e in evs) and res.startswith("El usuario ha denegado")
+    evs, res = asyncio.run(run("rm -rf ~"))
+    assert not any(e["type"] == "approval" for e in evs) and res.startswith("Bloqueado")
+
+
 def test_sandbox_blocks_writes_outside(env, tmp_path):
     from g3g3ai import sandbox
     if not sandbox.bwrap_path():
@@ -343,6 +413,142 @@ def test_sandbox_blocks_writes_outside(env, tmp_path):
     assert (home / "proyecto" / "dentro.txt").exists()
     assert not (home / "fuera.txt").exists()
     assert "CLAVE" not in r
+
+
+# --- Rutas protegidas en comandos y «Control total del equipo» --------------------------------
+def test_protected_refs(env, monkeypatch):
+    """protected_refs detecta las rutas protegidas que menciona un comando (con ~, $env:, %APPDATA%…) y no
+    se dispara con comandos normales."""
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    appdata = home / "AppData" / "Roaming"
+    appdata.mkdir(parents=True)
+    monkeypatch.setenv("APPDATA", str(appdata))
+    cfg.data["blocked_paths"] = [str(home / ".ssh"), str(appdata / "G3G3AI"), ".env", "*.pem",
+                                 "id_rsa*", "id_ed25519*", "credentials.json"]
+    f = Files(cfg)
+    ssh = str(home / ".ssh" / "config")
+    for cmd in [f"type {ssh}",
+                "cat ~/.ssh/id_rsa",
+                "powershell Get-Content $env:USERPROFILE/.ssh/config",
+                'copy "%APPDATA%\\G3G3AI\\config.json" x.txt',
+                f"python leer.py {ssh.replace(chr(92), '/')}",
+                "more < id_ed25519"]:
+        assert f.protected_refs(cmd), cmd
+    for cmd in ["ssh deck@192.168.1.20 ls", "python calc.py", "git status", f"dir {home / 'Documents'}"]:
+        assert not f.protected_refs(cmd), cmd
+
+
+def test_protected_command_always_asks(env):
+    """Un comando que toca rutas protegidas pide permiso (dangerous) aunque los comandos estén en «Automático»,
+    y no se ejecuta sin aprobarlo. Un comando normal no pide nada."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import PENDING, ToolContext, resolve_approval, tool_events
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "config").write_text("Host deck")
+    cfg.data.update(ai_commands="auto", agent_workdir=str(home), blocked_paths=[str(home / ".ssh")])
+
+    async def run(cmd):
+        ctx = ToolContext(Files(cfg), cfg)
+        evs, sink = [], []
+
+        async def denier():
+            while not PENDING:
+                await asyncio.sleep(0.01)
+            resolve_approval(next(iter(PENDING)), "no")
+
+        t = asyncio.create_task(denier())
+        async for ev in tool_events(ctx, "run_command", {"command": cmd}, sink):
+            evs.append(ev)
+        t.cancel()
+        return evs, sink[0]
+
+    evs, res = asyncio.run(run(f"type {home / '.ssh' / 'config'}"))
+    ap = next(e for e in evs if e["type"] == "approval")
+    assert ap["dangerous"] and not ap["can_always"] and not ap["can_rule"] and not ap["can_trust"]
+    assert res.startswith("El usuario ha denegado") and "Host deck" not in res
+    evs, res = asyncio.run(run("python --version"))
+    assert not any(e["type"] == "approval" for e in evs)
+
+
+def test_full_control(env):
+    """«Control total del equipo»: archivos en cualquier sitio, lo protegido pide confirmación (dangerous),
+    la configuración de G3G3AI se deniega siempre y el prompt cambia."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.config import CONFIG_DIR
+    from g3g3ai.files import Files
+    from g3g3ai.tools import PENDING, ToolContext, resolve_approval, tool_events
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "config").write_text("Host deck")
+    cfg.data.update(full_control=True, file_roots=[str(home)], write_roots=[str(home / "trabajo")],
+                    blocked_paths=[str(home / ".ssh")], ai_write="auto", ai_commands="auto")
+
+    async def run(name, args, answer=None):
+        ctx = ToolContext(Files(cfg), cfg)
+        evs, sink = [], []
+        t = None
+        if answer:
+            async def answerer():
+                while not PENDING:
+                    await asyncio.sleep(0.01)
+                resolve_approval(next(iter(PENDING)), answer)
+            t = asyncio.create_task(answerer())
+        async for ev in tool_events(ctx, name, args, sink):
+            evs.append(ev)
+        if t:
+            t.cancel()
+        return evs, sink[0]
+
+    # leer fuera de las carpetas visibles funciona (todas las unidades están permitidas)
+    outside = tmp / "fuera-de-raiz.txt"
+    outside.write_text("contenido de prueba", "utf-8")
+    evs, res = asyncio.run(run("read_file", {"path": str(outside)}))
+    assert "contenido de prueba" in res and not any(e["type"] == "approval" for e in evs)
+    # …pero lo protegido pide confirmación (dangerous) y sólo se lee si se aprueba
+    evs, res = asyncio.run(run("read_file", {"path": str(home / ".ssh" / "config")}, answer="yes"))
+    ap = next(e for e in evs if e["type"] == "approval")
+    assert ap["dangerous"] and not ap["can_always"] and "Host deck" in res
+    # la configuración de G3G3AI se deniega siempre, también con control total
+    evs, res = asyncio.run(run("read_file", {"path": str(CONFIG_DIR / "config.json")}))
+    assert res.startswith("Bloqueado") and not any(e["type"] == "approval" for e in evs)
+    # el prompt explica el modo y no pide carpetas por precaución
+    hint = ToolContext(Files(cfg), cfg).system_hint()
+    assert "control total" in hint.lower() and "request_folder_access" not in hint
+    cfg.data["full_control"] = False
+    hint = ToolContext(Files(cfg), cfg).system_hint()
+    assert "control total" not in hint.lower() and "request_folder_access" in hint
+
+
+def test_full_control_ignored_when_unattended(env):
+    """Con «Control total» pero en una tarea sin supervisión el comportamiento es el de siempre."""
+    import asyncio
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    cfg.data.update(full_control=True, file_roots=[str(home)], write_roots=[str(home)], blocked_paths=[])
+    ctx = ToolContext(Files(cfg), cfg)
+    ctx.unattended = True
+    assert asyncio.run(ctx.run("read_file", {"path": str(tmp / "fuera.txt")})).startswith("Error")
+    assert "contenido" in asyncio.run(ctx.run("read_file", {"path": str(home / "hola.txt")}))
+
+
+def test_app_settings_full_control_needs_strong_confirmation(env):
+    """La IA no puede activarse el «Control total» ni tocar las rutas protegidas sin confirmación fuerte."""
+    client, cfg, home, tmp = env
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    cfg.data.update(blocked_paths=["~/.ssh"])
+    ctx = ToolContext(Files(cfg), cfg)
+    err, strong, soft = ctx.precheck("app_settings", {"action": "set", "changes": {"full_control": True}})
+    assert err is None and any("full_control" in s for s in strong)     # aviso fuerte → pregunta con dangerous
+    err, strong, soft = ctx.precheck("app_settings", {"action": "set",
+                                                      "changes": {"blocked_paths": ["~/.ssh", "~/.gnupg"]}})
+    assert err is None and any("blocked_paths" in s for s in strong)
 
 
 # --- Web ------------------------------------------------------------------------------
@@ -409,6 +615,21 @@ def test_config_migration_v2_to_v3(tmp_path):
     assert c["ai_write"] == "auto" and any(x["id"] == "deepseek" for x in c["providers"])
 
 
+def test_blocked_paths_empty_list_survives_reload(tmp_path):
+    """BUG: una lista vacía GUARDADA se respeta (el usuario la vació a propósito); sólo se rellena
+    con las rutas protegidas por defecto cuando la clave no existe o es None."""
+    import json
+    from g3g3ai.config import Config
+    p = tmp_path / "config.json"
+    assert Config(p)["blocked_paths"]                 # sin clave guardada: se rellena por defecto
+    c = Config(p)
+    c.data["blocked_paths"] = []
+    c.save()
+    assert Config(p)["blocked_paths"] == []           # la lista vacía guardada sobrevive
+    p.write_text(json.dumps({"config_version": 7, "token": "t", "blocked_paths": None}))
+    assert Config(p)["blocked_paths"]                 # None sí se vuelve a rellenar
+
+
 def test_memory_between_conversations(env):
     client, cfg, home, tmp = env
     h = auth(cfg)
@@ -425,9 +646,16 @@ def test_memory_between_conversations(env):
     # 3) Modo incógnito y memoria desactivada: no se envía
     evs = sse(client.post("/api/chat", headers=h, json={"message": "qué sabes de mí", "incognito": True}))
     assert "café" not in "".join(e["text"] for e in evs if e["type"] == "content")
-    # 4) Gestión manual + filtro de secretos
-    r = client.post("/api/memory", headers=h, json={"content": "Su contraseña: hunter2"})
+    # 4) Gestión manual + filtro de secretos: sólo se rechazan secretos REALES (valores pegados, claves),
+    #    no palabras sueltas ni frases normales
+    r = client.post("/api/memory", headers=h, json={"content": "Su contraseña: hunter2 correcta"})   # valor con espacios
+    assert r.status_code == 200
+    client.delete(f"/api/memory/{r.json()['id']}", headers=h)
+    r = client.post("/api/memory", headers=h, json={"content": "Su contraseña: hunter2secret"})      # 8+ seguidos
     assert r.status_code == 400
+    r = client.post("/api/memory", headers=h, json={"content": "mi token está en el gestor"})
+    assert r.status_code == 200
+    client.delete(f"/api/memory/{r.json()['id']}", headers=h)
     r = client.post("/api/memory", headers=h, json={"content": "Tiene un portátil"})
     mid = r.json()["id"]
     client.put(f"/api/memory/{mid}", headers=h, json={"content": "Tiene un portátil y un sobremesa"})
@@ -435,6 +663,23 @@ def test_memory_between_conversations(env):
     client.delete(f"/api/memory/{mid}", headers=h)
     client.delete("/api/memory", headers=h)
     assert client.get("/api/memory", headers=h).json() == []
+
+
+def test_memory_rejects_real_secrets_only(env):
+    """El filtro de memoria sólo rechaza secretos REALES por patrón (sk-…, ghp_…, JWT, PEM…);
+    las palabras sueltas «token», «contraseña» o «api key» ya no bloquean un recuerdo normal."""
+    from g3g3ai.memory import Memory, MemoryRejected
+    client, cfg, home, tmp = env
+    m = Memory(client.app.state.db)
+    m.add("mi token está en el gestor y la api key también")     # palabras sueltas: se acepta
+    m.add("la contraseña la guarda el gestor, no yo")            # frase normal: se acepta
+    m.add("contraseña: la escribo en el login del trabajo")      # el «valor» tiene espacios: no es un secreto pegado
+    for secreto in ("la clave es sk-abc123def456ghi789jkl", "token de GitHub: ghp_" + "a" * 24,
+                    "password=Xy9muysecreta", "credencial: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2FsdF9maXJtYQ",
+                    "-----BEGIN RSA PRIVATE KEY-----"):
+        with pytest.raises(MemoryRejected, match="clave"):
+            m.add(secreto)
+    assert [x for x in m.list() if "gestor" in x["content"]]
 
 
 # --- Documentos, imágenes y resumen de conversaciones -------------------------------------------
@@ -767,7 +1012,9 @@ def test_steam_game_diagnostics_and_safe_edits(env, monkeypatch):
     root = _fake_steam(tmp)
     monkeypatch.setattr(steam, "HOME", home)
     (home / "steam-1245620.log").write_text("info: ok\nerr:module:import_dll Library d3d12.dll not found\nmás info\n")
-    cfg.data.update(steam_dir=str(root), ai_write="auto", ai_commands="ask")
+    # «ask»: los archivos de un juego siguen pidiendo permiso aunque el aviso sea fuerte
+    # (con ai_write="auto" ahora se aplican sin preguntar: ver test_warn_and_block_with_auto)
+    cfg.data.update(steam_dir=str(root), ai_write="ask", ai_commands="ask")
     assert steam.parse_vdf('"a" { "B" "1" "c" { "d" "x\\\\y" } }') == {"a": {"b": "1", "c": {"d": "x\\y"}}}
     games = steam.list_games(cfg)
     assert [(g["name"], g["compat_tool"]) for g in games] == [("ELDEN RING", "GE-Proton9-20")]
@@ -921,7 +1168,7 @@ def test_cut_off_reasons_are_visible_and_recoverable(env):
     # el proveedor rechaza max_tokens por créditos: se reintenta con el máximo que admite
     evs = sse(client.post("/api/chat", headers=h, json={"message": "tope tokens"}))
     assert "".join(e["text"] for e in evs if e["type"] == "content") == "respuesta con tope"
-    assert any(e["type"] == "status" and "3000" in e["text"] for e in evs)
+    assert any(e["type"] == "status" and "256" in e["text"] for e in evs)
     cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
     last = client.get(f"/api/conversations/{cid}", headers=h).json()["messages"][-1]
     assert last["meta"]["usage"] == {"in": 120, "out": 7, "cost": 0.0}     # uso registrado por respuesta
@@ -1090,6 +1337,83 @@ def test_hub_search_enriched(env, monkeypatch):
     from g3g3ai.hub import quant_info
     assert quant_info("Q4_K_M")[1] == 3 and quant_info("Q8_0")[1] > quant_info("Q3_K_S")[1]
     assert client.get("/api/hardware", headers=h).json()["recommendation"]["summary"]["budget_gb"] > 0
+
+
+class _FakeStream:
+    def __init__(self, resp):
+        self.resp = resp
+
+    async def __aenter__(self):
+        return self.resp
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeResponse:
+    def __init__(self, data: bytes, status: int = 200):
+        self._data, self.status_code = data, status
+        self.headers = {"content-length": str(len(data))}
+
+    async def aiter_bytes(self, n=1 << 20):
+        for i in range(0, len(self._data), n):
+            yield self._data[i:i + n]
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(str(self.status_code), request=httpx.Request("GET", "http://x"),
+                                        response=httpx.Response(self.status_code))
+
+
+class _FakeHubClient:
+    def __init__(self, data: bytes, status: int = 200):
+        self.data, self.status = data, status
+
+    def stream(self, *a, **kw):
+        return _FakeStream(_FakeResponse(self.data, self.status))
+
+
+def test_hub_download_verifies_sha256(env):
+    import asyncio
+    import hashlib
+    from g3g3ai import hub as hubmod
+
+    _, cfg, _, tmp = env
+    hub = hubmod.Hub(cfg)
+    body = b"GGUF" + b"0123456789" * 100
+    good = hashlib.sha256(body).hexdigest()
+
+    def attempt(expected, folder):
+        dest = tmp / folder
+        dest.mkdir()
+        target = dest / "modelo.gguf"
+        d = {"repo": "org/repo", "files": ["modelo.gguf"], "done": 0, "total": len(body), "speed": 0.0}
+        asyncio.run(hub._download_one(_FakeHubClient(body), d, "modelo.gguf", target, expected))
+        return target
+
+    assert attempt(good, "hash_ok").read_bytes() == body
+    with pytest.raises(ValueError, match="dañado"):
+        attempt("0" * 64, "hash_mal")
+    assert not list((tmp / "hash_mal").iterdir())            # ni el archivo ni el temporal
+    assert attempt(None, "sin_hash").read_bytes() == body    # sin hash publicado se descarga igual
+
+
+def test_hub_resumed_download_hashes_the_whole_file(env):
+    import asyncio
+    import hashlib
+    from g3g3ai import hub as hubmod
+
+    _, cfg, _, tmp = env
+    hub = hubmod.Hub(cfg)
+    body = b"GGUF" + b"0123456789" * 100
+    good = hashlib.sha256(body).hexdigest()
+    dest = tmp / "reanudado"
+    dest.mkdir()
+    target = dest / "modelo.gguf"
+    target.with_name(target.name + ".part").write_bytes(body[:20])  # ya había media descarga
+    d = {"repo": "org/repo", "files": ["modelo.gguf"], "done": 0, "total": len(body), "speed": 0.0}
+    asyncio.run(hub._download_one(_FakeHubClient(body[20:], status=206), d, "modelo.gguf", target, good))
+    assert target.read_bytes() == body
 
 
 def test_model_favorites_and_hidden_are_saved_and_synced(env):
@@ -1307,7 +1631,7 @@ def test_default_prompt_migration_keeps_custom(tmp_path):
     p = tmp_path / "c.json"
     p.write_text(json.dumps({"config_version": 4, "token": "t",
                              "default_system_prompt": "Eres un asistente útil. Responde en el idioma del usuario."}))
-    assert Config(p)["default_system_prompt"] == BASE_PROMPT and Config(p)["agent_max_steps"] == 40
+    assert Config(p)["default_system_prompt"] == BASE_PROMPT and Config(p)["agent_max_steps"] == 100
     p.write_text(json.dumps({"config_version": 4, "token": "t", "default_system_prompt": "Habla como un pirata."}))
     assert Config(p)["default_system_prompt"] == "Habla como un pirata."
 
@@ -1518,6 +1842,32 @@ def test_run_command_streams_output_and_can_be_cancelled(env):
     assert "Cancelado" in r and time.monotonic() - t0 < 10
 
 
+def test_command_output_too_long_saves_full_log(env):
+    """Si la salida supera el recorte, se guarda COMPLETA en DATA_DIR/outputs y el resultado incluye la ruta;
+    al guardar un log nuevo se borran los que tengan más de 7 días."""
+    import asyncio
+    import sys
+    from g3g3ai.config import DATA_DIR
+    client, cfg, home, tmp = env
+    ctx = _ctx(cfg)
+    py = sys.executable.replace("\\", "/")
+    r = asyncio.run(ctx.run("run_command", {"command": f'"{py}" -c "print(\'x\'*30000)"'}))
+    assert "Salida completa en" in r
+    ruta = Path(r.split("Salida completa en", 1)[1].strip())
+    assert ruta.parent == DATA_DIR / "outputs" and ruta.is_file()
+    assert ruta.read_text("utf-8").count("x") == 30000
+    assert "Salida completa en" not in ruta.read_text("utf-8")      # el log sólo tiene la salida
+    # los logs de más de 7 días se limpian al guardar uno nuevo
+    viejo = ruta.parent / "20000101-000000-antiguo.log"
+    viejo.write_text("salida vieja", "utf-8")
+    os.utime(viejo, (time.time() - 8 * 86400,) * 2)
+    reciente = ruta.parent / "20000101-000000-reciente.log"
+    reciente.write_text("salida reciente", "utf-8")
+    os.utime(reciente, (time.time() - 2 * 86400,) * 2)
+    r2 = asyncio.run(ctx.run("run_command", {"command": f'"{py}" -c "print(\'y\'*25000)"'}))
+    assert "Salida completa en" in r2 and not viejo.exists() and reciente.exists()
+
+
 def test_delegate_subagent_returns_report_without_polluting_context(env):
     client, cfg, home, tmp = env
     h = auth(cfg)
@@ -1559,6 +1909,14 @@ def test_context_meter_and_compact(env):
     client, cfg, home, tmp = env
     h = auth(cfg)
     load_model(client, h)
+    # Contexto de un equipo normal. Con 4096 (el mínimo con el que arranca la prueba) el prompt de sistema ya ocupa
+    # casi todo el presupuesto y la conversación se resume sola: eso es real, pero no es lo que prueba este test.
+    client.post("/api/llama/load", headers=h, json={"path": [m for m in client.get("/api/models/local", headers=h).json()
+                                                               if not m["mmproj"]][0]["path"], "ctx": 16384})
+    for _ in range(50):
+        if client.get("/api/llama/status", headers=h).json()["state"] == "ready":
+            break
+        time.sleep(0.2)
     cid = None
     for i in range(4):
         evs = sse(client.post("/api/chat", headers=h, json={"message": f"mensaje número {i} " + "relleno " * 200,
@@ -1566,6 +1924,9 @@ def test_context_meter_and_compact(env):
         cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
     c = client.get(f"/api/conversations/{cid}/context?provider=local", headers=h).json()
     assert c["used"] > 1000 and c["budget"] > c["used"] and not c["summarized"]
+    # El medidor no puede decir «cabe» cuando el historial + el prompt real ya no caben (el fallo era contar
+    # max_tokens (8192) dentro del presupuesto y dar 10854 con un contexto de 4096).
+    assert c["budget"] <= 16384, c
     r = client.post(f"/api/conversations/{cid}/compact", headers=h, json={"provider": "local", "model": "local"})
     assert r.status_code == 200, r.text
     r = r.json()
@@ -1729,7 +2090,10 @@ def test_mcp_servers_expose_tools_with_permission(env):
     assert "mcp__fake__echo" in ctx.names() and "mcp__fake__falla" in ctx.names()
     assert any(t["function"]["name"] == "mcp__fake__echo" and t["function"]["parameters"]["required"] == ["text"]
                for t in ctx.openai_specs())
-    assert ctx.mode("mcp__fake__echo") == "ask"                                # siempre con permiso
+    assert ctx.mode("mcp__fake__echo") == "auto"                     # por defecto «Automático» (ai_mcp)
+    cfg.set("ai_mcp", "ask")
+    assert ctx.mode("mcp__fake__echo") == "ask"                      # o «Preguntar» si así lo configuras
+    cfg.set("ai_mcp", "auto")
     # el servidor MCP vive en el bucle de eventos de la app: las llamadas se hacen desde él
     assert client.portal.call(ctx.run, "mcp__fake__echo", {"text": "hola"}) == "eco: hola"
     assert client.portal.call(ctx.run, "mcp__fake__falla", {}).startswith("Error de la herramienta: boom")
@@ -1741,12 +2105,13 @@ def test_task_schedules_and_store(env):
     import time as _t
     from g3g3ai import tasks as TK
     client, cfg, home, tmp = env
-    for bad in ({"kind": "interval", "minutes": 1}, {"kind": "daily", "time": "25:00"}, {"kind": "x"}, "nada"):
+    for bad in ({"kind": "interval", "minutes": 0}, {"kind": "daily", "time": "25:00"}, {"kind": "x"}, "nada"):
         try:
             TK.validate_schedule(bad)
             raise AssertionError(bad)
         except TK.TaskError:
             pass
+    assert TK.validate_schedule({"kind": "interval", "minutes": 1}) == {"kind": "interval", "minutes": 1}  # mínimo 1 min
     assert TK.next_run({"kind": "interval", "minutes": 30}, 1000.0) == 1000.0 + 1800
     d = TK.next_run({"kind": "daily", "time": "03:00"}, _t.time())
     assert d > _t.time() and _t.localtime(d).tm_hour == 3 and d - _t.time() <= 86400 + 3600
@@ -1770,7 +2135,9 @@ def test_scheduled_task_runs_unattended_and_denies_permissions(env):
     load_model(client, h)
     r = client.post("/api/tasks", headers=h, json={
         "name": "Prueba", "prompt": "ejecuta un comando y cuéntame", "schedule": {"kind": "daily", "time": "03:00"},
-        "provider": "local", "model": "local", "mode": "edits"})
+        "provider": "local", "model": "local", "mode": "edits", "level": "manual"})
+    # level «manual»: con ai_commands="auto" por defecto, sin nivel propio la tarea ejecutaría comandos;
+    # «manual» mantiene la promesa de las tareas sin supervisión: lo que pida permiso se deniega.
     assert r.status_code == 200, r.text
     tid = r.json()["id"]
     assert client.post("/api/tasks", headers=h, json={"name": "", "prompt": "x", "schedule": {"kind": "daily", "time": "03:00"}}).status_code == 400
@@ -2110,6 +2477,75 @@ def test_mail_person_filter_and_sender_vs_to(env):
     assert "sender=X" in d and "ENVÍA" in schema["properties"]["sender"]["description"] and "person" in schema["properties"]
 
 
+def test_local_token_bypass_requires_localhost_host(env):
+    from fastapi.testclient import TestClient
+    client, cfg, *_ = env
+    cfg.data["localhost_without_token"] = True
+    c = TestClient(client.app, client=("127.0.0.1", 12345))
+    # Un Host local entra sin contraseña y el propio equipo ve su token
+    r = c.get("/api/status", headers={"Host": "localhost"})
+    assert r.status_code == 200 and r.json()["token"] == cfg["token"]
+    assert c.get("/api/status", headers={"Host": "127.0.0.1"}).status_code == 200
+    # Un dominio apuntando a 127.0.0.1 (DNS rebinding) no se salta la contraseña
+    assert c.get("/api/status", headers={"Host": "evil.example.com"}).status_code == 401
+    assert c.get("/api/status", headers={"Host": "192.168.1.50"}).status_code == 401
+    # Sin Host local tampoco (el Host por defecto de TestClient es «testserver»)
+    assert c.get("/api/status").status_code == 401
+    # ...y aunque se entre con la contraseña, a un Host que no sea local no se le devuelve el token
+    r = c.get("/api/status", headers=auth(cfg))
+    assert r.status_code == 200 and r.json()["token"] is None
+
+
+def test_files_write_scoped_to_write_roots(env):
+    client, cfg, home, tmp_path = env
+    work = tmp_path / "trabajo"
+    work.mkdir()
+    cfg.data["write_roots"] = [str(work)]
+    h = auth(cfg)
+    # Fuera de las carpetas que la IA puede modificar: rechazado y el archivo no se crea
+    r = client.post("/api/files/write", headers=h, json={"path": str(home / "fuera.txt"), "content": "x"})
+    assert r.status_code == 403 and not (home / "fuera.txt").exists()
+    # Dentro sí
+    r = client.post("/api/files/write", headers=h, json={"path": str(work / "dentro.txt"), "content": "x"})
+    assert r.status_code == 200 and (work / "dentro.txt").read_text() == "x"
+
+
+def test_grep_does_not_follow_symlink_into_blocked_path(env):
+    import asyncio
+    client, cfg, home, tmp_path = env
+    secreto = home / "secreto.txt"
+    secreto.write_text("valor-secreto-123")
+    cfg.data["blocked_paths"].append("secreto.txt")
+    try:
+        enlace = home / "enlace.txt"
+        enlace.symlink_to(secreto)
+    except (OSError, NotImplementedError):
+        pytest.skip("sin permiso para crear symlinks")
+    ctx = _ctx(cfg)
+    r = asyncio.run(ctx.run("grep_files", {"pattern": "valor-secreto", "path": str(home)}))
+    assert "valor-secreto-123" not in r                                  # el enlace no filtra el archivo protegido
+    (home / "visible.txt").write_text("valor-secreto-123")
+    r = asyncio.run(ctx.run("grep_files", {"pattern": "valor-secreto", "path": str(home)}))
+    assert "visible.txt" in r and "valor-secreto-123" in r               # ...pero un archivo normal sí se busca
+
+
+def test_files_open_rejects_non_local_host(env):
+    """Abrir un archivo en la pantalla del usuario exige que la petición venga del propio equipo Y con Host local:
+    sin lo segundo, un sitio web podría apuntar su dominio a 127.0.0.1 (DNS rebinding) y abrir archivos."""
+    from fastapi.testclient import TestClient
+    client, cfg, home, *_ = env
+    h = auth(cfg)
+    c = TestClient(client.app, client=("127.0.0.1", 12345))
+    # Cliente local, pero Host de un dominio cualquiera: rechazado
+    assert c.post("/api/files/open", headers={**h, "Host": "evil.example"},
+                  json={"path": str(home / "hola.txt")}).status_code == 403
+    assert c.post("/api/files/open", headers={**h, "Host": "192.168.1.50"},
+                  json={"path": str(home / "hola.txt")}).status_code == 403
+    # Con Host local pasa la comprobación (el archivo no existe: 404, no 403)
+    r = c.post("/api/files/open", headers={**h, "Host": "localhost"}, json={"path": str(home / "no-existe.pdf")})
+    assert r.status_code == 404
+
+
 def test_local_history_budget_is_sane(env):
     """Antes el «Máx. tokens» (8192) se restaba entero y el presupuesto salía negativo: se resumía en cada turno."""
     client, cfg, home, tmp = env
@@ -2156,7 +2592,10 @@ def test_request_folder_access_and_save_attachments(env, monkeypatch):
     out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
     assert (dest / "cedula 1.pdf").read_bytes() == b"%PDF-1.4\n" and "Guardados 1" in out
     out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
-    assert (dest / "cedula 1 (2).pdf").exists()                                     # no se pisa lo que ya había
+    assert not (dest / "cedula 1 (2).pdf").exists() and "Ya estaban" in out           # mismo archivo: no se duplica
+    (dest / "cedula 1.pdf").write_bytes(b"otro contenido")                              # mismo nombre, otro contenido
+    out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
+    assert (dest / "cedula 1 (2).pdf").read_bytes() == b"%PDF-1.4\n"                    # no se pisa lo que ya había
     assert ctx.precheck("mail_save_attachments", {"ids": [mid], "folder": str(tmp / "fuera")})[0].startswith("Error")
     # los resultados de búsqueda avisan de que el extracto no es el correo completo
     assert "INCOMPLETOS" in asyncio.run(ctx.run("mail_search", {"sender": "jmoreno"}))
@@ -2227,6 +2666,8 @@ def test_provider_catalog_test_and_add(env):
     assert {"opencode-go", "openrouter", "anthropic", "deepseek", "gemini", "groq", "ollama"} <= ids and len(cat) >= 18
     og = next(c for c in cat if c["id"] == "opencode-go")
     assert og["base_url"] == "https://opencode.ai/zen/go/v1" and og["type"] == "openai" and og["needs_key"]
+    zc = next(c for c in cat if c["id"] == "zai-coding")
+    assert zc["base_url"] == "https://api.z.ai/api/coding/paas/v4" and "Coding Plan" in zc["description"]
     # probar contra un servidor compatible con OpenAI (el llama falso sirve /models)
     load_model(client, h)
     base = f"http://127.0.0.1:{cfg['llama_port']}/v1"
@@ -2272,7 +2713,9 @@ def test_mcp_http_server_lets_claude_delegate(env):
     cid = text.split("conversation_id: ")[1].split(" ")[0]
     conv = client.get(f"/api/conversations/{cid}", headers=h).json()
     assert conv["title"].startswith("Claude:")                                                           # visible en la app
-    # con herramientas: sin supervisión, lo que pide permiso se deniega
+    # con herramientas: sin supervisión, lo que pide permiso se deniega. Con ai_commands="ask" el comando
+    # necesita permiso que nadie puede dar; con el nuevo valor por defecto («auto») el comando sí se ejecutaría.
+    cfg.set("ai_commands", "ask")
     r = rpc("tools/call", {"name": "ask", "arguments": {"prompt": "ejecuta un comando", "use_tools": True, "mode": "edit"}}).json()["result"]
     assert not r["isError"]
     msgs = client.get("/api/conversations", headers=h).json()
@@ -2783,7 +3226,8 @@ def test_attach_file_and_open_from_this_pc(env):
     assert "attach_file" in ctx.names()
     out = asyncio.run(ctx.run("attach_file", {"paths": [str(root / "original.pdf"), "/etc/shadow"]}))
     assert "original.pdf" in out and "No se pudieron" in out and ctx.files_out == [str(root / "original.pdf")]
-    # Abrir con su programa: sólo desde este equipo y dentro de las carpetas visibles
+    # Abrir con su programa: sólo desde este equipo (IP y Host locales) y dentro de las carpetas visibles
+    local = {"Host": "127.0.0.1"}
     import g3g3ai.server as S
     opened = []
     import os
@@ -2792,9 +3236,13 @@ def test_attach_file_and_open_from_this_pc(env):
     subprocess.Popen = lambda *a, **k: opened.append(a[0])
     os.startfile = lambda p: opened.append(p)          # en Windows se abre con os.startfile
     try:
-        r = client.post("/api/files/open", headers=h, json={"path": str(root / "original.pdf")})
+        r = client.post("/api/files/open", headers={**h, **local}, json={"path": str(root / "original.pdf")})
         assert r.status_code == 200 and opened
-        assert client.post("/api/files/open", headers=h, json={"path": "/etc/passwd"}).status_code in (400, 403)
+        # Por un túnel el Host no es el de este equipo: no se abre nada en la pantalla del PC
+        assert client.post("/api/files/open", headers={**h, "Host": "abc.trycloudflare.com"},
+                           json={"path": str(root / "original.pdf")}).status_code == 403
+        assert client.post("/api/files/open", headers={**h, **local},
+                           json={"path": "/etc/passwd"}).status_code in (400, 403)
     finally:
         subprocess.Popen = orig
         if orig_start:
@@ -3080,6 +3528,86 @@ def test_provider_usage_limits_and_model_info(monkeypatch):
         {"in": 2.0, "out": 10.0, "ctx": 8000}
 
 
+def test_zai_coding_plan_limits(monkeypatch):
+    """Uso del plan de Z.ai (pago por uso y GLM Coding Plan): la clave va sin «Bearer» (con reintento),
+    el parseo es tolerante y los medidores salen con nombres en español. La clave nunca se devuelve."""
+    import asyncio
+    import time as _t
+    import httpx
+    from g3g3ai import providers as P
+
+    assert P.limits_kind({"base_url": "https://api.z.ai/api/paas/v4"}) == "zai"
+    assert P.limits_kind({"base_url": "https://api.z.ai/api/coding/paas/v4"}) == "zai"
+    assert P.limits_kind({"base_url": "https://open.bigmodel.cn/api/paas/v4"}) == "zai"
+
+    seen = []
+    iso = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(1790000000))
+
+    def handler(req):
+        seen.append(req.headers["authorization"])
+        if req.url.host != "api.z.ai" or req.url.path != "/api/monitor/usage/quota/limit":
+            return httpx.Response(404)
+        if req.headers["authorization"] == "zz-clave":
+            return httpx.Response(200, json={"data": {"limits": [
+                {"type": "TOKENS_5_HOURS", "percentage": 0.35, "nextResetTime": 1790000000000},
+                {"type": "WEEKLY", "usage": 40, "total": 100, "nextResetTime": 1790000000000},
+                {"type": "MONTHLY", "percent": 7, "nextResetTime": 1790000000},
+                {"type": "MCP_TOOLS", "currentValue": 10, "limit": 10},
+            ]}})
+        return httpx.Response(401)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(P.httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+    p = {"id": "zai-coding", "type": "openai", "base_url": "https://api.z.ai/api/coding/paas/v4", "api_key": "zz-clave"}
+    r = asyncio.run(P.provider_limits(p, fresh=True))
+    assert seen == ["zz-clave"]                              # primero la clave tal cual, sin «Bearer»
+    assert r["kind"] == "zai"
+    assert [m["name"] for m in r["meters"]] == ["5 horas", "Semana", "Mes", "Herramientas MCP"]
+    assert [m["percent"] for m in r["meters"]] == [35, 40, 7, 100]
+    assert r["meters"][3]["status"] == "rate-limited" and all(m["status"] == "ok" for m in r["meters"][:3])
+    assert r["meters"][0]["resets_at"] == r["meters"][2]["resets_at"] == iso   # ms y s → la misma hora ISO
+    assert "zz-clave" not in str(r)
+
+    # si el endpoint rechaza la clave «pelada», se reintenta con «Bearer <clave>»
+    def handler_bearer(req):
+        seen.append(req.headers["authorization"])
+        if req.headers["authorization"] == "Bearer zz-clave":
+            return httpx.Response(200, json={"data": {"limits": [{"type": "WEEK", "usage": 2, "total": 200}]}})
+        return httpx.Response(401)
+
+    monkeypatch.setattr(P.httpx, "AsyncClient",
+                        lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler_bearer)}))
+    r = asyncio.run(P.provider_limits(p, fresh=True))
+    assert seen[-2:] == ["zz-clave", "Bearer zz-clave"]      # 401 → reintento con «Bearer»
+    assert r["meters"][0]["name"] == "Semana" and r["meters"][0]["percent"] == 1
+
+    # respuesta irreconocible → error claro con el código HTTP, sin la clave
+    monkeypatch.setattr(P.httpx, "AsyncClient", lambda *a, **k: real(*a, **{
+        **k, "transport": httpx.MockTransport(lambda req: httpx.Response(200, json={"hola": "que tal"}))}))
+    from g3g3ai.providers import ProviderError
+    try:
+        asyncio.run(P.provider_limits(p, fresh=True))
+        raise AssertionError("debía lanzar ProviderError")
+    except ProviderError as e:
+        assert "HTTP 200" in str(e) and "zz-clave" not in str(e)
+
+
+def test_agent_max_steps_zero_means_unlimited_with_cap(env):
+    """«Pasos máximos» = 0 significa sin límite para el usuario, con un tope duro interno anti-bucles."""
+    from g3g3ai.providers import HARD_STEP_CAP, steps_for
+    client, cfg, home, tmp = env
+    ctx = _ctx(cfg)
+    cfg.data["agent_max_steps"] = 0
+    assert steps_for(ctx) == HARD_STEP_CAP
+    cfg.data["agent_max_steps"] = 10
+    assert steps_for(ctx) == 10
+    cfg.data["agent_max_steps"] = 99999
+    assert steps_for(ctx) == HARD_STEP_CAP                  # por encima del tope: se corta igual
+    cfg.data["agent_max_steps"] = ""
+    assert steps_for(ctx) == 100                            # valor por defecto
+    assert steps_for(None) == 5                             # charla sin herramientas: reanudaciones
+
+
 def _make_plugin(d):
     (d / ".claude-plugin").mkdir(parents=True)
     (d / ".claude-plugin" / "plugin.json").write_text('{"name": "nominas", "description": "Ayudas de RRHH", "version": "1.0.0"}')
@@ -3267,8 +3795,10 @@ def test_self_update_windows_swap_script(tmp_path, monkeypatch):
 
 
 def test_qr_encodes_a_scannable_pairing_link():
-    import cv2
-    import numpy as np
+    # Para comprobar que el QR se lee de verdad hacen falta opencv y numpy (no van en requirements.txt, que es lo
+    # que instala quien usa la app). Sin ellos se omite; el resto de la prueba (el SVG) se hace igual.
+    cv2 = pytest.importorskip("cv2", reason="falta opencv (pip install opencv-python-headless) para decodificar el QR")
+    np = pytest.importorskip("numpy", reason="falta numpy para decodificar el QR")
     from g3g3ai import qr
     link = "http://192.168.1.50:8800/m?c=483920"
     m = qr.make(link)
@@ -3393,3 +3923,363 @@ def test_github_tool_reads_ci_logs_and_dispatches_workflow(monkeypatch):
     assert "v0.44.0" in run(action="release") and "G3G3AI.exe (3 MB)" in run(action="release")
     assert "lanzado" in run(action="dispatch", workflow="build.yml") and ("POST", "/repos/o/r/actions/workflows/build.yml/dispatches") in seen
     assert {"runs", "run", "job_log", "release"} <= GH.READ_ACTIONS and "dispatch" in GH.WRITE_ACTIONS
+
+
+# --- El navegador no puede mandar órdenes a G3G3AI desde otra web (CSRF) ------------------------
+def _local_server(tmp_path, monkeypatch, tokenless=True):
+    """Levanta un G3G3AI de verdad en 127.0.0.1 (el TestClient simula un cliente «testclient», no una IP) y
+    devuelve (base, cfg, home, apagar)."""
+    import threading
+
+    import uvicorn
+
+    monkeypatch.setenv("G3G3AI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("G3G3AI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("G3G3AI_NO_UPDATE_CHECK", "1")
+    for m in [m for m in sys.modules if m.startswith("g3g3ai")]:
+        del sys.modules[m]
+    from g3g3ai.config import Config
+    from g3g3ai.server import create_app
+
+    home = tmp_path / "home"; home.mkdir()
+    cfg = Config(tmp_path / "cfg" / "config.json")
+    cfg.data.update({"file_roots": [str(home)], "write_roots": [str(home)], "models_dir": str(tmp_path / "m"),
+                     "llama_port": free_port(), "autoload_last_model": False, "localhost_without_token": tokenless})
+    cfg.save()
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+
+    def shutdown():
+        server.should_exit = True
+        th.join(timeout=10)
+
+    return f"http://127.0.0.1:{port}", cfg, home, shutdown
+
+
+def test_cross_site_post_is_rejected(tmp_path, monkeypatch):
+    """Una página abierta en el navegador puede hacer un POST a localhost (multipart no dispara CORS).
+    Si el Origin no es el de esta app, se bloquea aunque venga de 127.0.0.1 y sin contraseña.
+    Se usa un servidor real en 127.0.0.1: el TestClient de Starlette simula un cliente «testclient»."""
+    base, cfg, home, shutdown = _local_server(tmp_path, monkeypatch)
+    try:
+        evil = {"Origin": "https://sitio-cualquiera.example"}
+        # Sin cabecera Origin la petición pasa (curl, Claude Code, la app Android): el navegador siempre la manda.
+        assert httpx.post(base + "/api/files/upload", data={"dir": str(home)},
+                          files={"file": ("ok.txt", b"hola")}).status_code == 200
+        # Desde otra web, ni escribir ni subir ni mandar mensajes
+        r = httpx.post(base + "/api/files/write", json={"path": str(home / "csrf.txt"), "content": "x"},
+                       headers=evil)
+        assert r.status_code == 403 and not (home / "csrf.txt").exists(), r.text
+        assert httpx.post(base + "/api/files/upload", data={"dir": str(home)},
+                          files={"file": ("arranque.bat", b"del /q *")}, headers=evil).status_code == 403
+        assert not (home / "arranque.bat").exists()
+        assert httpx.post(base + "/api/chat", json={"message": "hola"}, headers=evil).status_code == 403
+        # Un iframe en sandbox o file:// manda Origin: null
+        assert httpx.post(base + "/api/chat", json={"message": "hola"},
+                          headers={"Origin": "null"}).status_code == 403
+        # Sec-Fetch-Site: en las peticiones simples el navegador siempre lo manda
+        assert httpx.post(base + "/api/chat", json={"message": "hola"},
+                          headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+        # El Origin propio sí pasa, y la lectura (GET) no se toca
+        assert httpx.post(base + "/api/files/write", json={"path": str(home / "ok.txt"), "content": "x"},
+                          headers={"Origin": base}).status_code == 200
+        assert (home / "ok.txt").read_text() == "x"
+        assert httpx.get(base + "/api/settings", headers={"Origin": "https://otro.example"}).status_code == 200
+        # Un proxy inverso delante (p.ej. Caddy con dominio propio) sí pasa: su Host viene en X-Forwarded-Host
+        assert httpx.post(base + "/api/files/write", json={"path": str(home / "proxy.txt"), "content": "x"},
+                          headers={"Origin": "https://miapp.ejemplo.org",
+                                   "X-Forwarded-Host": "miapp.ejemplo.org"}).status_code == 200
+    finally:
+        shutdown()
+
+
+def test_tunnel_cannot_skip_password(tmp_path, monkeypatch):
+    """Detrás de un túnel o un proxy inverso todas las peticiones llegan desde 127.0.0.1: el Host dice si de
+    verdad es el propio equipo. Sin esto, un túnel publicado a internet entraba sin contraseña."""
+    base, cfg, home, shutdown = _local_server(tmp_path, monkeypatch, tokenless=True)
+    try:
+        # Host normal del propio equipo: entra sin contraseña y puede ver el token
+        st = httpx.get(base + "/api/status").json()
+        assert st["is_local"] is True and st["token"] == cfg["token"]
+        # Mismo 127.0.0.1, pero con el Host de un túnel: ni estado ni token
+        tun = {"Host": "abc123.trycloudflare.com"}
+        assert httpx.get(base + "/api/status", headers=tun).status_code == 401
+        assert httpx.get(base + "/api/settings", headers=tun).status_code == 401
+        assert httpx.post(base + "/api/shutdown", headers=tun).status_code in (401, 403)
+        # Con la contraseña sí entra, pero fuera del equipo no se le muestra el token
+        r = httpx.get(base + "/api/status", headers=auth(cfg) | tun)
+        assert r.status_code == 200 and r.json()["token"] is None
+    finally:
+        shutdown()
+
+
+def test_logging_persists_errors_without_duplicates(tmp_path):
+    import logging
+    from g3g3ai.logsetup import setup_logging
+    target = setup_logging(tmp_path)
+    setup_logging(tmp_path)  # segunda llamada: no debe duplicar handlers ni líneas
+    logging.getLogger("g3g3ai.x").error("prueba de registro")
+    assert target.exists()
+    assert target.read_text(encoding="utf-8").count("prueba de registro") == 1
+
+
+def test_unhandled_error_is_logged_with_path_and_without_body(env):
+    client, cfg, home, tmp = env
+    from fastapi.testclient import TestClient
+    from starlette.routing import Route
+
+    async def boom(request):
+        raise RuntimeError("fallo interno de prueba")
+
+    client.app.router.routes.insert(0, Route("/api/_boom", boom, methods=["POST"]))
+    probe = TestClient(client.app, raise_server_exceptions=False)
+    r = probe.post("/api/_boom", json={"secreto": "hunter2-no-debe-salir"}, headers=auth(cfg))
+    assert r.status_code == 500
+    text = (tmp / "data" / "g3g3ai.log").read_text(encoding="utf-8")
+    assert "/api/_boom" in text
+    assert "hunter2-no-debe-salir" not in text
+
+
+def test_status_reports_database_integrity(env):
+    client, cfg, *_ = env
+    assert client.get("/api/status", headers=auth(cfg)).json()["db_ok"] is True
+
+
+def test_prune_undo_by_age_and_total_size(tmp_path, monkeypatch):
+    from g3g3ai import undo
+    monkeypatch.setattr(undo, "DATA_DIR", tmp_path / "data")
+    base = tmp_path / "data" / "undo"
+    old = base / "vieja"
+    old.mkdir(parents=True)
+    (old / "copia.bin").write_bytes(b"x" * 1200)
+    stamp = time.time() - 40 * 86400
+    os.utime(old, (stamp, stamp))
+    recent = base / "reciente"
+    recent.mkdir()
+    (recent / "copia.bin").write_bytes(b"x" * 1200)
+
+    res = undo.prune_undo(0, 30)  # sólo por antigüedad
+    assert res == {"folders": 1, "bytes": 1200}
+    assert not old.exists() and recent.exists()
+
+    for i in range(5):  # 5 × 600 KB: hay que podar por tamaño
+        d = base / f"c{i}"
+        d.mkdir()
+        (d / "f.bin").write_bytes(b"x" * (600 * 1024))
+        stamp = time.time() - (i + 1) * 86400
+        os.utime(d, (stamp, stamp))
+    res = undo.prune_undo(2, 0)
+    assert res["folders"] == 2 and res["bytes"] == 2 * 600 * 1024
+    assert recent.exists() and not (base / "c4").exists() and not (base / "c3").exists()
+    total = sum(f.stat().st_size for f in base.rglob("*") if f.is_file())
+    assert total <= 2 * 1024 * 1024
+
+
+def test_db_is_copied_before_migrating_and_keeps_three_copies(tmp_path):
+    import sqlite3
+    from g3g3ai.db import DB
+
+    path = tmp_path / "g3g3ai.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT, model TEXT, "
+        "system TEXT, created REAL NOT NULL, updated REAL NOT NULL);"
+        "INSERT INTO conversations VALUES ('c1', 'Antigua', NULL, NULL, NULL, 1, 1);")
+    conn.commit()
+    conn.close()
+    for stamp in ("20200101-000000", "20210101-000000", "20220101-000000"):
+        (tmp_path / f"g3g3ai.db.bak-{stamp}").write_bytes(b"copia simulada")
+
+    d = DB(path)
+    assert d.ok is True
+    copies = sorted(tmp_path.glob("g3g3ai.db.bak-*"))
+    assert len(copies) == 3                                # se conservan las 3 más recientes
+    assert not (tmp_path / "g3g3ai.db.bak-20200101-000000").exists()
+    backup = sqlite3.connect(copies[-1])                   # la nueva es una copia de verdad
+    try:
+        assert backup.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert backup.execute("SELECT title FROM conversations").fetchone()[0] == "Antigua"
+        columns = {r[1] for r in backup.execute("PRAGMA table_info(conversations)")}
+        assert "kind" not in columns                        # copia previa a la migración
+    finally:
+        backup.close()
+        d.conn.close()
+
+
+def test_db_up_to_date_is_not_copied(tmp_path):
+    from g3g3ai.db import DB
+
+    path = tmp_path / "g3g3ai.db"
+    DB(path).conn.close()
+    DB(path).conn.close()
+    assert not list(tmp_path.glob("g3g3ai.db.bak-*"))
+
+
+
+def test_chat_survives_disconnect_and_resumes(env):
+    """El cliente se va a mitad: la generación termina, se guarda y el stream reenvía lo que falta."""
+    import asyncio
+
+    import httpx
+
+    client, cfg, *_ = env
+    h = auth(cfg)
+    load_model(client, h)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://prueba") as ac:
+            cid, after = None, 0
+            async with ac.stream("POST", "/api/chat", json={"message": "respuesta lenta"}, headers=h) as r:
+                assert r.status_code == 200
+                async for line in r.aiter_lines():
+                    if line.startswith("id:"):
+                        after = int(line[3:].strip())
+                    elif line.startswith("data:"):
+                        ev = json.loads(line[5:])
+                        if ev["type"] == "start":
+                            cid = ev["conversation_id"]
+                        elif ev["type"] == "content":
+                            break       # desconectar a mitad de la respuesta
+            assert cid
+            for _ in range(200):        # la generación sigue aunque el cliente ya se fue
+                convs = (await ac.get("/api/conversations", headers=h)).json()
+                if not next((c for c in convs if c["id"] == cid), {}).get("running", False):
+                    break
+                await asyncio.sleep(0.1)
+            resumed = await ac.get(f"/api/chat/{cid}/stream", params={"after": after}, headers=h)
+            assert resumed.status_code == 200
+            evs = [json.loads(l[5:]) async for l in resumed.aiter_lines() if l.startswith("data:")]
+            assert any(e["type"] == "done" for e in evs)
+            conv = (await ac.get(f"/api/conversations/{cid}", headers=h)).json()
+            assert conv["messages"][-1]["role"] == "assistant"
+            assert "termina bien" in conv["messages"][-1]["content"]
+            assert len([m for m in conv["messages"] if m["role"] == "assistant"]) == 1   # sin duplicar
+            assert (await ac.get(f"/api/chat/{cid}/stream", params={"after": 999999}, headers=h)).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_activity_and_status_net(env):
+    client, cfg, *_ = env
+    h = auth(cfg)
+    net = client.get("/api/status", headers=h).json()["net"]
+    assert set(net) >= {"lan", "tailscale", "macs", "port"}
+    assert isinstance(net["lan"], list) and isinstance(net["tailscale"], list) and isinstance(net["macs"], list)
+    assert all(re.fullmatch(r"[0-9A-F:]{17}", m) for m in net["macs"])
+
+    load_model(client, h)
+    sse(client.post("/api/chat", headers=h, json={"message": "respuesta lenta"}))
+    act = client.get("/api/activity", headers=h).json()
+    assert set(act) == {"now", "running", "items"}
+    assert act["now"] > 0 and isinstance(act["running"], int) and act["running"] == 0
+    assert any(e["type"] == "done" and e["cid"] and e["title"] and e["ts"] <= act["now"] for e in act["items"])
+    assert all(set(e) == {"type", "cid", "title", "text", "ts", "approval_id"} for e in act["items"])
+    assert all(len(e["text"]) <= 140 for e in act["items"])
+    assert client.get("/api/activity", params={"since": act["now"]}, headers=h).json()["items"] == []
+
+
+def test_activity_lists_pending_approvals(env):
+    import threading
+
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    cfg.data.update(ai_commands="ask", agent_workdir=str(home))
+    seen = []
+
+    def approver():
+        from g3g3ai.tools import PENDING
+        for _ in range(150):
+            if PENDING:
+                aid = next(iter(PENDING))
+                seen.append(client.get("/api/activity", headers=h).json())
+                client.post("/api/chat/approve", headers=h, json={"id": aid, "approved": True})
+                return
+            time.sleep(0.05)
+
+    threading.Thread(target=approver).start()
+    sse(client.post("/api/chat", headers=h, json={"message": "ejecuta un comando", "use_tools": True}))
+    assert seen and any(e["type"] == "approval" and e["approval_id"] and "echo hola-g3" in e["text"] for e in seen[0]["items"])
+
+
+def test_task_write_scope_api_and_validation(env):
+    """Carpetas de escritura y «solo crear» por tarea: se guardan, vuelven igual y se validan."""
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    obra = tmp / "obra"; obra.mkdir()
+    sched = {"kind": "daily", "time": "03:00"}
+    r = client.post("/api/tasks", headers=h, json={"name": "Nóminas", "prompt": "guarda los pdf", "schedule": sched,
+                                                   "mode": "edits", "level": "semi",
+                                                   "write_roots": [str(obra)], "create_only": True})
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    t = next(x for x in client.get("/api/tasks", headers=h).json()["tasks"] if x["id"] == tid)
+    assert t["write_roots"] == [str(obra.resolve())] and t["create_only"] is True
+    # Reglas: ni raíz de unidad, ni relativa, ni la carpeta personal
+    for bad in ([str(Path(tmp.anchor))], ["rel/carpeta"], [str(Path.home())]):
+        r = client.post("/api/tasks", headers=h, json={"name": "x", "prompt": "x", "schedule": sched, "write_roots": bad})
+        assert r.status_code == 400, (bad, r.text)
+    # Sin carpetas propias: se guarda como antes
+    r = client.post("/api/tasks", headers=h, json={"name": "Normal", "prompt": "x", "schedule": sched})
+    assert r.status_code == 200 and r.json().get("write_roots") in (None, [])
+
+
+def test_task_files_override_limits_writes_to_task_folders(env):
+    from g3g3ai.files import Files
+    client, cfg, home, tmp = env
+    obra = tmp / "obra"; obra.mkdir()
+    files = Files(cfg, write_override=[obra])
+    assert files.can_ai_write((obra / "factura.pdf").resolve())
+    # Aunque los ajustes generales permitan escribir en home, la tarea no sale de su carpeta
+    assert (home).resolve() in [p.resolve() for p in Files(cfg).write_roots]
+    assert not files.can_ai_write((home / "hola.txt").resolve())
+
+
+def test_task_create_only_never_overwrites_or_runs_commands(env):
+    import asyncio
+    from g3g3ai.files import Files
+    from g3g3ai.tools import ToolContext
+    client, cfg, home, tmp = env
+    obra = tmp / "obra"; obra.mkdir()
+    (obra / "ya.txt").write_text("original")
+    cfg.data.update(ai_write="auto")
+    ctx = ToolContext(Files(cfg, write_override=[obra]), cfg, agent=True, web=False)
+    ctx.unattended = True
+    ctx.task_create_only = True
+    r = asyncio.run(ctx.run("write_file", {"path": str(obra / "ya.txt"), "content": "cambiado"}))
+    assert r.startswith("Error") and (obra / "ya.txt").read_text() == "original"
+    r = asyncio.run(ctx.run("write_file", {"path": str(obra / "nuevo.txt"), "content": "hola"}))
+    assert not r.startswith("Error") and (obra / "nuevo.txt").read_text() == "hola"
+    assert ctx.mode("run_command") == "off" and ctx.mode("edit_file") == "off"
+    # Fuera de la carpeta de la tarea no se puede escribir
+    r = asyncio.run(ctx.run("write_file", {"path": str(home / "intruso.txt"), "content": "x"}))
+    assert r.startswith("Error") and not (home / "intruso.txt").exists()
+
+
+def test_task_folders_are_readable_only_for_that_task(env):
+    """Una tarea con carpetas propias puede leer esas carpetas; el resto de rutas siguen fuera."""
+    from g3g3ai.files import Files, FileAccessError
+    client, cfg, home, tmp = env
+    obra = tmp / "obra"; obra.mkdir()
+    (obra / "factura.pdf").write_text("x")
+    files = Files(cfg, write_override=[obra])
+    assert files.resolve(str(obra / "factura.pdf"), "read").name == "factura.pdf"
+    assert files.resolve(str(obra), "read").is_dir()
+    # Sin la tarea, la carpeta de la obra no es legible
+    try:
+        Files(cfg).resolve(str(obra / "factura.pdf"), "read")
+        raise AssertionError("debería estar fuera")
+    except FileAccessError:
+        pass
+    # La tarea tampoco lee fuera de sus carpetas
+    try:
+        files.resolve(str(tmp / "fuera.txt"), "read")
+        raise AssertionError("debería estar fuera")
+    except FileAccessError:
+        pass

@@ -79,6 +79,12 @@ DEFAULTS: dict = {
     "write_roots": [str(HOME / "G3G3AI-trabajo")],
     # Rutas protegidas: nadie las ve desde G3G3AI (ni la IA ni la interfaz remota).
     "blocked_paths": [],  # se rellena con default_blocked() al crear la configuración
+    # Tamaño máximo de un archivo que se sube desde la interfaz o el móvil (en MB; 0 = sin límite).
+    "upload_max_mb": 0,
+    # Copias de «deshacer» que se conservan (DATA_DIR/undo): se borran las conversaciones más antiguas al pasar el
+    # límite total o los días indicados (0 = sin límite en cada caso).
+    "undo_max_mb": 0,
+    "undo_max_days": 0,
     # Aislamiento de comandos (Linux: bubblewrap). "auto" = usarlo si está disponible.
     "command_sandbox": "auto",
     # Visión: modelo que describe imágenes a los modelos que no las ven ("" = el local si tiene visión)
@@ -128,8 +134,14 @@ DEFAULTS: dict = {
     "voice_model": "ggml-small-q5_1.bin",
     "voice_binary": "",         # ruta a whisper-cli (vacío = autodetectar)
     # Permisos del modo agente: "off" | "ask" (pide confirmación) | "auto"
-    "ai_write": "ask",
-    "ai_commands": "ask",
+    "ai_write": "auto",
+    "ai_commands": "auto",
+    "ai_email": "ask",          # el correo es lo más privado: por defecto pide permiso
+    "ai_mcp": "auto",           # herramientas MCP externas (servidores propios del usuario)
+    # «Control total del equipo»: la IA lee, crea, mueve y borra archivos en cualquier carpeta y ejecuta cualquier
+    # comando sin preguntar. Sólo en el chat interactivo (las tareas programadas no se ven afectadas) y con
+    # salvaguardas: lo peligroso sigue bloqueado y las rutas protegidas (claves, contraseñas, correo) preguntan.
+    "full_control": False,
     "agent_workdir": str(HOME / "G3G3AI-trabajo"),
     # Modo Auto: alterna entre un modelo rápido (local) y uno potente (API).
     "router_mode": "smart",  # smart | local_first | api_first
@@ -137,8 +149,8 @@ DEFAULTS: dict = {
     "router_strong": "deepseek::deepseek-chat",
     # Chat
     "default_system_prompt": BASE_PROMPT,
-    # Pasos máximos (llamadas a herramientas) por respuesta del agente
-    "agent_max_steps": 40,
+    # Pasos máximos (llamadas a herramientas) por respuesta del agente (0 = sin límite)
+    "agent_max_steps": 100,
     "temperature": 0.7,
     "max_tokens": 8192,
     # Proveedores API externos.
@@ -249,7 +261,8 @@ class Config:
             except (OSError, json.JSONDecodeError):
                 pass
         changed = self._migrate()
-        if not self.data.get("blocked_paths"):
+        # Una lista vacía GUARDADA se respeta (el usuario la quitó a propósito); sólo se rellena si la clave no existe.
+        if "blocked_paths" not in self._stored_keys or self.data.get("blocked_paths") is None:
             self.data["blocked_paths"] = default_blocked()
             changed = True
         if not self.data.get("token"):

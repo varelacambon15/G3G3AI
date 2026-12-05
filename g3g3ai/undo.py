@@ -7,16 +7,75 @@ copia o borra el archivo que la IA creó. No cubre lo que hagan los comandos (ru
 from __future__ import annotations
 
 import json
+import logging
 import shutil
+import time
 from pathlib import Path
 
 from .config import DATA_DIR
 
 MAX_BACKUP = 25_000_000  # bytes por archivo; más grande no se copia (se avisa)
+KEEP_RECENT = 600        # segundos: una conversación en curso no se poda nunca
+
+log = logging.getLogger("g3g3ai.undo")
 
 
 def _dir(cid: str) -> Path:
     return DATA_DIR / "undo" / "".join(c for c in cid if c.isalnum() or c in "-_")
+
+
+def prune_undo(max_total_mb: int = 0, max_age_days: int = 0) -> dict:
+    """Borra copias antiguas de «deshacer» y devuelve {folders, bytes} de lo liberado.
+
+    Primero las carpetas de conversaciones sin tocar en `max_age_days` días; si aun así se pasa de
+    `max_total_mb`, las más antiguas hasta quedar por debajo. 0 = sin ese límite. Las carpetas
+    modificadas en los últimos minutos se respetan (puede haber una respuesta en curso).
+    """
+    base = DATA_DIR / "undo"
+    out = {"folders": 0, "bytes": 0}
+    if not base.is_dir():
+        return out
+    now = time.time()
+    entries = []
+    for d in base.iterdir():
+        if not d.is_dir():
+            continue
+        try:
+            mtime = d.stat().st_mtime
+            size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        except OSError:
+            continue
+        entries.append({"path": d, "mtime": mtime, "size": size})
+
+    def remove(e: dict) -> None:
+        try:
+            shutil.rmtree(e["path"])
+        except OSError as ex:
+            log.warning("No se pudo borrar la copia de deshacer %s: %s", e["path"].name, ex)
+            return
+        out["folders"] += 1
+        out["bytes"] += e["size"]
+
+    keep = []
+    for e in entries:  # por antigüedad
+        if max_age_days > 0 and now - e["mtime"] > max_age_days * 86400 and now - e["mtime"] > KEEP_RECENT:
+            remove(e)
+        else:
+            keep.append(e)
+
+    total = sum(e["size"] for e in keep)
+    if max_total_mb > 0:
+        limit = max_total_mb * 1024 * 1024
+        for e in sorted(keep, key=lambda x: x["mtime"]):  # de la más antigua a la más reciente
+            if total <= limit:
+                break
+            if now - e["mtime"] <= KEEP_RECENT:
+                continue
+            remove(e)
+            total -= e["size"]
+    if out["folders"]:
+        log.info("Copias de deshacer liberadas: %d carpetas, %.1f MB", out["folders"], out["bytes"] / (1024 * 1024))
+    return out
 
 
 class UndoJournal:

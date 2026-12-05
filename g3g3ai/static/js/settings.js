@@ -28,9 +28,12 @@ const FIELDS = [
   ["llama_gpu_layers", "Capas en GPU", "number", "Sólo si compilaste llama.cpp con Vulkan (Adreno)."],
   ["llama_extra_args", "Argumentos extra de llama-server", "text", "p.ej. --flash-attn on --cache-type-k q8_0"],
   ["autoload_last_model", "Cargar el último modelo al arrancar", "checkbox"],
+  ["full_control", "Control total del equipo", "checkbox", "La IA puede leer, mover y modificar archivos en cualquier carpeta y ejecutar cualquier comando (SSH, scripts, programas) sin preguntar. Salvaguardas: lo destructivo (formatear, borrar el sistema) sigue bloqueado; tocar claves, contraseñas o correo siempre te pide confirmación; los cambios de archivos se pueden deshacer. Las tareas programadas no se ven afectadas."],
   ["file_roots", "Carpetas visibles (una por línea)", "lines", "La interfaz y la IA sólo pueden ver (leer) estas carpetas."],
   ["ai_write", "Agente: escribir/editar archivos", "perm"],
-  ["ai_commands", "Agente: ejecutar comandos", "perm", "«Preguntar» muestra cada acción para que la apruebes (también desde el móvil). Con aislamiento activo, los comandos sólo pueden escribir en las carpetas modificables; sin él, siempre se pide confirmación. Los comandos peligrosos se bloquean."],
+  ["ai_commands", "Agente: ejecutar comandos", "perm", "«Preguntar» muestra cada acción para que la apruebes (también desde el móvil); «Automático» las ejecuta sin preguntar. Los comandos peligrosos (borrar el sistema, formatear…) se bloquean siempre, y en Linux el aislamiento sigue activo."],
+  ["ai_email", "Agente: buscar y leer tu correo", "perm", "«Preguntar» pide permiso en cada búsqueda o lectura (puedes marcar «permitir siempre» en esa conversación); «Automático» no pregunta. Sólo lectura: nunca envía nada."],
+  ["ai_mcp", "Agente: herramientas MCP externas", "perm", "Herramientas de los servidores MCP que configures. «Preguntar» pide permiso cada vez; «Automático» las ejecuta sin preguntar."],
   ["agent_max_steps", "Pasos máximos del agente por respuesta", "number", "Cada llamada a una herramienta es un paso. Si se agota, escribe «continúa»."],
   ["agent_workdir", "Carpeta de trabajo del agente", "text", "Debe estar dentro de las carpetas que la IA puede modificar."],
   ["ai_game_write", "🎮 La IA puede trabajar con los juegos de Steam", "checkbox", "Lee y, pidiendo permiso cada vez, modifica las carpetas de los juegos y sus prefijos de Proton. Antes de cambiar un archivo guarda una copia «.g3g3ai-original»."],
@@ -154,6 +157,14 @@ async function loadSettings() {
   acc.append(h("p", {}, "Conecta el móvil o portátil a la misma red Wi-Fi y abre:"));
   for (const u of st.urls) acc.append(h("code", { class: "access-url" }, st.token ? `${u}/?token=${st.token}` : u));
   if (!st.urls.length) acc.append(h("p", { class: "muted" }, "No se detectó ninguna IP de red local."));
+  const ts = (st.net?.tailscale) || [];
+  if (ts.length) {
+    const url = `http://${ts[0]}:${st.net.port || S.settings.port}`;
+    acc.append(h("p", {}, "Enlace para fuera de casa: ", h("code", { class: "access-url" }, url),
+      h("button", { class: "ghost small", onclick: () => copyText(url, "Enlace copiado") }, ico("copy"), "Copiar")));
+  } else {
+    acc.append(h("p", { class: "muted" }, "Para acceder fuera de casa instala Tailscale en el PC y en el móvil, inicia sesión en ambos con la misma cuenta y vuelve aquí: aparecerá tu enlace 100.x automáticamente."));
+  }
   acc.append(h("p", {}, "Contraseña: ", st.token ? h("code", {}, st.token) : h("span", { class: "muted" }, "(sólo visible desde el propio equipo)")));
   acc.append(h("p", { class: "muted" }, "Consejo: en el móvil usa «Añadir a pantalla de inicio» para tenerla como app. Para acceder fuera de casa, instala Tailscale en ambos dispositivos. ",
     "Otras apps compatibles con OpenAI pueden usar ", h("code", {}, `${st.urls[0] || "http://IP:" + S.settings.port}/v1`), " con la contraseña como API key."));
@@ -180,7 +191,16 @@ async function loadSettings() {
     let inp;
     if (type === "textarea") inp = h("textarea", { name: key, rows: 3 }, v || "");
     else if (type === "lines") inp = h("textarea", { name: key, rows: 2 }, (v || []).join("\n"));
-    else if (type === "checkbox") inp = h("input", { type: "checkbox", name: key, checked: !!v });
+    else if (type === "checkbox") {
+      inp = h("input", { type: "checkbox", name: key, checked: !!v });
+      if (key === "full_control") inp.addEventListener("change", (e) => {
+        // «Control total»: confirmación en español antes de guardar; si cancelas, no se guarda
+        if (e.target.checked && !confirm("¿Activar el Control total del equipo?\n\nLa IA podrá leer, mover y modificar archivos en cualquier carpeta y ejecutar cualquier comando (SSH, scripts, programas) sin preguntar.\n\nSalvaguardas: lo destructivo (formatear, borrar el sistema) sigue bloqueado; tocar claves, contraseñas o correo siempre te pide confirmación; los cambios de archivos se pueden deshacer. Las tareas programadas no se ven afectadas.")) {
+          e.target.checked = false;
+          e.stopPropagation();
+        }
+      });
+    }
     else if (type === "perm") inp = selectEl(key, v, [["off", "Desactivado"], ["ask", "Preguntar cada vez"], ["auto", "Automático (sin preguntar)"]]);
     else if (type === "sandbox") {
       const sb = S.status?.sandbox || {};
@@ -228,7 +248,7 @@ const ADVANCED_KEYS = new Set(("context_budget router_mode router_fast router_st
 const SETTINGS_SECTION = {};
 for (const [sec, keys] of Object.entries({
   local: "image_provider image_model image_mode image_size image_dir sd_steps sd_cfg sd_max_side models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_extra_args autoload_last_model hf_token agent_temperature local_thinking voice_engine voice_language voice_binary",
-  agent: "file_roots ai_write ai_commands agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile github_token",
+  agent: "full_control file_roots ai_write ai_commands ai_email ai_mcp agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile github_token",
   mail: "mcp_servers mail_paths mcp_default_model", data: "monthly_budget_usd model_prices", access: "localhost_without_token port",
 })) for (const k of keys.split(" ")) SETTINGS_SECTION[k] = sec;
 const SETTINGS_TITLES = { general: "General", providers: "", agent: "Agente y permisos", local: "Modelos locales e imágenes", mail: "Correo e integraciones", data: "Datos y uso", access: "Acceso" };
@@ -555,7 +575,11 @@ async function saveSettings(quiet = false) {
     if (!quiet) loadSettings();
   } catch (e) { setSaveState("error", e.message); toast(e.message, 6000); }
 }
-$("#logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); location.href = "/"; });
+$("#logout").addEventListener("click", async () => {
+  await api("/api/logout", { method: "POST" });
+  if (window.G3Native?.forgetToken) { try { window.G3Native.forgetToken(); } catch { /* navegador */ } }   // app Android: olvida el token
+  location.href = "/";
+});
 
 
 // --- Tus datos en la nube: carpeta de OneDrive / Google Drive + contraseña ---------------------------

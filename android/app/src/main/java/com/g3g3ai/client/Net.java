@@ -107,11 +107,17 @@ final class Net {
 
     /** Petición HTTP con JSON de respuesta; añade «_status» con el código HTTP. */
     static JSONObject http(String method, String url, String body, int timeoutMs) throws Exception {
+        return http(method, url, body, timeoutMs, null);
+    }
+
+    /** Igual, pero añadiendo la cabecera Authorization: Bearer (el token del equipo). */
+    static JSONObject http(String method, String url, String body, int timeoutMs, String bearer) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
             c.setRequestMethod(method);
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs);
+            if (bearer != null && !bearer.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + bearer);
             if (body != null) {
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
                 c.setDoOutput(true);
@@ -145,5 +151,88 @@ final class Net {
             while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
             return new String(bos.toByteArray(), StandardCharsets.UTF_8);
         }
+    }
+
+    /** ¿Es una dirección de Tailscale (100.64.0.0/10 o *.ts.net)? Ahí la conexión tarda más. */
+    static boolean isTailscale(String url) {
+        try {
+            String host = new URL(url).getHost();
+            if (host == null) return false;
+            if (host.endsWith(".ts.net")) return true;
+            String[] p = host.split("\\.");
+            if (p.length >= 2 && "100".equals(p[0])) {
+                try {
+                    int second = Integer.parseInt(p[1]);
+                    return second >= 64 && second <= 127;
+                } catch (NumberFormatException ignored) {
+                    // no es una IP
+                }
+            }
+        } catch (Exception ignored) {
+            // URL rara: se trata como LAN
+        }
+        return false;
+    }
+
+    /** Prueba las direcciones en orden con GET /api/status (1,5 s en LAN, 4 s por Tailscale).
+     *  Devuelve la primera que responda (cualquier respuesta vale: también servidores viejos sin ese endpoint), o null. */
+    static String probe(List<String> urls, String token) {
+        for (String u : urls) {
+            int timeout = isTailscale(u) ? 4000 : 1500;
+            try {
+                JSONObject o = http("GET", u + "/api/status", null, timeout, token);
+                if (o.optInt("_status") > 0) return u;
+            } catch (Exception ignored) {
+                // sin respuesta: se prueba la siguiente
+            }
+        }
+        return null;
+    }
+
+    /** Envía el paquete mágico Wake-on-LAN (6×0xFF + 16×MAC) a la difusión general y a la de cada red,
+     *  por los puertos 9 y 7. */
+    static void wakeOnLan(List<String> macs) {
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            Set<InetAddress> targets = new LinkedHashSet<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    if (ia.getBroadcast() != null) targets.add(ia.getBroadcast());
+                }
+            }
+            for (String mac : macs) {
+                byte[] packet = magicPacket(mac);
+                if (packet == null) continue;   // MAC mal escrita: se salta
+                for (InetAddress t : targets) {
+                    for (int port : new int[]{9, 7}) {
+                        try {
+                            socket.send(new DatagramPacket(packet, packet.length, t, port));
+                        } catch (Exception ignored) {
+                            // esa interfaz no admite difusión
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // sin red: no se puede enviar nada
+        } finally {
+            if (socket != null) socket.close();
+        }
+    }
+
+    /** 6 bytes a 0xFF seguidos de la MAC repetida 16 veces. */
+    private static byte[] magicPacket(String mac) {
+        String hex = mac.replaceAll("[:\\-\\.\\s]", "");
+        if (hex.length() != 12) return null;
+        byte[] out = new byte[6 + 16 * 6];
+        for (int i = 0; i < 6; i++) out[i] = (byte) 0xFF;
+        for (int i = 0; i < 16; i++)
+            for (int j = 0; j < 6; j++)
+                out[6 + i * 6 + j] = (byte) Integer.parseInt(hex.substring(j * 2, j * 2 + 2), 16);
+        return out;
     }
 }

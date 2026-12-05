@@ -105,7 +105,14 @@ class LlamaManager:
                 self.state, self.error = "error", f"No existe el modelo: {model_path}"
                 return self.status()
 
-            threads = int(threads or self.cfg["llama_threads"] or default_threads())
+            threads = int(threads or self.cfg["llama_threads"] or 0)
+            if not threads:  # automático: núcleos físicos (con hyperthreading, usar todos los hilos va más lento)
+                from . import hardware
+                try:
+                    threads = int((await asyncio.to_thread(hardware.detect)).get("cpu", {}).get("cores") or 0)
+                except Exception:
+                    threads = 0
+                threads = threads or default_threads()
             gpu_layers = int(gpu_layers if gpu_layers is not None else self.cfg["llama_gpu_layers"])
             extra = extra_args if extra_args is not None else self.cfg["llama_extra_args"]
             ctx = int(ctx or self.cfg["llama_ctx"] or 0)
@@ -125,6 +132,14 @@ class LlamaManager:
                 "-np", "1",  # una sola ranura: todo el contexto es para la conversación (con varias se reparte)
                 "--jinja",  # plantillas de chat del modelo + llamadas a herramientas
             ] + shlex.split(extra or "", posix=sys.platform != "win32")
+            # Velocidad con agentes (OpenCode, equipo): reutiliza la caché del prompt entre turnos (las instrucciones
+            # y herramientas se repiten en cada petición) y procesa el prompt en lotes grandes.
+            if "--cache-reuse" not in (extra or ""):
+                cmd += ["--cache-reuse", "256"]
+            if not any(f in (extra or "").split() for f in ("-b", "--batch-size")):
+                cmd += ["-b", "2048"]
+            if not any(f in (extra or "").split() for f in ("-ub", "--ubatch-size")):
+                cmd += ["-ub", "512"]
             mmproj = self.find_mmproj(model_path) if "mmproj" not in Path(model_path).name.lower() else None
             if mmproj and "--mmproj" not in (extra or ""):
                 cmd += ["--mmproj", mmproj]
@@ -169,8 +184,23 @@ class LlamaManager:
                 await asyncio.sleep(0.7)
         self.state, self.error = "error", "Tiempo de espera agotado cargando el modelo."
 
+    @staticmethod
+    def _kill_tree(proc: subprocess.Popen) -> None:
+        """En Windows, terminate() solo cierra el primer proceso: si es un .bat (cmd.exe), el servidor real queda
+        huérfano. taskkill /T cierra también los hijos."""
+        if sys.platform == "win32":
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if proc.poll() is None:
+            proc.kill()
+
     async def _stop_locked(self):
         proc, self.proc = self.proc, None
+        if proc and proc.poll() is None and sys.platform == "win32":
+            await asyncio.to_thread(self._kill_tree, proc)
         if proc and proc.poll() is None:
             proc.terminate()
             try:
@@ -182,7 +212,7 @@ class LlamaManager:
 
     def _kill_sync(self):
         if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+            self._kill_tree(self.proc)
 
     async def unload(self) -> dict:
         async with self._lock:

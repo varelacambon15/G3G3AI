@@ -10,8 +10,8 @@ android {
         applicationId "com.g3g3ai.client"
         minSdk 24
         targetSdk 35
-        versionCode 17
-        versionName "0.45.0"
+        versionCode 18
+        versionName "0.46.0"
     }
 
     buildTypes {

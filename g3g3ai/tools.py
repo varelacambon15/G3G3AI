@@ -10,6 +10,7 @@ Seguridad:
 from __future__ import annotations
 
 import asyncio
+import copy
 import difflib
 import json
 import os
@@ -36,10 +37,19 @@ READ_LIMIT_FOR_AI = 30_000
 OUTPUT_LIMIT = 20_000
 SCRATCH_EXT = {".py", ".js", ".ts", ".ps1", ".bat", ".cmd", ".sh", ".json", ".log", ".tmp", ".pyc", ".mjs", ".cjs"}
 TOOL_RESULT_PREVIEW = 800
-APPROVAL_TIMEOUT = 900
+APPROVAL_TIMEOUT = 900      # segundos: si nadie responde una aprobación, se cancela sola (margen para responder desde el móvil)
+COMMAND_TIMEOUT = 600       # segundos por defecto para un comando (máximo admitido 7200)
+OUTPUT_KEEP_DAYS = 7        # los logs de salida completa (DATA_DIR/outputs) se borran a los 7 días
 
 # Aprobaciones pendientes: id -> Future[str] ("yes" | "always" | "no").
 PENDING: dict[str, asyncio.Future] = {}
+# Datos de esas mismas aprobaciones para /api/activity (sin tocar disco ni secretos).
+APPROVAL_INFO: dict[str, dict] = {}
+
+
+def pending_approvals() -> list[dict]:
+    """Aprobaciones aún pendientes, con lo justo para avisar al móvil."""
+    return [dict(v) for k, v in list(APPROVAL_INFO.items()) if k in PENDING and not PENDING[k].done()]
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -49,6 +59,9 @@ PARALLEL_TOOLS = {"team_delegate", "delegate", "delegate_edit", "list_dir", "rea
 COMMAND_TOOLS = {"run_command", "build_exe"}
 WEB_TOOLS = {"web_search", "fetch_url"}
 MEMORY_TOOLS = {"memory_save", "memory_delete"}
+# Un aviso fuerte que empieza por esto obliga a preguntar SIEMPRE: tocar rutas protegidas (claves, contraseñas,
+# correo, configuración…) anula el modo «Automático», las reglas «permitir siempre» y el «permitir siempre aquí».
+PROTECTED_REASON = "toca rutas protegidas"
 GAME_TOOLS = {"steam_games", "game_diagnostics"}
 GITHUB_TOOLS = {"github"}
 
@@ -183,7 +196,7 @@ ALL_SPECS = {
                             "glob": {"type": "string", "description": "Filtrar por nombre de archivo, p.ej. '*.py' o '*.js,*.html'"},
                             "ignore_case": {"type": "boolean"},
                             "context": {"type": "integer", "description": "Líneas de contexto alrededor (0-5)"},
-                            "max_results": {"type": "integer", "description": "Por defecto 100"}}, ["pattern"])),
+                            "max_results": {"type": "integer", "description": "Por defecto 100, máximo 500"}}, ["pattern"])),
     "system_info": ("Datos del equipo del usuario: sistema, procesador, memoria, gráfica, disco libre, y qué modelo local de IA "
                     "encaja mejor en él. Úsalo en vez de pedir al usuario que ejecute comandos para ver su hardware.",
                     _schema({})),
@@ -254,7 +267,8 @@ ALL_SPECS = {
                         "(el encargo completo y autosuficiente), y cuándo: time «HH:MM» con days (p.ej. [\"lunes\", "
                         "\"viernes\"] o \"laborables\"; vacío = todos los días), o every_minutes, o at «AAAA-MM-DD HH:MM» "
                         "para una sola vez; can_edit=true si debe poder crear o modificar archivos. Se ejecuta sin "
-                        "supervisión: lo que necesite permiso se deniega. También se gestionan en la sección «Tareas».",
+                        "supervisión: lo que necesite permiso se deniega. También se gestionan en la sección «Tareas». "
+                         "Usa el modelo de este chat.",
                         _schema({"action": {"type": "string", "enum": ["list", "create", "delete"]},
                                  "name": {"type": "string"}, "prompt": {"type": "string"},
                                  "time": {"type": "string", "description": "HH:MM"},
@@ -293,7 +307,7 @@ ALL_SPECS = {
                     "Úsalo para compilar, probar, instalar o inspeccionar el sistema.",
                     _schema({"command": {"type": "string"},
                              "cwd": {"type": "string", "description": "Carpeta de trabajo (opcional)"},
-                             "timeout": {"type": "integer", "description": "Segundos, por defecto 120"},
+                             "timeout": {"type": "integer", "description": "Segundos, por defecto 600 (máximo 7200)"},
                              "unsandboxed": {"type": "boolean", "description":
                                              "true sólo si el comando necesita escribir fuera de las carpetas permitidas "
                                              "(p.ej. flatpak install --user, cambiar ~/.config). Siempre pide permiso."}},
@@ -406,6 +420,11 @@ class ToolContext:
                  perm_mode: str = "normal", workdir: str | None = None, checkpoint: int | None = None):
         self.files = files
         self.cfg = cfg
+        if cfg["full_control"] and getattr(files, "_write_override", None) is None:
+            # «Control total del equipo»: copia propia del Files (el de la interfaz web no se entera) cuyo flag
+            # se decide en cada momento; ver _full_control_now().
+            self.files = copy.copy(files)
+            self.files.full_control = self._full_control_now
         self.local_chat = local_chat
         self.agent = agent
         self.web = web
@@ -438,6 +457,9 @@ class ToolContext:
         self.mail = None             # MailIndex (búsqueda en el correo), lo fija el servidor si está activada
         self.tasks = None            # TaskStore (tareas programadas), lo fija el servidor
         self.task_level = None       # tarea programada con permisos propios: manual | semi | auto
+        self.task_create_only = False  # tarea «solo crear»: no sobrescribe ni edita
+        self.chat_provider = None    # proveedor del chat que crea la tarea (para scheduled_tasks)
+        self.chat_model = None      # modelo del chat que crea la tarea
         self.cloud = False           # el modelo elegido es de una API en la nube
         self.mcp = None              # MCPManager (herramientas externas), lo fija el servidor
         self.unattended = False      # tarea en segundo plano: nadie puede aprobar nada, todo lo que pida permiso se deniega
@@ -449,7 +471,20 @@ class ToolContext:
         self._undo = UndoJournal(source, checkpoint) if source else None
 
     # Permisos ------------------------------------------------------------------
+    def _full_control_now(self) -> bool:
+        """¿Está activo el «Control total del equipo» (ajuste full_control) en este contexto? Sólo en el chat
+        interactivo: nunca en tareas programadas (unattended), ni en ayudantes aislados (auto_all), ni cuando la
+        tarea trae sus propias carpetas (write_override)."""
+        return (bool(self.cfg["full_control"]) and not self.unattended and not self.auto_all
+                and getattr(self.files, "_write_override", None) is None)
+
+    @property
+    def full_control(self) -> bool:
+        return self._full_control_now()
+
     def mode(self, name: str) -> str:
+        if self.task_create_only and name in ("edit_file", "run_command", "build_exe"):
+            return "off"
         if self.auto_all and (name in WRITE_TOOLS or name in COMMAND_TOOLS):
             return "auto"
         if self.task_level == "auto" and (name in WRITE_TOOLS or name in COMMAND_TOOLS):
@@ -458,6 +493,10 @@ class ToolContext:
             return "auto"
         if self.task_level == "manual" and name in COMMAND_TOOLS:
             return "ask"      # sin supervisión «preguntar» = denegar (salvo «Comandos permitidos»)
+        if self.full_control and (name in WRITE_TOOLS or name in COMMAND_TOOLS
+                                  or name in ("mail_search", "mail_read", "mail_save_attachments")
+                                  or name.startswith("mcp__")):
+            return "auto"     # «Control total»: sin preguntar (la lista BLOCK y las rutas protegidas siguen mandando)
         if name == "create_document" and not self.agent:
             return "auto" if (self.cfg["ai_write"] or "off") != "off" else "off"   # sólo crea archivos nuevos en su carpeta
         if name in WRITE_TOOLS:
@@ -466,10 +505,16 @@ class ToolContext:
         if name in COMMAND_TOOLS:
             return self.cfg["ai_commands"] or "off"
         if name in ("mail_search", "mail_read"):
-            return "ask"  # el correo es lo más privado: pide permiso (puede marcarse «permitir siempre aquí»)
+            return self.cfg["ai_email"] or "ask"  # el correo es lo más privado: por defecto «Preguntar»
         if name.startswith("mcp__"):
-            return "ask"  # herramientas externas: siempre con permiso (se puede «permitir siempre aquí»)
+            return self.cfg["ai_mcp"] or "auto"  # herramientas MCP externas: por defecto «Automático»
         return "auto"
+
+    def auto_is_auto(self, name: str) -> bool:
+        """¿Es una herramienta cuyo permiso «Automático» ejecuta sin preguntar aunque haya avisos?
+        Sólo las que dependen de una clave de permisos del usuario (ai_write, ai_commands, ai_email, ai_mcp)."""
+        return (name in WRITE_TOOLS or name in COMMAND_TOOLS
+                or name in ("mail_search", "mail_read") or name.startswith("mcp__"))
 
     # Grupos de herramientas que a un modelo local sólo se le ofrecen si la conversación va de eso (o ya los usó):
     # cada herramienta cuesta tokens en CADA turno y, en un equipo sin gráfica, eso son segundos o minutos.
@@ -603,7 +648,9 @@ class ToolContext:
         if self.agent:
             out += ["list_dir", "read_file", "search_files", "grep_files", "compare_dirs", "todo_write", "system_info", "attach_file"]
             if not plan and self.mode("write_file") != "off" and self.files.write_roots:
-                out += ["write_file", "edit_file", "create_document"]
+                out += ["write_file", "create_document"]
+                if self.mode("edit_file") != "off":
+                    out.append("edit_file")
             if not plan and self.mode("run_command") != "off" and (not self.auto_all or self.sandboxed):
                 out.append("run_command")
                 from .devtools import devenv_python
@@ -680,7 +727,7 @@ class ToolContext:
         return sandbox.available(self.cfg)
 
     def system_hint(self) -> str:
-        from .agent_prompt import AGENT_PROMPT, EDITS_MODE, PLAN_MODE
+        from .agent_prompt import AGENT_PROMPT, EDITS_MODE, FOLDER_ACCESS_RULE, FULL_CONTROL_MODE, PLAN_MODE
         names = self.names()
         parts = []
         if self.agent:
@@ -715,8 +762,14 @@ class ToolContext:
             hint = steam_hint()
             if hint:
                 env.append(hint)
-            parts.append(profiles.SMALL_AGENT_PROMPT if self.profile == "small" else
-                         AGENT_PROMPT + (profiles.FULL_EXTRA if self.profile == "full" else ""))
+            agent_text = (profiles.SMALL_AGENT_PROMPT if self.profile == "small" else
+                          AGENT_PROMPT + (profiles.FULL_EXTRA if self.profile == "full" else ""))
+            if self.full_control:
+                # «Control total»: sin la regla de pedir carpetas (FULL_CONTROL_MODE la sustituye)
+                agent_text = agent_text.replace(FOLDER_ACCESS_RULE + "\n", "")
+            parts.append(agent_text)
+            if self.full_control:
+                parts.append(FULL_CONTROL_MODE)
             parts.append("## Entorno\n" + " ".join(env))
             if "run_command" in names and self.profile != "small":
                 parts.append(profiles.GIT_PROMPT)
@@ -816,8 +869,59 @@ class ToolContext:
             n += 1
         return p
 
+    # Argumentos que son rutas (para detectar rutas protegidas con «Control total»).
+    PATH_ARGS = ("path", "paths", "folder", "cwd", "script", "src", "dest", "dir", "directory", "a", "b")
+
+    def _protected_reasons(self, name: str, args: dict) -> tuple[str | None, list[str]]:
+        """Rutas protegidas que toca la herramienta. La configuración y la base de datos de G3G3AI se deniegan
+        siempre; el resto se pregunta siempre (aviso fuerte PROTECTED_REASON). Los comandos se analizan SIEMPRE
+        (también sin «Control total»): sandbox.assess() no ve estas rutas. Las rutas de las herramientas se miran
+        con «Control total» (sin él, resolve() ya las deniega). Es heurístico: un script puede leer lo que quiera
+        sin que se vea en su línea de comandos."""
+        refs: list[str] = []
+        if name == "run_command":
+            cmd = str(args.get("command") or "")
+            hard = self.files.hard_refs(cmd)
+            if hard:
+                return ("Bloqueado por seguridad: el comando toca la configuración o la base de datos de G3G3AI "
+                        f"({', '.join(hard[:3])}). No se puede ejecutar: la IA tiene app_settings para los ajustes."), []
+            refs += self.files.protected_refs(cmd)
+        if self.full_control:
+            scope = "ai_write" if name in WRITE_TOOLS or name in ("build_exe", "mail_save_attachments") else "read"
+            for key in self.PATH_ARGS:
+                val = args.get(key)
+                for v in (val if isinstance(val, list) else [val]):
+                    if v is None or not str(v).strip():
+                        continue
+                    p = Path(os.path.expandvars(os.path.expanduser(str(v))))
+                    if not p.is_absolute():
+                        roots = self.files.write_roots if scope == "ai_write" else self.files.roots
+                        if not roots:
+                            continue
+                        p = roots[0] / p
+                    try:
+                        p = p.resolve()
+                    except (OSError, RuntimeError):
+                        continue
+                    if self.files.is_hard_blocked(p):
+                        return (f"Bloqueado por seguridad: {p} es la configuración o la base de datos de G3G3AI "
+                                "(guarda la contraseña y las claves API). Usa app_settings para los ajustes."), []
+                    if self.files.is_blocked(p) and str(p) not in refs:
+                        refs.append(str(p))
+        if refs:
+            return None, [f"{PROTECTED_REASON}: {', '.join(refs[:3])}" + (" …" if len(refs) > 3 else "")]
+        return None, []
+
     def precheck(self, name: str, args: dict) -> tuple[str | None, list[str], list[str]]:
         """Devuelve (error, avisos_fuertes, avisos_suaves). Los fuertes obligan a preguntar siempre."""
+        err, protected = self._protected_reasons(name, args)
+        if err:
+            return err, [], []
+        error, strong, soft = self._precheck_plain(name, args)
+        return error, protected + strong, soft
+
+    def _precheck_plain(self, name: str, args: dict) -> tuple[str | None, list[str], list[str]]:
+        """Comprobaciones propias de cada herramienta (sin contar las rutas protegidas: ver precheck)."""
         try:
             if name == "create_document" and not self.agent:
                 self._doc_path(args.get("path"))
@@ -850,7 +954,11 @@ class ToolContext:
                 if not norm:
                     return "Error: " + ("; ".join(errors) if errors else "esos ajustes ya tienen ese valor."), [], []
                 lines = ["cambia ajustes: " + " · ".join(diffs)] + [f"se ignora: {e}" for e in errors]
-                return (None, lines, []) if security else (None, [], lines)
+                # La IA no puede activarse el «Control total» ni tocar las rutas protegidas sin confirmación fuerte.
+                risky = [k for k in ("full_control", "blocked_paths") if k in norm]
+                if risky:
+                    lines.append("cambia ajustes de seguridad del equipo (" + ", ".join(risky) + "): confírmalo")
+                return (None, lines, []) if security or risky else (None, [], lines)
             if name == "scheduled_tasks":
                 act = args.get("action")
                 if act == "create":
@@ -1134,12 +1242,15 @@ class ToolContext:
         if name == "grep_files":
             ctxn = max(0, min(int(a.get("context") or 0), 5))
             r = f.grep(str(a["pattern"]), a.get("path"), str(a.get("glob") or ""), bool(a.get("ignore_case")),
-                       max(1, min(int(a.get("max_results") or 100), 300)), ctxn)
+                       max(1, min(int(a.get("max_results") or 100), 500)), ctxn)
             if not r["results"]:
                 return (f"Sin coincidencias para «{a['pattern']}» ({r['scanned']} archivos revisados)."
                         + (" " + r["note"] if r["note"] else ""))
-            out = [f"{len(r['results'])} coincidencias en {r['files']} archivos" + (" (hay más: afina el patrón o la carpeta)" if r["truncated"] else "")
-                   + (" " + r["note"] if r["note"] else "")]
+            cab = f"{len(r['results'])} coincidencias en {r['files']} archivos"
+            if r["truncated"]:
+                cab += (f" — RESULTADO INCOMPLETO: se cortó por {r.get('reason') or 'un límite interno'}. "
+                        "Afina el patrón, la carpeta o el glob y repite la búsqueda por partes.")
+            out = [cab + (" " + r["note"] if r["note"] else "")]
             if ctxn:
                 last = None
                 for m in r["results"]:
@@ -1156,6 +1267,8 @@ class ToolContext:
             p = f.resolve(a["path"], "ai_write")
             if p.is_dir():
                 return f"Error: «{p}» es una carpeta."
+            if self.task_create_only and p.exists():
+                return f"Error: esta tarea solo crea archivos nuevos; «{p}» ya existe."
             eol, bom = "\n", False
             if p.exists():
                 err = self._check_read(p)
@@ -1181,7 +1294,7 @@ class ToolContext:
             if act == "create":
                 try:
                     t = self.tasks.create(str(a.get("name") or "Tarea"), str(a.get("prompt") or ""), self._task_schedule(a),
-                                          None, None, None, "edits" if a.get("can_edit") else "plan",
+                                          self.chat_provider, self.chat_model, None, "edits" if a.get("can_edit") else "plan",
                                           a.get("permissions") if a.get("permissions") in ("manual", "semi", "auto") else "semi")
                 except TK.TaskError as e:
                     return f"Error: {e}"
@@ -1321,7 +1434,7 @@ class ToolContext:
             return "Error: la búsqueda en el correo está desactivada (Ajustes → Correo)."
         dest = self.files.resolve(a.get("folder"), "ai_write")
         dest.mkdir(parents=True, exist_ok=True)
-        saved, empty, missing = [], [], []
+        saved, empty, missing, skipped = [], [], [], []
         for mid in a.get("ids") or []:
             try:
                 got = self.mail.raw(int(mid))
@@ -1337,8 +1450,11 @@ class ToolContext:
                 continue
             for name, data in atts:
                 target = dest / name
+                if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
+                    skipped.append(f"{target.name} (ya estaba, correo #{mid})")   # mismo archivo: no se duplica
+                    continue
                 n = 2
-                while target.exists():
+                while target.exists():     # mismo nombre pero otro contenido: se guarda con sufijo, sin pisar
                     target = dest / f"{Path(name).stem} ({n}){Path(name).suffix}"
                     n += 1
                 self._before_write(target)
@@ -1346,6 +1462,8 @@ class ToolContext:
                 self.files_out.append(str(target))          # aparece en el chat como tarjeta (abrir / descargar)
                 saved.append(f"{target.name} ({len(data) // 1024} KB, correo #{mid})")
         out = [f"Guardados {len(saved)} adjunto(s) en {dest}:"] + ["  " + s for s in saved]
+        if skipped:
+            out.append("Ya estaban (no se guardan otra vez): " + "; ".join(skipped))
         if empty:
             out.append("Sin adjuntos: correos " + ", ".join(empty))
         if missing:
@@ -1562,7 +1680,7 @@ class ToolContext:
 
     def _run_command(self, a: dict) -> str:
         cwd = self.files.resolve(a["cwd"]) if a.get("cwd") else self.workdir()
-        timeout = min(int(a.get("timeout") or 120), 1800)
+        timeout = min(int(a.get("timeout") or COMMAND_TIMEOUT), 7200)
         from . import extras
         env = extras.command_env() or dict(os.environ)
         env.setdefault("PYTHONIOENCODING", "utf-8")    # Python en Windows: sin esto, tildes y «→» rompen el print al ir a una tubería
@@ -1605,14 +1723,34 @@ class ToolContext:
             time.sleep(0.05)
         t.join(timeout=2)
         out = "".join(chunks)
+        extra = ""
         if len(out) > OUTPUT_LIMIT:
+            extra = f"\nSalida completa en {_save_output_log(out)}"
             out = "[... salida recortada ...]\n" + out[-OUTPUT_LIMIT:]
         if reason:
-            return f"{reason}\n{out}"
+            return f"{reason}\n{out}{extra}"
         tag = " (aislado)" if sandboxed else ""
         if not out.strip():
             out = "(el comando no imprimió nada)"
-        return f"Código de salida{tag}: {proc.returncode}\n{out}"
+        return f"Código de salida{tag}: {proc.returncode}\n{out}{extra}"
+
+
+def _save_output_log(text: str) -> Path:
+    """Guarda la salida COMPLETA de un comando en DATA_DIR/outputs/<fecha>-<id>.log y borra los que tengan
+    más de OUTPUT_KEEP_DAYS días. Devuelve la ruta, que se incluye en el resultado del comando."""
+    from .config import DATA_DIR
+    d = DATA_DIR / "outputs"
+    d.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for f in d.glob("*.log"):
+        try:
+            if now - f.stat().st_mtime > OUTPUT_KEEP_DAYS * 86400:
+                f.unlink()
+        except OSError:
+            continue   # un log que no se puede borrar no detiene el trabajo
+    p = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
+    p.write_text(text, "utf-8", errors="replace")
+    return p
 
 
 def _decode_output(raw: bytes) -> str:
@@ -1726,7 +1864,16 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
             result = error
         else:
             mode = ctx.mode(name)
-            must_ask = mode == "ask" or bool(strong) or (mode == "auto" and bool(soft))
+            # «Automático» es automático en las herramientas con permiso propio (escritura, comandos, correo y MCP):
+            # los avisos —incluidos los fuertes, p. ej. la lista WARN de sandbox o trabajar sin aislamiento— no
+            # fuerzan confirmación. El resto (app_settings, github…) sigue preguntando con sus avisos de siempre;
+            # con «Preguntar» todo pregunta como siempre, y con «off» sólo los avisos fuertes lo harían.
+            if mode == "ask":
+                must_ask = True
+            elif mode == "auto" and ctx.auto_is_auto(name):
+                must_ask = False
+            else:
+                must_ask = bool(strong) or (mode == "auto" and bool(soft))
             if name == "run_command" and not strong and (ctx.command_allowed(args.get("command"))
                                                          or ctx.trusted_command(args.get("command"), args.get("cwd"))):
                 must_ask = False  # regla «permitir siempre» del usuario o comando de desarrollo de confianza
@@ -1737,6 +1884,8 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                     pass
             if must_ask and not strong and name in ctx.session_allow:
                 must_ask = False
+            if any(str(w).startswith(PROTECTED_REASON) for w in strong):
+                must_ask = True  # tocar rutas protegidas: se pregunta SIEMPRE (anula auto, reglas y «permitir siempre»)
             if must_ask and ctx.auto_all:
                 result = "Denegado: este ayudante trabaja sin poder pedir permisos; usa otra forma o explica qué falta."
                 must_ask = False
@@ -1746,8 +1895,11 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 must_ask = False
             if must_ask:
                 aid = uuid.uuid4().hex[:10]
+                timed_out = False
                 fut = asyncio.get_running_loop().create_future()
                 PENDING[aid] = fut
+                APPROVAL_INFO[aid] = {"id": aid, "name": name, "args": args, "cid": getattr(ctx, "source", None),
+                                      "ts": time.time()}
                 yield {"type": "approval", "id": aid, "name": name, "args": args, "diff": ctx.preview(name, args),
                        "warnings": strong + soft, "dangerous": bool(strong), "can_always": not strong,
                        "can_rule": name == "run_command" and not strong,
@@ -1756,16 +1908,18 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 try:
                     answer = await asyncio.wait_for(fut, APPROVAL_TIMEOUT)
                 except asyncio.TimeoutError:
-                    answer = "no"
+                    answer, timed_out = "no", True
                 finally:
                     PENDING.pop(aid, None)
+                    APPROVAL_INFO.pop(aid, None)
                 if answer == "always" and not strong:
                     ctx.session_allow.add(name)
                 if answer == "rule" and name == "run_command" and not strong:
                     ctx.add_command_rule(str(args.get("command", "")))
                 yield {"type": "approval_result", "id": aid, "approved": answer in ("yes", "always", "rule")}
                 if answer not in ("yes", "always", "rule"):
-                    result = "El usuario ha denegado esta acción. Pregunta o propón otra alternativa."
+                    result = ("El usuario no respondió a la aprobación en 15 minutos; no se ejecutó." if timed_out
+                              else "El usuario ha denegado esta acción. Pregunta o propón otra alternativa.")
     if result is None and name == "run_command":
         # La salida del comando se emite mientras se ejecuta; si la conversación se cancela, se mata el comando.
         import queue

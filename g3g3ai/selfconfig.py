@@ -38,6 +38,7 @@ SETTINGS: dict[str, tuple[str, bool]] = {
     "write_roots": ("Carpetas que la IA puede modificar (lista)", True),
     "file_roots": ("Carpetas que la IA y la interfaz pueden ver (lista)", True),
     "blocked_paths": ("Rutas protegidas que nadie puede ver (lista)", True),
+    "full_control": ("Control total del equipo: archivos en cualquier carpeta y cualquier comando sin preguntar (sí/no)", True),
     "command_sandbox": ("Aislamiento de comandos en Linux: auto | off", True),
     "mail_enabled": ("La IA puede buscar en el correo (sí/no)", True),
     "mail_paths": ("Rutas extra de correo (lista)", True),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -10,21 +11,26 @@ import platform
 import re
 import socket
 import sys
+import tempfile
 import time
+import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .config import MASK, DATA_DIR, Config
 from .db import DB
 from .files import FileAccessError, Files
 from .hub import Hub
+from .logsetup import install_asyncio_exception_handler, setup_logging
 from .memory import Memory, MemoryRejected
 from .llama import LlamaManager, default_threads, find_llama_server
 from . import router, sandbox
@@ -33,7 +39,7 @@ from .mail import MailIndex, thunderbird_profiles, mail_sources
 from .mcp import MCPManager
 from .tasks import Scheduler, TaskError, TaskStore, next_run
 from .profiles import profile_for
-from .undo import UndoJournal
+from .undo import UndoJournal, prune_undo
 from .engine import EngineInstaller
 from . import documents as D
 from . import devtools, extras, hardware, images, ollama, projects, web
@@ -41,7 +47,9 @@ from .context import HistoryBuilder
 from .sync import INTERVAL as SYNC_INTERVAL, Sync, SyncError, new_key as new_sync_key
 from . import providers as providers_mod
 from .providers import ProviderError, chat_stream, complete, complete_messages, list_models
-from .tools import ToolContext, resolve_approval, tool_events
+from .tools import ToolContext, pending_approvals, resolve_approval, tool_events
+
+log = logging.getLogger("g3g3ai.server")
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "g3g3ai_token"
@@ -81,6 +89,40 @@ def lan_addresses() -> list[str]:
     except OSError:
         pass
     return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def tailscale_addresses() -> list[str]:
+    """IPs de Tailscale (100.64.0.0/10), sin depender de paquetes ni de consultar la red."""
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("100.100.100.100", 1))     # la ruta de Tailscale, si existe, elige esta IP de origen
+        ip = s.getsockname()[0]
+        s.close()
+        if ip.startswith("100.") and 64 <= int(ip.split(".")[1]) <= 127:
+            ips.add(ip)
+    except (OSError, ValueError, IndexError):
+        pass
+    for ip in lan_addresses():
+        if ip.startswith("100."):
+            try:
+                if 64 <= int(ip.split(".")[1]) <= 127:
+                    ips.add(ip)
+            except (ValueError, IndexError):
+                pass
+    return sorted(ips)
+
+
+def net_info(port: int) -> dict:
+    """Datos para conectarse desde fuera y para el Wake-on-LAN; nunca secretos."""
+    macs = []
+    try:
+        node = uuid.getnode()
+        if not (node >> 40) & 1:              # si el bit de multicast está puesto es un valor aleatorio
+            macs = [":".join(f"{(node >> bit) & 0xff:02X}" for bit in (40, 32, 24, 16, 8, 0))]
+    except Exception:  # noqa: BLE001
+        pass
+    return {"lan": lan_addresses(), "tailscale": tailscale_addresses(), "macs": macs, "port": port}
 
 
 async def with_keepalive(agen, every: float = 15.0):
@@ -130,6 +172,21 @@ APP_FEATURES = (
     "bases de datos…) o remotos por URL, y plugins compatibles con los de Claude Code (habilidades, comandos /, "
     "conectores) instalables desde un repositorio de GitHub.\n"
     "- Chats y Code son apartados separados, cada uno con su lista; las conversaciones se pueden fijar arriba y marcar como favoritas (☆).")
+# Versión corta para modelos locales con contexto pequeño: la lista completa son ~600 tokens, casi una cuarta parte
+# de un contexto de 4096, y bastan para que el modelo resuma la conversación antes de tener nada que resumir.
+APP_FEATURES_SHORT = (
+    "## Qué ofrece G3G3AI (contesta con esto si te preguntan; nunca digas que una función de la lista no existe)\n"
+    "- Tareas programadas («Tareas»; también con scheduled_tasks), permisos Manual/Semi-auto/Auto en el chat, "
+    "proyectos, Code, Equipo de IAs (suggest_team), conectores MCP y plugins.\n"
+    "- Archivos: attach_file para adjuntar los que ya existen, create_document para Word/Excel/PowerPoint/PDF. "
+    "Los PDF escaneados y las imágenes se leen con OCR en el equipo.\n"
+    "- Exportar conversaciones (Markdown/Word/PDF), dictado por voz, Ctrl+K, copia cifrada en OneDrive/Google Drive.")
+
+
+def features_for(cpid: str, n_ctx: int = 0) -> str:
+    """Lista de funciones del prompt de sistema. En un modelo local con poco contexto se usa la corta: la completa
+    son ~600 tokens, y con 4096 de contexto eso es una cuarta parte antes de escribir nada."""
+    return APP_FEATURES_SHORT if (cpid == LOCAL_PROVIDER and 0 < int(n_ctx) < 8192) else APP_FEATURES
 NO_AGENT_NOTE = (
     "## Herramientas del equipo desactivadas\n"
     "El modo Agente está desactivado en este chat: no puedes leer archivos, ejecutar comandos ni ver el hardware del "
@@ -141,7 +198,9 @@ NO_AGENT_NOTE = (
 
 def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastAPI:
     cfg = cfg or Config()
-    db = DB((data_dir or DATA_DIR) / "g3g3ai.db")
+    data_dir = data_dir or DATA_DIR
+    setup_logging(data_dir)
+    db = DB(data_dir / "g3g3ai.db")
     files = Files(cfg)
     hub = Hub(cfg)
     llama = LlamaManager(cfg)
@@ -158,6 +217,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     mail_index = MailIndex(cfg)
     session_allow: dict[str, set] = {}  # conversación -> herramientas permitidas «siempre»
     session_state: dict[str, dict] = {}  # conversación -> {"read": archivos leídos, "todos": plan de la tarea}
+    # Generaciones en curso: viven aunque el cliente se desconecte, para poder reengancharse después.
+    # Cada entrada: {seq, events, done, task, started, finished, changed, title, text}.
+    RUNS: dict[str, dict] = {}
+    ACTIVITY: deque = deque(maxlen=1000)   # avisos recientes (done/error) para /api/activity
+    RUN_TTL = 600                          # los runs terminados se conservan 10 minutos
 
     def state_for(cid: str, conv: dict | None = None) -> dict:
         if cid not in session_state:
@@ -169,8 +233,48 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             session_state[cid] = {"read": {}, "todos": todos}
         return session_state[cid]
 
+    def prune_runs() -> None:
+        """Sólo se conservan durante 10 minutos las ejecuciones ya terminadas."""
+        now = time.time()
+        for cid, run in list(RUNS.items()):
+            if run["done"] and now - run["finished"] > RUN_TTL:
+                RUNS.pop(cid, None)
+
+    def activity_add(kind: str, cid: str, title: str, text: str, approval_id: str | None = None) -> None:
+        ACTIVITY.append({"type": kind, "cid": cid, "title": (title or "Conversación")[:120],
+                         "text": " ".join((text or "").split())[:140], "ts": int(time.time() * 1000),
+                         "approval_id": approval_id})
+
+    async def run_stream(cid: str, after: int):
+        """Reenvía los eventos posteriores a `after` y sigue en vivo hasta el done."""
+        run = RUNS.get(cid)
+        if run is None:
+            return
+        last_ping = time.time()
+        try:
+            while True:
+                events = list(run["events"])
+                for seq, ev in events:
+                    if seq > after:
+                        yield f"id: {seq}\n" + (ev if isinstance(ev, str) else sse(ev))
+                        after = seq
+                # Se compara con run["seq"] (no con la última instantánea): el productor puede añadir el texto final
+                # y marcar done entre la copia y esta comprobación, y así no se perdería el último tramo.
+                if run["done"] and (run["seq"] == 0 or after >= run["seq"]):
+                    break
+                if time.time() - last_ping >= 15:
+                    yield ": ping\n\n"
+                    last_ping = time.time()
+                await asyncio.sleep(0.05)           # sondeo corto: nunca se pierde un aviso del productor
+        except (asyncio.CancelledError, GeneratorExit):
+            pass                                    # desconectar al cliente NO cancela la generación
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        try:  # errores en tareas de asyncio que nadie espera (útil cuando uvicorn crea el bucle después)
+            install_asyncio_exception_handler()
+        except RuntimeError:
+            pass
         last = cfg["last_model"]
         if cfg["autoload_last_model"] and last and Path(last).is_file():
             await llama.load(last)
@@ -266,6 +370,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             return f"No se ejecutó: el proveedor «{pid}» no está disponible o no tiene clave.", None
         body = {"message": task["prompt"], "provider": pid, "model": model, "use_tools": True, "use_web": True,
                 "mode": task["mode"], "unattended": True, "task_level": task.get("level"),
+                "task_scope": {"write_roots": task["write_roots"] or None,
+                               "create_only": bool(task["create_only"])},
                 "system": (cfg["default_system_prompt"] or "") + "\n\nTrabajas en SEGUNDO PLANO, sin supervisión: nadie puede "
                           "aprobar acciones. Si algo se deniega, sigue sin ello. Termina con un informe breve de lo que hiciste y encontraste."}
         if task.get("workdir"):
@@ -289,17 +395,67 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             return f"Falló: {error}", cid
         return ("Terminada: " + " ".join(text.split())[:240]) if text.strip() else "Terminada (sin texto).", cid
 
-    scheduler = Scheduler(task_store, run_task)
+    def _prune_undo_files() -> None:
+        """Limpieza diaria de DATA_DIR/undo (se ejecuta en un hilo aparte desde el planificador)."""
+        try:
+            res = prune_undo(int(cfg["undo_max_mb"] or 0), int(cfg["undo_max_days"] or 0))
+        except Exception:  # noqa: BLE001  (la limpieza nunca debe tumbar el servidor)
+            log.exception("Falló la limpieza de las copias de deshacer")
+            return
+        if res["folders"]:
+            log.info("Limpieza de «deshacer»: %d carpetas, %.1f MB liberados",
+                     res["folders"], res["bytes"] / (1024 * 1024))
+
+    scheduler = Scheduler(task_store, run_task, daily=_prune_undo_files)
 
     app = FastAPI(title="G3G3AI", version=__version__, lifespan=lifespan)
     app.state.mcp = mcp_mgr
     app.state.cfg, app.state.db, app.state.llama, app.state.hub = cfg, db, llama, hub
     app.state.task_store = task_store
 
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException):
+        """Errores HTTP de la API en español; los mensajes propios y la interfaz web se dejan como estaban."""
+        detail = exc.detail
+        if isinstance(detail, str) and (request.url.path == "/api" or request.url.path.startswith("/api/")):
+            detail = {"Not Found": "No encontrado", "Method Not Allowed": "Método no permitido"}.get(detail, detail)
+        return JSONResponse({"detail": detail}, status_code=exc.status_code, headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(Exception)
+    async def unhandled_error(request: Request, exc: Exception):
+        # Sólo método y ruta: nunca cuerpos, cabeceras, tokens ni contraseñas.
+        log.exception("Error no controlado en %s %s", request.method, request.url.path)
+        return PlainTextResponse("Internal Server Error", status_code=500)
+
     # --- Autenticación --------------------------------------------------------------
+    SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+    def local_host(request: Request) -> bool:
+        """¿El Host es local? Sin esto, un sitio web puede apuntar su dominio a 127.0.0.1 (DNS rebinding) y entrar
+        sin contraseña, y un túnel o proxy inverso (donde todo llega desde 127.0.0.1) se saltaría la contraseña.
+        `request.url.hostname` ya trae el host en minúsculas y sin puerto."""
+        return (request.url.hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
+
+    def cross_site(request: Request) -> bool:
+        """¿La petición la manda una web ajena abierta en el navegador? (CSRF: cualquier página puede hacer un
+        POST a localhost). El navegador añade Origin cuando la petición cambia algo; si no cuadra con el Host,
+        viene de otro sitio. Sec-Fetch-Site lo confirma, y sirve para las peticiones simples (multipart)."""
+        if request.method in SAFE_METHODS:
+            return False
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin:
+            if origin == "null":  # iframe en sandbox o file://
+                return True
+            # Host propio: el de la petición, o el que puso un proxy inverso delante (X-Forwarded-Host).
+            host = (request.headers.get("host") or "").strip().lower()
+            fwd = (request.headers.get("x-forwarded-host") or "").strip().lower()
+            ohost = origin.split("://", 1)[-1].split("/", 1)[0]
+            return ohost not in {h for h in (host, fwd, host.split(":")[0], fwd.split(":")[0]) if h}
+        return (request.headers.get("sec-fetch-site") or "").strip().lower() in ("cross-site", "same-site")
+
     def authorized(request: Request) -> bool:
         client = request.client.host if request.client else ""
-        if cfg["localhost_without_token"] and client in ("127.0.0.1", "::1"):
+        if cfg["localhost_without_token"] and client in ("127.0.0.1", "::1") and local_host(request):
             return True
         token = request.cookies.get(COOKIE) or request.query_params.get("token") or ""
         auth = request.headers.get("authorization", "")
@@ -310,6 +466,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     @app.middleware("http")
     async def auth_mw(request: Request, call_next):
         path = request.url.path
+        if (path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp") and cross_site(request):
+            return JSONResponse({"detail": "Petición de otro sitio web: bloqueada"}, status_code=403)
         if ((path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp")
                 and path not in ("/api/login", "/api/sync/exchange", "/api/pair", "/api/discover")):  # sincronización cifrada; emparejar y descubrir sin contraseña
             if not authorized(request):
@@ -343,8 +501,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         ips = lan_addresses()
         port = cfg["port"]
         link = pairing.pair_link(ips, port, code)
+        urls = [f"http://{ip}:{port}" for ip in ips + tailscale_addresses()]   # primero la LAN, luego Tailscale
         return {"code": code, "expires": expires, "link": link, "name": device_name(), "port": port,
-                "urls": [f"http://{ip}:{port}" for ip in ips],
+                "urls": urls,
                 "qr": qrlib.svg(link, dark="#1f1e1d", light="#ffffff") if link else None}
 
     @app.post("/api/pair")
@@ -366,7 +525,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             return HTMLResponse(pairing.PAGE.split("<a class=\"btn p\"")[0].replace("__NAME__", _html.escape(device_name()))
                                 + "<p>Este código ya no vale. Genera uno nuevo en el PC: <b>Ajustes → Acceso → Conectar el móvil</b>.</p>"
                                 "</main></body></html>", status_code=410)
-        urls = [f"http://{ip}:{cfg['port']}" for ip in lan_addresses()]
+        urls = [f"http://{ip}:{cfg['port']}" for ip in lan_addresses() + tailscale_addresses()]
         page = (pairing.PAGE.replace("__NAME__", _html.escape(device_name()))
                 .replace("__INTENT__", _html.escape(pairing.app_intent(urls, code, device_name()), quote=True))
                 .replace("__CODE__", code))
@@ -390,10 +549,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     # --- Estado / ajustes -------------------------------------------------------------
     @app.get("/api/status")
     async def status(request: Request):
-        is_local = request.client and request.client.host in ("127.0.0.1", "::1")
+        # «local» de verdad: desde el propio equipo Y pedido con un Host local (un túnel llega como 127.0.0.1).
+        is_local = bool(request.client and request.client.host in ("127.0.0.1", "::1") and local_host(request))
         port = cfg["port"]
         return {
             "version": __version__,
+            "db_ok": db.ok,
             "extras": extras.summary(),
             "ocr": ocr_ok(),
             "llama": llama.status(),
@@ -402,6 +563,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             "default_threads": default_threads(),
             "hostname": socket.gethostname(),
             "urls": [f"http://{ip}:{port}" for ip in lan_addresses()],
+            "net": net_info(port),   # LAN, Tailscale y MAC para conectarse desde fuera / despertar el PC
             # El token completo sólo se muestra en el propio dispositivo.
             "token": cfg["token"] if is_local else None,
             "disk_free": shutil.disk_usage(hub.models_dir).free,
@@ -417,7 +579,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
 
     @app.post("/api/shutdown")
     async def shutdown(request: Request):
-        if not (request.client and request.client.host in ("127.0.0.1", "::1")):
+        if not (request.client and request.client.host in ("127.0.0.1", "::1") and local_host(request)):
             raise HTTPException(403, "Sólo se puede apagar desde el propio equipo")
         stop = getattr(app.state, "request_exit", None)
         if not stop:
@@ -561,22 +723,27 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         return list(dict.fromkeys(out))
 
     # --- Conversaciones ------------------------------------------------------------
+    def with_running(c: dict) -> dict:
+        run = RUNS.get(c["id"])
+        c["running"] = bool(run and not run["done"])
+        return c
+
     @app.get("/api/conversations")
     async def conversations():
-        return db.list_conversations()
+        return [with_running(c) for c in db.list_conversations()]
 
     @app.post("/api/conversations")
     async def new_conversation(body: dict | None = None):
         body = body or {}
-        return db.create_conversation(provider=body.get("provider"), model=body.get("model"),
-                                      system=body.get("system"))
+        return with_running(db.create_conversation(provider=body.get("provider"), model=body.get("model"),
+                                                   system=body.get("system")))
 
     @app.get("/api/conversations/{cid}")
     async def get_conversation(cid: str):
         c = db.get_conversation(cid)
         if not c:
             raise HTTPException(404, "No existe")
-        return c
+        return with_running(c)
 
     # --- Proyectos ----------------------------------------------------------------------
     def _check_files(paths) -> list[str]:
@@ -717,7 +884,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         try:
             return task_store.create(str(body.get("name", "")), str(body.get("prompt", "")), body.get("schedule"),
                                      body.get("provider"), body.get("model"), body.get("workdir"), body.get("mode", "plan"),
-                                     body.get("level"))
+                                     body.get("level"), body.get("write_roots"), bool(body.get("create_only", False)))
         except TaskError as e:
             raise HTTPException(400, str(e))
 
@@ -725,7 +892,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     async def tasks_update(tid: str, body: dict):
         try:
             t = task_store.update(tid, **{k: v for k, v in body.items() if k in
-                                          ("name", "prompt", "schedule", "provider", "model", "workdir", "mode", "enabled", "level")})
+                                          ("name", "prompt", "schedule", "provider", "model", "workdir", "mode", "enabled", "level",
+                                           "write_roots", "create_only")})
         except TaskError as e:
             raise HTTPException(400, str(e))
         if not t:
@@ -944,7 +1112,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         related = {"local": ["llama_ctx", "llama_gpu_layers", "llama_threads", "autoload_last_model"],
                    "web": ["web_provider"], "folders": ["write_roots", "file_roots"],
                    "commands": ["commands_trusted", "ai_commands", "command_allow"], "mail": ["mail_enabled", "mail_paths"],
-                   "disk": [], "providers": []}
+                   "disk": [], "providers": [], "router": ["router_mode", "router_fast", "router_strong"]}
 
         def add(cid, title, status, detail, fix="", action=None, order=0):
             checks.append({"id": cid, "title": title, "status": status, "detail": detail, "fix": fix, "action": action,
@@ -1043,13 +1211,48 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                     return r.json()["result"]["serverInfo"]["name"]
             r = await timed(probe(), 15)
             cmd = f"claude mcp add --transport http g3g3ai http://127.0.0.1:{cfg['port']}/mcp"
+            auth_note = ""
+            if not cfg["localhost_without_token"]:
+                # Sin acceso local sin contraseña, /mcp exige la misma contraseña que el resto de la API.
+                cmd += ' --header "Authorization: Bearer TU_CONTRASEÑA"'
+                auth_note = " Sustituye TU_CONTRASEÑA por la de Ajustes → Acceso."
             if isinstance(r, Exception):
                 add("claude", "Conexión con Claude Code", "error", "El servidor MCP no responde: " + why(r), order=8)
             else:
                 add("claude", "Conexión con Claude Code", "ok", "Listo para usarse como subagente.",
-                    "Si aún no lo has hecho, ejecuta una vez: " + cmd, "copy:" + cmd, 8)
+                    "Si aún no lo has hecho, ejecuta una vez: " + cmd + auth_note, "copy:" + cmd, 8)
 
         await asyncio.gather(local_check(), providers_check(), web_check(), mcp_check(), claude_check())
+
+        # --- Modo Auto: las dos rutas (rápida y potente) tienen que poder usarse
+        if cfg["router_mode"] != "off":
+            problems = []
+            for label, choice in (("rápida", cfg["router_fast"]), ("potente", cfg["router_strong"])):
+                rpid, _, rmodel = str(choice or "").partition("::")
+                if provider_available(rpid):
+                    continue
+                if rpid == LOCAL_PROVIDER:
+                    if not find_llama_server(cfg["llama_server_path"]):
+                        motivo = "no hay motor de modelos locales instalado"
+                    elif not llama.ready:
+                        motivo = "no hay ningún modelo local cargado"
+                    else:
+                        motivo = "el modelo local no está disponible"
+                else:
+                    p = cfg.provider(rpid)
+                    if not p:
+                        motivo = f"el proveedor «{rpid}» no existe"
+                    elif not p.get("enabled"):
+                        motivo = f"el proveedor «{p.get('name') or rpid}» está desactivado"
+                    elif not (p.get("api_key") or str(p.get("base_url", "")).startswith("http://")):
+                        motivo = f"el proveedor «{p.get('name') or rpid}» no tiene clave API"
+                    else:
+                        motivo = f"el proveedor «{p.get('name') or rpid}» no está disponible"
+                problems.append(f"la ruta {label} ({rmodel or rpid}) {motivo}")
+            if problems:
+                add("router", "Modo Auto", "warn", "No puede completarse: " + "; ".join(problems) + ".",
+                    "Elige un modelo disponible para cada ruta en Ajustes → General → opciones avanzadas → «Modo Auto».",
+                    "general", 2)
 
         # --- Carpetas y permisos (sin red)
         missing_w = [str(p) for p in cfg["write_roots"] or [] if not Path(os.path.expanduser(str(p))).is_dir()]
@@ -1302,12 +1505,39 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         since = time.time() - days * 86400 if days else None
         return await asyncio.to_thread(costs.summary, db, cfg, since)
 
+    # Base del prompt de sistema de una conversación (sin la parte que depende del modelo). La usan el chat y el
+    # medidor de contexto: si no fuera la misma, el indicador diría menos de lo que de verdad se envía.
+    def compose_system(conv: dict, cpid: str, ctx=None, mem_text: str = "", proj_text: str = "",
+                       skills_text: str = "", model: str = "") -> str:
+        base = conv.get("system") if conv.get("system") is not None else cfg["default_system_prompt"]
+        no_agent = "" if (ctx and ctx.agent) else NO_AGENT_NOTE
+        features = features_for(cpid, int((llama.params or {}).get("ctx") or cfg["llama_ctx"] or 0))
+        # El modelo debe saber cuál es: si no, responde que no puede consultarlo.
+        if cpid == LOCAL_PROVIDER:
+            name = llama.status().get("model") or ("" if model == "local" else model)
+        else:
+            name = model
+        name = name or ""
+        if cpid == LOCAL_PROVIDER:
+            provider_name = "Local (llama.cpp)"
+        else:
+            provider_name = (cfg.provider(cpid) or {}).get("name") or cpid
+        model_line = f"Modelo en uso: {name} ({provider_name})." if name else ""
+        return "\n\n".join(x for x in (base, model_line, ARTIFACT_NOTE, features, proj_text, mem_text, skills_text,
+                                        ctx.system_hint() if ctx else "", no_agent) if x)
+
     @app.get("/api/conversations/{cid}/context")
-    async def conversation_context(cid: str, provider: str = LOCAL_PROVIDER):
+    async def conversation_context(cid: str, provider: str = LOCAL_PROVIDER, model: str = "", agent: bool = False):
         conv = db.get_conversation(cid)
         if not conv:
             raise HTTPException(404, "Conversación no encontrada")
-        return builder.usage(conv, provider, int(cfg["max_tokens"] or 2048))
+        ctx = ToolContext(files, cfg, None, agent=True, perm_mode="plan") if agent else None
+        if ctx is not None:
+            ctx.profile = profile_for(provider, model or ((llama.status()["model"] or "") if provider == LOCAL_PROVIDER else ""),
+                                      provider == LOCAL_PROVIDER, cfg["agent_profile"] or "auto")
+            ctx.compact_specs = provider == LOCAL_PROVIDER
+        system = compose_system(conv, provider, ctx=ctx, model=model)
+        return builder.usage(conv, provider, int(cfg["max_tokens"] or 2048), system)
 
     @app.post("/api/conversations/{cid}/compact")
     async def conversation_compact(cid: str, body: dict):
@@ -1316,14 +1546,15 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         if not conv:
             raise HTTPException(404, "Conversación no encontrada")
         pid, model = body.get("provider") or LOCAL_PROVIDER, body.get("model") or "local"
-        before = builder.usage(conv, pid, int(cfg["max_tokens"] or 2048))["used"]
+        system = compose_system(conv, pid, model=model)
+        before = builder.usage(conv, pid, int(cfg["max_tokens"] or 2048), system)["used"]
         try:
-            async for _ in builder.build(conv, pid, model, "", int(cfg["max_tokens"] or 2048), force=True):
+            async for _ in builder.build(conv, pid, model, system, int(cfg["max_tokens"] or 2048), force=True):
                 pass
         except (ProviderError, httpx.HTTPError, RuntimeError) as e:
             raise HTTPException(502, f"No se pudo resumir: {e}")
         conv = db.get_conversation(cid)
-        return {"before": before, **builder.usage(conv, pid, int(cfg["max_tokens"] or 2048))}
+        return {"before": before, **builder.usage(conv, pid, int(cfg["max_tokens"] or 2048), system)}
 
     @app.get("/api/conversations/{cid}/checkpoints")
     async def conversation_checkpoints(cid: str):
@@ -1516,8 +1747,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         conv = db.get_conversation(cid)
 
         unattended = bool(body.get("unattended"))
+        scope = body.get("task_scope") or {}
+        has_scope = isinstance(scope, dict) and ("write_roots" in scope or "create_only" in scope)
+        run_files = Files(cfg, write_override=scope.get("write_roots")) if has_scope else files
         project = db.get_project(conv["project_id"]) if conv.get("project_id") else None
-        base_system = conv.get("system") if conv.get("system") is not None else cfg["default_system_prompt"]
         opts = {"temperature": body.get("temperature", cfg["temperature"]),
                 "max_tokens": body.get("max_tokens", cfg["max_tokens"])}
 
@@ -1532,11 +1765,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         def make_ctx(chosen_pid: str, chosen_model: str = ""):
             mem = memory if (memory_for(chosen_pid) and cfg["memory_auto"]) else None
             img = image_gen if cfg["image_provider"] else None
-            docs = (cfg["ai_write"] or "off") != "off" and bool(files.write_roots)   # crear Word/Excel/PDF siempre
+            docs = (cfg["ai_write"] or "off") != "off" and bool(run_files.write_roots)   # crear Word/Excel/PDF siempre
             if not (agent or use_web or mem or img or docs or not unattended):
                 return None
             delegate = local_complete if (agent and chosen_pid != LOCAL_PROVIDER and llama.ready) else None
-            tc = ToolContext(files, cfg, delegate, agent=agent, web=use_web,
+            tc = ToolContext(run_files, cfg, delegate, agent=agent, web=use_web,
                              session_allow=session_allow.setdefault(cid, set()), memory=mem, source=cid,
                              image_gen=img, state=state_for(cid, conv), perm_mode=perm_mode,
                              workdir=conv.get("workdir") or None, checkpoint=turn_mid or last_user_id)
@@ -1551,6 +1784,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             tc.focus = " ".join(recent + [text or ""])[-4000:]
             tc.unattended = unattended
             tc.task_level = body.get("task_level") if unattended else None
+            tc.task_create_only = bool(scope.get("create_only")) if (unattended and isinstance(scope, dict)) else False
+            tc.chat_provider = chosen_pid
+            tc.chat_model = chosen_model
             tc.profile = profile_for(chosen_pid, (llama.status()["model"] or "") if chosen_pid == LOCAL_PROVIDER else chosen_model,
                                      chosen_pid == LOCAL_PROVIDER,
                                      cfg["agent_profile"] or "auto")
@@ -1654,6 +1890,38 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
             finish = None
             used_in = used_out = 0
             billed: dict = {}
+            # Guardado incremental: el texto parcial se guarda en la conversación cada ~3 s para que, si el móvil
+            # se queda sin red, al recargar no aparezca una respuesta vacía. Al terminar se limpia la marca.
+            mid_partial = turn_mid or last_user_id
+            last_save = time.time()
+
+            def partial_meta() -> dict:
+                # Se relee la meta actual: el constructor del historial puede añadir descripciones de imágenes.
+                c = db.get_conversation(cid) or {}
+                return dict(next((m.get("meta") or {} for m in (c.get("messages") or [])
+                                  if m["id"] == mid_partial), {}))
+
+            def mark_partial(text: str | None) -> None:
+                if mid_partial is None:
+                    return
+                meta = partial_meta()
+                if text is None:
+                    meta.pop("streaming", None)
+                else:
+                    meta["streaming"] = {"text": text[:20000], "ts": time.time()}
+                try:
+                    db.update_message_meta(mid_partial, meta)
+                except Exception:  # noqa: BLE001  (el guardado parcial nunca debe tumbar la respuesta)
+                    log.debug("No se pudo actualizar el texto parcial", exc_info=True)
+
+            def save_partial() -> None:
+                nonlocal last_save
+                now = time.time()
+                if not content or now - last_save < 3:
+                    return
+                last_save = now
+                mark_partial(content)
+
             providers_mod.SESSION.set(cid)      # cabecera de sesión de OpenCode Go (también en títulos y resúmenes)
             yield sse({"type": "start", "conversation_id": cid})
             if pid == LOCAL_PROVIDER and not llama.ready:   # se escribió sin modelo cargado: se carga solo
@@ -1693,7 +1961,6 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                         yield sse({"type": "route", **route})
                     ctx = make_ctx(cpid, cmodel)
                     mem_text = memory.prompt() if memory_for(cpid) else ""
-                    no_agent = "" if (ctx and ctx.agent) else NO_AGENT_NOTE
                     proj_text = ""
                     if project:
                         # Presupuesto: ~30 % del contexto en los modelos locales; 80 000 caracteres en las APIs
@@ -1706,7 +1973,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                         skills_text = ("## Habilidades instaladas (plugins)\nCuando la tarea encaje con una de estas habilidades, "
                                        "cárgala primero con la herramienta skill y sigue sus instrucciones:\n"
                                        + "\n".join(f"- {s['name']}: {s['description']}" for s in sk[:60]))
-                    system = "\n\n".join(x for x in (base_system, ARTIFACT_NOTE, APP_FEATURES, proj_text, mem_text, skills_text, ctx.system_hint() if ctx else "", no_agent) if x)
+                    system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text, model=shown)
                     try:
                         history = []
                         async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048):
@@ -1762,6 +2029,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                                 todos = ev["items"]
                             elif ev["type"] == "content":
                                 content += ev["text"]
+                                save_partial()
                             elif ev["type"] == "reasoning":
                                 reasoning += ev["text"]
                             elif ev["type"] in ("tool_call", "tool_result"):
@@ -1789,12 +2057,14 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                         break
                     except (ProviderError, httpx.HTTPError, RuntimeError) as e:
                         msg = str(e) or type(e).__name__
+                        log.warning("Chat: fallo del proveedor %s::%s: %s", pid, model, msg[:300])
                         log_note("Error: " + msg)
                         if content or trace or i == len(candidates) - 1:
                             yield sse({"type": "error", "message": msg})
                             break
                         yield sse({"type": "route_fallback", "message": f"{shown}: {msg}"})
             finally:
+                mark_partial(None)                     # ya está el mensaje definitivo: no dejar el parcial
                 if content or reasoning or trace or made or team_props:
                     meta = {"provider": route["provider"] if route else pid,
                             "model": route["model"] if route else model,
@@ -1821,8 +2091,91 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
                                "limit": s["budget"]})
             yield sse({"type": "done", **stats})
 
-        return StreamingResponse(gen(), media_type="text/event-stream",
+        # La generación vive en su propia tarea: si el navegador se desconecta, sigue hasta el final y se guarda.
+        prune_runs()
+        previous = RUNS.get(cid)
+        if previous and previous["task"] and not previous["task"].done():
+            previous["task"].cancel()
+        run = {"seq": 0, "events": deque(maxlen=5000), "done": False, "task": None,
+               "started": time.time(), "finished": 0.0, "changed": asyncio.Event(),
+               "title": conv["title"], "text": ""}
+        RUNS[cid] = run
+
+        def signal() -> None:
+            run["changed"].set()
+            run["changed"] = asyncio.Event()     # nueva señal: quien ya esperaba no se queda sin despertar
+
+        def emit(ev: dict) -> None:
+            run["seq"] += 1
+            run["events"].append((run["seq"], ev))
+            kind = ev.get("type")
+            if kind == "content":
+                run["text"] += ev.get("text") or ""
+            elif kind in ("done", "error"):
+                activity_add(kind, cid, run["title"], run["text"] if kind == "done" else (ev.get("message") or ""))
+            signal()
+
+        def emit_raw(chunk: str) -> None:
+            run["events"].append((0, chunk))     # latidos: no tienen seq, no se reenvían al enganchar
+            signal()
+
+        async def produce() -> None:
+            try:
+                async for chunk in gen():
+                    if chunk.startswith(": ping"):
+                        continue                    # run_stream manda sus propios latidos: no llenar el registro
+                    if chunk.startswith("data: "):
+                        emit(json.loads(chunk[5:]))
+                    else:
+                        emit_raw(chunk)
+            except asyncio.CancelledError:
+                emit({"type": "done", "stopped": True})    # parar es una acción explícita, no una desconexión
+            except Exception as e:  # noqa: BLE001
+                log.exception("Fallo inesperado generando la respuesta de %s", cid)
+                emit({"type": "error", "message": str(e)[:300]})
+                emit({"type": "done"})
+            finally:
+                run["done"] = True
+                run["finished"] = time.time()
+                signal()
+
+        run["task"] = asyncio.create_task(produce())
+        return StreamingResponse(run_stream(cid, -1), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                          "X-Conversation-Id": cid})
+
+    @app.get("/api/chat/{cid}/stream")
+    async def chat_resume(cid: str, after: int = 0):
+        """Engancharse a una respuesta en curso (o terminada hace menos de 10 minutos)."""
+        prune_runs()
+        if cid not in RUNS:
+            return Response(status_code=204)
+        return StreamingResponse(run_stream(cid, max(-1, after)), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/chat/{cid}/stop")
+    async def chat_stop(cid: str):
+        """Parar la generación: sólo por una acción del usuario, nunca por desconectar el stream."""
+        run = RUNS.get(cid)
+        if not run or run["done"]:
+            return {"ok": False}
+        if run["task"] and not run["task"].done():
+            run["task"].cancel()
+        return {"ok": True}
+
+    @app.get("/api/activity")
+    async def activity(since: int = 0):
+        """Avisos para la app del móvil: respuestas terminadas y aprobaciones aún pendientes."""
+        items = [dict(e) for e in ACTIVITY if e["type"] in ("done", "error") and e["ts"] > since]
+        for ap in pending_approvals():
+            cid = ap.get("cid") or ""
+            title = (RUNS.get(cid) or {}).get("title") or (db.get_conversation(cid) or {}).get("title") or "Conversación"
+            args = ap.get("args") or {}
+            text = str(args.get("command") or args.get("path") or args.get("query") or ap.get("name") or "")
+            items.append({"type": "approval", "cid": cid, "title": title, "text": text[:140],
+                          "ts": int(ap["ts"] * 1000), "approval_id": ap["id"]})
+        return {"now": int(time.time() * 1000), "running": sum(1 for r in RUNS.values() if not r["done"]),
+                "items": items}
 
     # --- Memoria -------------------------------------------------------------------
     def mem_call(fn, *a):
@@ -2157,7 +2510,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
     @app.post("/api/voice/transcribe")
     async def voice_transcribe(request: Request):
         from . import voice
-        wav = await request.body()
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            form = await request.form()          # la app Android sube el WAV como audio.wav
+            up = form.get("audio.wav") or form.get("file")
+            wav = await up.read() if hasattr(up, "read") else b""
+        else:
+            wav = await request.body()           # el navegador envía el WAV crudo como audio/wav
         if len(wav) > 50_000_000:
             raise HTTPException(413, "Grabación demasiado larga")
         try:
@@ -2215,7 +2573,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         """Abre un archivo con su programa (Excel, Word, visor de PDF…) o muestra su carpeta. Sólo desde este mismo
         equipo: desde el móvil no tendría sentido abrir algo en la pantalla del PC."""
         host = request.client.host if request.client else ""
-        if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        # Además de venir del propio equipo, el Host tiene que ser local: si no, un sitio web puede apuntar su
+        # dominio a 127.0.0.1 (DNS rebinding) y abrir archivos en la pantalla del usuario. El TestClient de
+        # Starlette usa «testclient» como cliente y «testserver» como Host: se acepta sólo para las pruebas.
+        host_local = local_host(request) or (request.url.hostname or "").lower() == "testserver"
+        if host not in ("127.0.0.1", "::1", "localhost", "testclient") or not host_local:
             raise HTTPException(403, "Sólo se puede abrir desde el propio equipo; desde aquí, descárgalo.")
         p = fa(files.resolve, body.get("path"))
         if not p.exists():
@@ -2237,16 +2599,36 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None) -> FastA
         return {"ok": True}
 
     @app.post("/api/files/upload")
-    async def file_upload(dir: str = Form(""), file: UploadFile = File(...)):
+    async def file_upload(request: Request, dir: str = Form(""), file: UploadFile = File(...)):
         target = fa(files.safe_child, dir, file.filename or "archivo")
-        with open(target, "wb") as out:
-            while chunk := await file.read(1 << 20):
-                out.write(chunk)
+        max_mb = int(cfg["upload_max_mb"] or 0)
+        limit = max_mb * 1024 * 1024
+        # Rechazo rápido si la petición ya declara más de lo permitido (1 MB de margen para el formulario).
+        declared = request.headers.get("content-length") or ""
+        if limit and declared.isdigit() and int(declared) > limit + (1 << 20):
+            raise HTTPException(413, f"El archivo supera el máximo de {max_mb} MB.")
+        # Se escribe en un temporal: si se pasa del tope no queda ningún archivo a medias.
+        tmp: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, dir=str(target.parent),
+                                             prefix=target.name + ".", suffix=".part") as out:
+                tmp = Path(out.name)
+                size = 0
+                while chunk := await file.read(1 << 20):
+                    size += len(chunk)
+                    if limit and size > limit:
+                        raise HTTPException(413, f"El archivo supera el máximo de {max_mb} MB.")
+                    out.write(chunk)
+            os.replace(tmp, target)
+        except BaseException:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+            raise
         return {"path": str(target), "name": target.name, "size": target.stat().st_size}
 
     @app.post("/api/files/write")
     async def file_write(body: dict):
-        return fa(files.write_text, body["path"], body.get("content", ""))
+        return fa(files.write_text, body["path"], body.get("content", ""), "ai_write")
 
     @app.post("/api/files/mkdir")
     async def file_mkdir(body: dict):
