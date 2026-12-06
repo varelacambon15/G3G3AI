@@ -38,6 +38,13 @@ la versión definitiva (20b, 22, 23, 25, 24 y auditoría completa) sigue despué
   10. Piper, embeddings, Tesseract, Pandoc y Kokoro sin marcar en el instalador y fuera del portátil («aún no lo usa
       G3»): eran ~785 MB de descargas sin efecto.
   Tests: `tests/test_prerelease_fixes.py` y prueba del actualizador adaptada.
+- **Primer intento de CI fallido** (run 47675716031): Android lint (`includeSubdomains` en `network_security_config.xml`)
+  y 14 tests en Linux. Causa principal, **bug real**: `llama.port_is_free` hacía `bind` sin `SO_REUSEADDR`; en
+  Linux/macOS el puerto del motor recién cerrado queda en TIME_WAIT y G3 lo daba por «ocupado por otro programa»
+  al cambiar de modelo (y al medir el borrador o resumir). Arreglado fuera de Windows. Además: navegador sin
+  ventana en Linux sin `DISPLAY` (antes `HEADLESS` se leía al importar y los tests no podían cambiarlo), espera al
+  cerrar el motor al salir, y dos tests con binarios falsos sin permiso de ejecución / nombre de GIMP de Windows.
+  Commit `d5ed475`; la etiqueta `v0.47.0-pre` se movió a él (no llegó a publicarse nada con la anterior).
 - **Pendiente para la definitiva (de esa auditoría):** contador de intentos del PIN persistente (5), cierre
   ordenado al actualizar en vez de `os._exit` (4b), SHA-256 incorrecto que se instala si se sigue (9) y sumas del
   resto de extras, restos al desinstalar (11), ImageMagick vs `convert.exe` de Windows y `--version` de binarios de

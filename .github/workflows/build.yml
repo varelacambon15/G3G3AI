@@ -39,6 +39,8 @@ jobs:
       - name: Pruebas en Windows
         run: |
           pip install pytest pytest-timeout
+          # Las pruebas del navegador usan el Chromium de Playwright sin ventana (no el Edge del sistema)
+          python -c "import playwright" 2>$null; if ($?) { python -m playwright install chromium }
           python -m pytest -q --timeout=180 tests
       - name: Compilar G3 (modo carpeta)
         run: pyinstaller --noconfirm --distpath dist packaging/g3g3ai.spec
