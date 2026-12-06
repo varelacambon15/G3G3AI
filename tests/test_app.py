@@ -1712,7 +1712,7 @@ def test_keepalive_emits_pings_during_silence():
 
     async def slow():
         yield {"type": "content", "text": "a"}
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.8)   # margen amplio: en CI lento llegaba sólo un ping
         yield {"type": "content", "text": "b"}
 
     async def run():
