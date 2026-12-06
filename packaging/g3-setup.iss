@@ -1,4 +1,4 @@
-; Instalador de G3 para Windows (Inno Setup 6.5 o posterior: usa GetSHA256).
+; Instalador de G3 para Windows (Inno Setup 6.5 o posterior: usa GetSHA256OfFile).
 ;   ISCC /DAppVersion=0.47.0 packaging\g3-setup.iss
 ; - Instala por usuario sin pedir administrador (PrivilegesRequired=lowest) en {localappdata}\Programs\G3.
 ; - El programa va de la carpeta dist\G3 (compilación en modo carpeta); los componentes opcionales
@@ -35,22 +35,28 @@ WizardStyle=modern
 CloseApplications=no
 DisableDirPage=no
 
+[Types]
+; Explícitos: «Recomendada» marca lo que G3 usa ya; lo opcional (Gemma, voces…) sólo se marca a mano.
+Name: "recomendada"; Description: "Recomendada"
+Name: "personalizada"; Description: "Personalizada"; Flags: iscustom
+
 [Components]
-Name: "gemma"; Description: "Opcional: Gemma 4 E2B, modelo local ligero para probar y tareas básicas (unos 4 GB con su visión; sólo se descarga si lo marcas). Si no, G3 te recomendará modelos según tu equipo."; Flags: checkablealone
-Name: "extras/llamacpu"; Description: "Motor llama.cpp (CPU) (~30 MB)"; Types: custom
-Name: "extras/llamavulkan"; Description: "Motor llama.cpp (Vulkan, GPU AMD/Intel/NVIDIA) (~35 MB)"; Types: custom
-Name: "extras/whisper"; Description: "whisper.cpp + modelo small: dictado y transcripción local (~260 MB)"; Types: custom
+Name: "gemma"; Description: "Opcional: Gemma 4 E2B, modelo local ligero para probar y tareas básicas (unos 4 GB con su visión; sólo se descarga si lo marcas). Si no, G3 te recomendará modelos según tu equipo."
+Name: "extras"; Description: "Programas que usa G3: motor de modelos, dictado, audio y vídeo, navegador…"
+Name: "extras/llamacpu"; Description: "Motor llama.cpp (CPU) (~30 MB)"; Types: recomendada
+Name: "extras/llamavulkan"; Description: "Motor llama.cpp (Vulkan, GPU AMD/Intel/NVIDIA) (~35 MB)"; Types: recomendada
+Name: "extras/whisper"; Description: "whisper.cpp + modelo small: dictado y transcripción local (~260 MB)"; Types: recomendada
 Name: "extras/piper"; Description: "Piper + voz en español (licencia MIT, permite redistribuir) (~180 MB) — aún no lo usa G3: para una próxima versión"
-Name: "extras/ffmpeg"; Description: "FFmpeg: audio y vídeo (~90 MB)"; Types: custom
-Name: "extras/node"; Description: "Node.js LTS portátil (~60 MB)"; Types: custom
-Name: "extras/chromium"; Description: "Chromium de Playwright: navegador para automatizar (~160 MB)"; Types: custom
+Name: "extras/ffmpeg"; Description: "FFmpeg: audio y vídeo (~90 MB)"; Types: recomendada
+Name: "extras/node"; Description: "Node.js LTS portátil (~60 MB)"; Types: recomendada
+Name: "extras/chromium"; Description: "Chromium de Playwright: navegador para automatizar (~160 MB)"; Types: recomendada
 Name: "extras/embeddings"; Description: "Modelo de embeddings (nomic-embed-text, Apache-2.0): búsqueda semántica local (~90 MB) — aún no lo usa G3: para una próxima versión"
-Name: "extras/sd"; Description: "stable-diffusion.cpp: imágenes locales (~25 MB)"; Types: custom
-Name: "extras/python"; Description: "Python portátil (~60 MB)"; Types: custom
-Name: "extras/git"; Description: "Git portátil (MinGit) (~40 MB)"; Types: custom
+Name: "extras/sd"; Description: "stable-diffusion.cpp: imágenes locales (~25 MB)"; Types: recomendada
+Name: "extras/python"; Description: "Python portátil (~60 MB)"; Types: recomendada
+Name: "extras/git"; Description: "Git portátil (MinGit) (~40 MB)"; Types: recomendada
 Name: "extras/tesseract"; Description: "Tesseract OCR + español (opcional) (~75 MB) — aún no lo usa G3: para una próxima versión"
 Name: "extras/pandoc"; Description: "Pandoc: conversión de documentos (opcional) (~40 MB) — aún no lo usa G3: para una próxima versión"
-Name: "extras/uv"; Description: "uv: paquetes de Python ultrarrápido (opcional) (~35 MB)"; Types: custom
+Name: "extras/uv"; Description: "uv: paquetes de Python ultrarrápido (opcional) (~35 MB)"; Types: recomendada
 Name: "extras/kokoro"; Description: "Kokoro: voz local mejorada (opcional, Apache-2.0) (~400 MB) — aún no lo usa G3: para una próxima versión"
 
 [Tasks]
@@ -219,12 +225,12 @@ begin
           // Verificación SHA-256 de lo descargado (sólo los que tienen suma fijada)
           for I := 0 to GetArrayLength(Nombres) - 1 do begin
             if Sumas[I] <> '' then begin
-              if Uppercase(GetSHA256(ExpandConstant('{tmp}\') + Nombres[I])) <> Sumas[I] then
+              if Uppercase(GetSHA256OfFile(ExpandConstant('{tmp}\') + Nombres[I])) <> Sumas[I] then
                 Fallo := 'La descarga de ' + Nombres[I] + ' no coincide con su huella SHA-256.';
             end;
           end;
           if Fallo <> '' then
-            raise Exception.Create(Fallo);
+            RaiseException(Fallo);
         except
           if SuppressibleMsgBox('Falló la descarga de un componente (' + GetExceptionMessage + ').' + #13#10 + #13#10 +
             '¿Seguir sin él? Podrás descargarlo más tarde desde la propia G3.', mbError, MB_YESNO, IDYES) = IDNO then
@@ -252,12 +258,12 @@ begin
     if Pos('.zip', Lowercase(Nombres[I])) = Length(Nombres[I]) - 3 then begin
       // Archivo comprimido: extraer en su carpeta destino
       Exec(ExpandConstant('{sys}\cmd.exe'), '/C powershell -NoProfile -WindowStyle Hidden -Command ' +
-        '"Expand-Archive -LiteralPath ''" + Src + "'' -DestinationPath ''" + DstDir + "'' -Force"',
+        '"Expand-Archive -LiteralPath ''' + Src + ''' -DestinationPath ''' + DstDir + ''' -Force"',
         '', SW_HIDE, ewWaitUntilTerminated, R);
       // Extracto temporal fuera
       DeleteFile(Src);
     end else if Pos('.tar.gz', Lowercase(Nombres[I])) > 0 then begin
-      Exec(ExpandConstant('{sys}\tar.exe'), '-xzf "' + Src + '" -C "' + DstDir + '"', '', SW_HIDE, ewWaitUntilTerminated, R);
+      Exec(ExpandConstant('{sysnative}\tar.exe'), '-xzf "' + Src + '" -C "' + DstDir + '"', '', SW_HIDE, ewWaitUntilTerminated, R);
       DeleteFile(Src);
     end else begin
       Dst := DstDir + '\' + Nombres[I];
@@ -286,9 +292,9 @@ begin
   Result := True;
   CerrarG3();   // G3 suele seguir en la bandeja: cerrarlo antes de borrar nada
   // Por defecto SÍ se conservan las conversaciones y los ajustes (viven fuera de la carpeta del programa)
-  if MsgBox('¿Quieres conservar tus conversaciones y ajustes de G3?' + #13#10 +
+  if SuppressibleMsgBox('¿Quieres conservar tus conversaciones y ajustes de G3?' + #13#10 +
             '(Sí = conservar. Los datos viven fuera de la carpeta del programa y no se tocan al desinstalar.)',
-            mbConfirmation, MB_YESNO) = IDNO then begin
+            mbConfirmation, MB_YESNO, IDYES) = IDNO then begin   // sin nadie delante: conservar
     DelTree(ExpandConstant('{userappdata}\G3G3AI'), True, True, True);
     DelTree(ExpandConstant('{localappdata}\G3G3AI'), True, True, True);
   end;

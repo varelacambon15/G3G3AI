@@ -67,3 +67,16 @@ def test_carpeta_portatil_sin_lo_opcional():
     ids = {e["id"] for e in F.para_portable(F.cargar_extras("windows"))}
     assert "llama-cpu" in ids and "whisper" in ids
     assert not ids & {"gemma", "piper", "embeddings", "tesseract", "pandoc", "kokoro"}   # Gemma superaría los 2 GB del zip
+
+
+def test_instalador_gemma_no_es_padre_de_los_extras():
+    # Inno Setup cuelga cada «extras/…» del componente anterior de nivel superior: sin un «extras» propio,
+    # Gemma era su padre y se marcaba (4 GB) en cuanto se marcaba cualquier extra.
+    iss = (Path(__file__).resolve().parents[1] / "packaging" / "g3-setup.iss").read_text(encoding="utf-8-sig")
+    comps = iss.split("[Components]", 1)[1].split("\n[", 1)[0]
+    names = [l.split('"')[1] for l in comps.splitlines() if l.startswith('Name: "')]
+    primero = next(i for i, c in enumerate(names) if c.startswith("extras/"))
+    assert names[primero - 1] == "extras"
+    assert "GetSHA256OfFile(" in iss and "GetSHA256(" not in iss
+    assert "''' + Src + '''" in iss                     # la ruta del .zip se concatena de verdad
+    assert "SuppressibleMsgBox('¿Quieres conservar" in iss   # desinstalación silenciosa: conserva los datos
