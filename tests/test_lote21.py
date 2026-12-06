@@ -117,9 +117,10 @@ def test_pcapps_registro_simulado_y_version(tmp_path, monkeypatch):
     pcapps.reset_cache()
     _aislar_scan(monkeypatch)
     carpeta = tmp_path / "GIMP 2" / "bin"; carpeta.mkdir(parents=True)
-    (carpeta / _exe("gimp-2.10")).write_text("")
+    nombre = _exe("gimp-2.10") if sys.platform == "win32" else "gimp"   # nombres que busca cada sistema
+    (carpeta / nombre).write_text("")
     # «Registro» simulado: devuelve la ruta del ejecutable
-    monkeypatch.setattr(pcapps, "_registry_candidates", lambda: [carpeta / _exe("gimp-2.10")])
+    monkeypatch.setattr(pcapps, "_registry_candidates", lambda: [carpeta / nombre])
     monkeypatch.setattr(pcapps, "_version_of", lambda p, cmd=None: "2.10.34")
     apps = pcapps.find({}, refresh=True)
     gimp = next(a for a in apps if a["id"] == "gimp")

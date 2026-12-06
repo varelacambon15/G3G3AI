@@ -87,6 +87,10 @@ def find_llama_server(configured: str = "", prefer_gpu: bool = False) -> str | N
 def port_is_free(port: int, host: str = "127.0.0.1") -> bool:
     """¿Está el puerto libre? Se comprueba antes de arrancar para no dar por bueno otro programa."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if sys.platform != "win32":
+        # En Linux/macOS el puerto del motor recién cerrado queda en TIME_WAIT un rato: sin esto se daría por
+        # ocupado al cambiar de modelo. llama-server también lo usa. (En Windows significa otra cosa: no se pone.)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind((host, int(port)))
         return True
@@ -574,6 +578,10 @@ class LlamaManager:
                 pass
         if proc.poll() is None:
             proc.kill()
+            try:
+                proc.wait(5)   # al salir de G3: que el motor quede cerrado de verdad, no solo avisado
+            except subprocess.TimeoutExpired:
+                pass
 
     async def _stop_locked(self):
         proc, self.proc = self.proc, None

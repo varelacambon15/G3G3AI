@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import re
 import sys
 import threading
@@ -209,9 +210,12 @@ def _kind(e: dict) -> str:
 class _Browser:
     """La ventana del agente: un perfil propio, una sola instancia, se cierra sola sin uso."""
 
-    def __init__(self, headless: bool = HEADLESS, channels: tuple = CHANNELS):
-        self.headless = headless
-        self.channels = channels
+    def __init__(self, headless: bool | None = None, channels: tuple | None = None):
+        # Se leen al crear la ventana (no al importar), para que HEADLESS/CHANNELS se puedan cambiar.
+        # En Linux sin pantalla (servidor, CI) no hay dónde mostrar la ventana: se abre sin ella.
+        no_display = sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        self.headless = (HEADLESS or no_display) if headless is None else headless
+        self.channels = CHANNELS if channels is None else channels
         self._pw = None
         self._ctx = None
         self._page = None

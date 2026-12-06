@@ -57,6 +57,7 @@ def test_find_llama_server_prefers_variant_and_bundled(env, tmp_path, monkeypatc
     for p in (cpu, vulkan):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
+        p.chmod(0o755)                      # en Linux/macOS solo cuenta si es ejecutable
     monkeypatch.setattr(extras, "llama_server", lambda prefer: None)
     L.clear_binary_cache()
     assert Path(L.find_llama_server("", prefer_gpu=True)).parent.name.endswith("vulkan-x64")
@@ -66,6 +67,7 @@ def test_find_llama_server_prefers_variant_and_bundled(env, tmp_path, monkeypatc
     bundled = tmp_path / "G3G3AI-extras" / "llama-vulkan" / L.EXE
     bundled.parent.mkdir(parents=True)
     bundled.write_bytes(b"x")
+    bundled.chmod(0o755)
     monkeypatch.setattr(extras, "llama_server", lambda prefer: bundled if prefer else None)
     L.clear_binary_cache()
     assert L.find_llama_server("", prefer_gpu=True) == str(bundled)
@@ -126,6 +128,7 @@ def test_find_llama_server_is_cached_until_engine_changes(env, monkeypatch):
     engine = Path(DATA_DIR) / "engine"
     (engine / "otra-vulkan-x64").mkdir(parents=True, exist_ok=True)
     (engine / "otra-vulkan-x64" / L.EXE).write_bytes(b"x")
+    (engine / "otra-vulkan-x64" / L.EXE).chmod(0o755)
     L.clear_binary_cache()
     assert L.find_llama_server("", False) != first
 
