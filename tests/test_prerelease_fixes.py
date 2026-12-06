@@ -58,3 +58,12 @@ def test_extras_sin_uso_no_vienen_marcados():
     for comp in ("gemma", "extras/piper", "extras/embeddings", "extras/kokoro"):
         line = next(l for l in iss.splitlines() if l.startswith(f'Name: "{comp}"'))
         assert "Types: custom" not in line                       # sin tipo = sin marcar por defecto
+
+
+def test_carpeta_portatil_sin_lo_opcional():
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root / "packaging"))
+    import fetch_extras as F
+    ids = {e["id"] for e in F.para_portable(F.cargar_extras("windows"))}
+    assert "llama-cpu" in ids and "whisper" in ids
+    assert not ids & {"gemma", "piper", "embeddings", "tesseract", "pandoc", "kokoro"}   # Gemma superaría los 2 GB del zip

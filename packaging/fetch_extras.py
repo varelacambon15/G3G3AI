@@ -102,8 +102,14 @@ def cargar_extras(plataforma: str) -> list[dict]:
     return [e for e in extras if plataforma in e.get("plataformas", ["windows"])]
 
 
+def para_portable(extras: list[dict]) -> list[dict]:
+    """Sólo lo marcado `en_portable` (por defecto sí): lo opcional (Gemma, voces…) se descarga desde la app.
+    Además el zip no admite archivos de más de 2 GB por entrada ni GitHub assets de más de 2 GB."""
+    return [e for e in extras if e.get("en_portable", True)]
+
+
 def main(platform_name: str, out: str) -> int:
-    extras = cargar_extras(platform_name)
+    extras = para_portable(cargar_extras(platform_name))
     dest = Path(out)                              # p. ej. <raíz del programa>\G3G3AI-extras
     dest.mkdir(parents=True, exist_ok=True)
     raiz = dest.parent                            # raíz del programa (aquí van «modelos» y «licencias»)
