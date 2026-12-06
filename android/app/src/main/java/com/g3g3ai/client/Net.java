@@ -22,7 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-/** Red sencilla para encontrar PCs con G3G3AI en la Wi-Fi y emparejarse con ellos (todo fuera del hilo de la interfaz). */
+/** Red sencilla para encontrar PCs con G3 en la Wi-Fi y emparejarse con ellos (todo fuera del hilo de la interfaz). */
 final class Net {
     static final int DISCOVERY_PORT = 8799;
 
@@ -40,7 +40,7 @@ final class Net {
 
     private Net() {}
 
-    /** Pregunta por difusión UDP quién tiene G3G3AI abierto en la red local y recoge las respuestas. */
+    /** Pregunta por difusión UDP quién tiene G3 abierto en la red local y recoge las respuestas. */
     static List<Found> discover(int waitMs) {
         List<Found> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -84,7 +84,7 @@ final class Net {
                     String url = "http://" + p.getAddress().getHostAddress() + ":" + o.optInt("port", 8800);
                     if (seen.add(url)) out.add(new Found(o.optString("name", url), url, o.optString("version")));
                 } catch (JSONException ignored) {
-                    // respuesta que no es de G3G3AI
+                    // respuesta que no es de G3
                 }
             }
         } catch (Exception ignored) {

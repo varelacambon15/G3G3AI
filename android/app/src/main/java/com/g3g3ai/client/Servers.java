@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Servidores G3G3AI guardados (PC, portátil...): nombre, direcciones (LAN y Tailscale, ordenadas),
+ * Servidores G3 guardados (PC, portátil...): nombre, direcciones (LAN y Tailscale, ordenadas),
  * MACs para Wake-on-LAN y contraseña. La primera dirección es la principal.
  */
 final class Servers {

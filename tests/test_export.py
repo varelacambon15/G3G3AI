@@ -10,7 +10,7 @@ CONV = {"title": "Nóminas / marzo", "messages": [
 def test_markdown_export():
     md = office.conversation_markdown(CONV, tools=True)
     assert md.startswith("# Nóminas / marzo")
-    assert "## Tú" in md and "Adjuntos: a.pdf" in md and "## G3G3AI · Qwen3-8B" in md
+    assert "## Tú" in md and "Adjuntos: a.pdf" in md and "## G3 · Qwen3-8B" in md
     assert "ignorado" not in md and "compare_dirs" in md
     assert "compare_dirs" not in office.conversation_markdown(CONV)
     assert office.export_filename(CONV, "pdf") == "Nóminas marzo.pdf"

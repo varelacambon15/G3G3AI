@@ -352,7 +352,7 @@ def create(path: Path, content) -> Path:
         else:
             create_pdf(path, content if isinstance(content, str) else json.dumps(content, ensure_ascii=False))
     except ImportError as e:
-        raise OfficeError(f"Falta una librería para crear {ext}: {e.name}. Reinstala G3G3AI.") from e
+        raise OfficeError(f"Falta una librería para crear {ext}: {e.name}. Reinstala G3.") from e
     return path
 
 
@@ -371,7 +371,7 @@ def conversation_markdown(conv: dict, tools: bool = False) -> str:
         return m.rsplit("/", 1)[-1].removesuffix(".gguf") if m else ""
 
     out = [f"# {conv.get('title') or 'Conversación'}", "",
-           f"*Exportada desde G3G3AI el {_t.strftime('%d/%m/%Y %H:%M')}*", ""]
+           f"*Exportada desde G3 el {_t.strftime('%d/%m/%Y %H:%M')}*", ""]
     for m in conv.get("messages", []):
         role, meta, text = m["role"], m.get("meta") or {}, (m.get("content") or "").strip()
         if role not in ("user", "assistant"):
@@ -383,7 +383,7 @@ def conversation_markdown(conv: dict, tools: bool = False) -> str:
                 out += ["*Adjuntos: " + ", ".join(n for n in names if n) + "*", ""]
         else:
             who = model_name(meta)
-            out += [f"## G3G3AI" + (f" · {who}" if who else ""), ""]
+            out += [f"## G3" + (f" · {who}" if who else ""), ""]
             if tools and meta.get("tools"):
                 used = [t.get("name", "?") if isinstance(t, dict) else str(t) for t in meta["tools"]]
                 out += ["*Herramientas: " + ", ".join(used) + "*", ""]

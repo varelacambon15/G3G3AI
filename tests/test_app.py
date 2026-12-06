@@ -354,7 +354,7 @@ def test_warn_and_block_with_auto(env):
     client, cfg, home, tmp = env
     from g3g3ai.files import Files
     from g3g3ai.tools import PENDING, ToolContext, resolve_approval, tool_events
-    cfg.data.update(ai_commands="auto", agent_workdir=str(home))
+    cfg.data.update(ai_commands="auto", agent_workdir=str(home), publish_confirm=False)
 
     async def run(cmd):
         ctx = ToolContext(Files(cfg), cfg)
@@ -477,7 +477,7 @@ def test_protected_command_always_asks(env):
 
 def test_full_control(env):
     """«Control total del equipo»: archivos en cualquier sitio, lo protegido pide confirmación (dangerous),
-    la configuración de G3G3AI se deniega siempre y el prompt cambia."""
+    la configuración de G3 se deniega siempre y el prompt cambia."""
     import asyncio
     client, cfg, home, tmp = env
     from g3g3ai.config import CONFIG_DIR
@@ -513,7 +513,7 @@ def test_full_control(env):
     evs, res = asyncio.run(run("read_file", {"path": str(home / ".ssh" / "config")}, answer="yes"))
     ap = next(e for e in evs if e["type"] == "approval")
     assert ap["dangerous"] and not ap["can_always"] and "Host deck" in res
-    # la configuración de G3G3AI se deniega siempre, también con control total
+    # la configuración de G3 se deniega siempre, también con control total
     evs, res = asyncio.run(run("read_file", {"path": str(CONFIG_DIR / "config.json")}))
     assert res.startswith("Bloqueado") and not any(e["type"] == "approval" for e in evs)
     # el prompt explica el modo y no pide carpetas por precaución
@@ -841,7 +841,7 @@ def test_image_generation_local_sd(env):
 
 # --- Sincronización entre equipos --------------------------------------------------------
 def test_sync_between_two_devices(tmp_path):
-    """Dos G3G3AI (p.ej. PC y portátil) con la misma clave se intercambian conversaciones, memoria y APIs."""
+    """Dos G3 (p.ej. PC y portátil) con la misma clave se intercambian conversaciones, memoria y APIs."""
     import threading
     import uvicorn
     from fastapi.testclient import TestClient
@@ -1205,8 +1205,18 @@ def test_hardware_recommendations(env):
     assert r["main"]["tier"] == "3–4B" and r["main"]["where"] == "cpu" and r["settings"]["llama_gpu_layers"] == 0
     r = H.recommend(laptop)
     assert r["main"]["tier"] == "12–14B" and r["engine"] == "cpu" and r["settings"]["llama_threads"] == 4   # un MoE de 30B no deja margen con 24 GB
+    # …pero con 24 GB e integrada ya se recomiendan los MoE de ~30–35B con ~3B activos (búsquedas incluidas)
+    assert any("3B activos" in n for n in r["notes"]) and "35b a3b gguf" in r["main"]["searches"]
+    # Sin gráfica dedicada, el contexto recomendado es automático (lo calcula auto_ctx con el GGUF y la RAM)
+    assert r["settings"]["llama_ctx"] == 0
     big = dict(laptop, ram=32 * G)
     assert H.recommend(big)["main"]["tier"].startswith("MoE")                                          # con 32 GB sí cabe con margen
+    # Con 16 GB de VRAM dedicada también se recomienda un MoE A3B
+    desktop = {"arch": "x64", "ram": 32 * G, "cpu": {"name": "Ryzen", "cores": 8, "flags": ["avx2"]},
+               "gpus": [{"name": "NVIDIA GeForce RTX 4080", "vendor": "nvidia", "dedicated": True, "vram": 16 * G}]}
+    rd = H.recommend(desktop)
+    assert rd["main"]["where"] == "gpu" and "30b a3b gguf" in rd["main"]["searches"]
+    assert any("3B activos" in n for n in rd["notes"])
     assert any("AVX-512" in n for n in r["notes"])
     r = H.recommend(xeon)
     assert r["main"]["where"] == "gpu" and r["engine"] == "vulkan" and r["settings"]["llama_gpu_layers"] == 99
@@ -1711,6 +1721,28 @@ def test_keepalive_emits_pings_during_silence():
     assert [e["text"] for e in out if e] == ["a", "b"] and out.count(None) >= 2
 
 
+def _write_gguf(path, kv: dict, version: int = 3):
+    """GGUF mínimo con los metadatos indicados (clave → valor; listas = array de enteros)."""
+    import struct
+
+    def s(x):
+        b = str(x).encode()
+        return struct.pack("<Q", len(b)) + b
+
+    body = b""
+    for key, val in kv.items():
+        body += s(key)
+        if isinstance(val, str):
+            body += struct.pack("<I", 8) + s(val)
+        elif isinstance(val, list):
+            body += struct.pack("<I", 9) + struct.pack("<I", 4) + struct.pack("<Q", len(val))
+            body += b"".join(struct.pack("<I", int(v)) for v in val)
+        else:
+            body += struct.pack("<I", 4) + struct.pack("<I", int(val))
+    Path(path).write_bytes(b"GGUF" + struct.pack("<I", version) + struct.pack("<Q", 0)
+                           + struct.pack("<Q", len(kv)) + body)
+
+
 def test_auto_ctx_scales_with_memory_and_results_are_capped():
     from g3g3ai.hardware import auto_ctx, GB
     # portátil con 14 GB libres y un 8B (≈5 GB): llega al máximo
@@ -1720,6 +1752,75 @@ def test_auto_ctx_scales_with_memory_and_results_are_capped():
     # sin memoria libre: mínimo razonable
     assert auto_ctx(5 * GB, 0, ram_free_bytes=GB) == 4096
     assert auto_ctx(5 * GB, 99, 6 * GB, extra_args="--cache-type-k q8_0") >= auto_ctx(5 * GB, 99, 6 * GB)
+
+
+def test_auto_ctx_con_metadatos_gguf(tmp_path):
+    """El contexto automático sale de la caché KV real del GGUF y de la memoria compartida de la integrada."""
+    from g3g3ai import hardware as H
+    G = H.GB
+    dense = tmp_path / "dense.gguf"
+    _write_gguf(dense, {"general.architecture": "llama", "llama.block_count": 32,
+                        "llama.attention.head_count_kv": 8, "llama.attention.head_count": 32,
+                        "llama.embedding_length": 4096, "llama.context_length": 40960})
+    meta = H.gguf_metadata(dense)
+    assert meta["n_layer"] == 32 and meta["head_count_kv"] == 8 and meta["context_length"] == 40960
+    per = H.kv_cache_bytes_per_token(meta)
+    assert per == 32 * 8 * (128 + 128) * 2                     # f16: K+V por token
+    assert H.kv_cache_bytes_per_token(meta, "--cache-type-k q8_0 --cache-type-v q8_0") < per * 0.55
+    # RX 580 (4 GB) con un denso de 2,5 GB: la VRAM dedicada manda
+    info = H.auto_ctx_info(int(2.5 * G), 99, vram_bytes=4 * G, model_path=dense)
+    assert 4096 <= info["tokens"] <= 8192 and info["source"] == "gguf" and "GB libres" in info["reason"]
+
+    # Híbrido con pocas capas de atención: 32 GB de RAM compartida y modelo de 20 GB. La caché de prompts
+    # (4,8 GB) se descuenta del presupuesto: con un modelo tan grande apenas queda sitio para el contexto.
+    hybrid = tmp_path / "híbrido.gguf"
+    _write_gguf(hybrid, {"general.architecture": "qwen3next", "qwen3next.block_count": 48,
+                         "qwen3next.attention.head_count_kv": 4, "qwen3next.attention.head_count": 16,
+                         "qwen3next.embedding_length": 2048, "qwen3next.full_attention_interval": 4,
+                         "qwen3next.context_length": 262144})
+    hmeta = H.gguf_metadata(hybrid)
+    assert hmeta["full_attention_interval"] == 4
+    assert H.kv_cache_bytes_per_token(hmeta) == 12 * 4 * (128 + 128) * 2
+    info = H.auto_ctx_info(20 * G, 99, vram_bytes=0, model_path=hybrid, ram_total_bytes=32 * G, shared_gpu=True)
+    assert info["tokens"] >= 65536 and info["cache_ram_mib"] == 0   # el contexto manda; la caché, con lo que sobre
+    # Con un modelo que deja margen, el contexto sí crece y el motivo explica el descuento del caché
+    info = H.auto_ctx_info(12 * G, 99, vram_bytes=0, model_path=hybrid, ram_total_bytes=32 * G, shared_gpu=True)
+    assert info["tokens"] >= 16384 and "RAM compartida" in info["reason"]
+    # Una lista por capa con ceros (capas SSM) también cuenta sólo las de atención
+    layers = tmp_path / "capas.gguf"
+    _write_gguf(layers, {"general.architecture": "x", "x.block_count": 8,
+                         "x.attention.head_count_kv": [4, 0, 0, 0, 4, 0, 0, 0],
+                         "x.attention.head_count": 8, "x.embedding_length": 512})
+    assert H.kv_cache_bytes_per_token(H.gguf_metadata(layers)) == 8 * (64 + 64) * 2
+    # El contexto de entrenamiento es el tope
+    cap = tmp_path / "corto.gguf"
+    _write_gguf(cap, {"general.architecture": "g", "g.block_count": 2, "g.attention.head_count_kv": 1,
+                      "g.attention.head_count": 4, "g.embedding_length": 256, "g.context_length": 8192})
+    info = H.auto_ctx_info(int(0.5 * G), 0, model_path=cap, ram_total_bytes=64 * G)
+    assert info["tokens"] == 8192 and "límite del modelo" in info["reason"]
+    # Cabecera ilegible: estimación por tamaño (comportamiento anterior)
+    roto = tmp_path / "roto.gguf"; roto.write_bytes(b"GGUF" + b"\0" * 40)
+    assert H.gguf_metadata(roto) is None
+    assert H.auto_ctx_info(5 * G, 0, model_path=roto, ram_free_bytes=14 * G)["source"] == "estimate"
+
+
+def test_gpu_integradas_no_cuentan_como_dedicadas(monkeypatch):
+    from g3g3ai import hardware as H
+    assert H._gpu_kind("Intel(R) Arc(TM) Graphics") == ("intel", False)      # Core Ultra (integrada)
+    assert H._gpu_kind("Intel(R) Arc(TM) 140V") == ("intel", False)          # Lunar Lake
+    assert H._gpu_kind("Intel(R) Iris(R) Xe Graphics") == ("intel", False)
+    assert H._gpu_kind("Intel(R) Arc(TM) A770 Graphics") == ("intel", True)  # dedicada
+    assert H._gpu_kind("AMD Radeon 780M Graphics") == ("amd", False)         # APU
+    assert H._gpu_kind("AMD Radeon RX 580") == ("amd", True)
+    # En Windows, la integrada se marca como memoria compartida (no dedicada)
+    rows = [{"Name": "Intel(R) Arc(TM) Graphics", "AdapterRAM": 0},
+            {"Name": "NVIDIA GeForce RTX 3060", "AdapterRAM": 0}]
+    monkeypatch.setattr(H, "_ps_json", lambda cmd: rows if "Win32_VideoController" in cmd else [])
+    gpus = H._gpus_windows()
+    integrada = next(g for g in gpus if g["vendor"] == "intel")
+    dedicada = next(g for g in gpus if g["vendor"] == "nvidia")
+    assert integrada["dedicated"] is False and integrada["shared"] is True and integrada["vram"] == 0
+    assert dedicada["dedicated"] is True and dedicada["shared"] is False
 
 
 def test_undo_journal_diff_and_undo_one(tmp_path, monkeypatch):
@@ -2111,7 +2212,12 @@ def test_task_schedules_and_store(env):
             raise AssertionError(bad)
         except TK.TaskError:
             pass
-    assert TK.validate_schedule({"kind": "interval", "minutes": 1}) == {"kind": "interval", "minutes": 1}  # mínimo 1 min
+    assert TK.validate_schedule({"kind": "interval", "minutes": 5}) == {"kind": "interval", "minutes": 5}  # mínimo 5 min
+    try:
+        TK.validate_schedule({"kind": "interval", "minutes": 1})
+        raise AssertionError("el intervalo mínimo ya no es 1 minuto")
+    except TK.TaskError:
+        pass
     assert TK.next_run({"kind": "interval", "minutes": 30}, 1000.0) == 1000.0 + 1800
     d = TK.next_run({"kind": "daily", "time": "03:00"}, _t.time())
     assert d > _t.time() and _t.localtime(d).tm_hour == 3 and d - _t.time() <= 86400 + 3600
@@ -2120,13 +2226,18 @@ def test_task_schedules_and_store(env):
     t = store.create("n", "haz algo", {"kind": "interval", "minutes": 10}, "local", "m", None, "edits")
     assert t["mode"] == "edits" and t["when"] == "cada 10 min" and store.due(_t.time()) == []
     assert [x["id"] for x in store.due(_t.time() + 700)] == [t["id"]]
-    store.finish(t, "ok", "c1", 1000.0)
-    assert store.get(t["id"])["next_run"] == 1600.0 and store.get(t["id"])["last_conv"] == "c1"
+    # al empezar se guarda la ejecución y se avanza next_run desde la hora programada
+    rid = store.start_run(t, manual=False, now=_t.time() + 700)
+    assert store.get(t["id"])["next_run"] == t["next_run"] + 600
+    store.finish_run(rid, {"status": "ok", "conv": "c1", "summary": "hecho"}, task=t)
+    assert store.get(t["id"])["last_conv"] == "c1"
     once = store.create("u", "p", {"kind": "once", "at": _t.time() + 100}, None, None, None, "plan")
-    store.finish(once, "ok", None, _t.time() + 200)
-    assert store.get(once["id"])["enabled"] is False                      # una vez: se desactiva sola
+    rid = store.start_run(once, manual=False, now=_t.time() + 200)
+    store.finish_run(rid, {"status": "ok", "summary": "listo"}, task=once)
+    got = store.get(once["id"])
+    assert got["enabled"] is True and got["next_run"] is None       # una vez: queda «Terminada», no «pausada»
     store.delete(t["id"])
-    assert store.get(t["id"]) is None
+    assert store.get(t["id"]) is None and store.runs(t["id"]) == []
 
 
 def test_scheduled_task_runs_unattended_and_denies_permissions(env):
@@ -2148,7 +2259,10 @@ def test_scheduled_task_runs_unattended_and_denies_permissions(env):
         if t["last_run"] and not t["running"]:
             break
         time.sleep(0.2)
-    assert t["last_conv"] and t["last_status"].startswith("Terminada"), t
+    # (lote 4) toda la acción con efecto que intentó fue denegada: el estado es «Denegada», no «Terminada»,
+    # y el aviso nombra la herramienta (misma clave «tool» en todo el recorrido)
+    assert t["last_conv"] and t["last_status"].startswith("Denegada"), t
+    assert "run_command (echo hola-g3)" in t["last_status"]
     conv = client.get(f"/api/conversations/{t['last_conv']}", headers=h).json()
     assert conv["title"].startswith("🕒 Prueba")
     tools = [x for m in conv["messages"] if m["role"] == "assistant" for x in (m["meta"] or {}).get("tools") or []]
@@ -2796,10 +2910,14 @@ def test_team_director_delegates_to_members(env):
     res = next(e for e in evs if e["type"] == "tool_result" and e["name"] == "team_delegate")
     assert "Informe de Investigador" in res["result"] and "dato-42" in res["result"]
     assert "El equipo dice: dato-42" in "".join(e["text"] for e in evs if e["type"] == "content")
-    # un miembro cuyo proveedor no está activo lo dice en vez de fallar en silencio
+    # un miembro cuyo proveedor no está activo lo dice (y se usa el modelo del director) en vez de fallar en silencio
     import asyncio
     from g3g3ai import team as TM
     assert TM.find(saved, "el programador")["name"] == "Programador" and TM.find(saved, "nadie") is None
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "pregunta al programador por el dato", "use_tools": True}))
+    res2 = next(e for e in evs if e["type"] == "tool_result" and e["name"] == "team_delegate")
+    assert "Programador" in res2["result"] and "no está activo" in res2["result"], res2["result"]
+    assert "dato-42" in res2["result"]            # se reintentó con el modelo del director y respondió
 
 
 def test_bundled_extras_are_found_and_used(env, monkeypatch, tmp_path):
@@ -2835,6 +2953,13 @@ def test_bundled_extras_are_found_and_used(env, monkeypatch, tmp_path):
     assert extras.extras_dir() is None or extras.extras_dir().name == "G3G3AI-extras"
 
 
+def _patrones_extras() -> dict:
+    """id → patrón de archivo de los extras que se resuelven con «latest» del repositorio."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
+    import fetch_extras as F
+    return dict((e["id"], e["patron"]) for e in F.cargar_extras("windows") if e.get("repositorio"))
+
+
 def test_fetch_extras_picks_the_right_files():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
     import fetch_extras as F
@@ -2845,13 +2970,13 @@ def test_fetch_extras_picks_the_right_files():
         "cpython-3.12.12+20261101-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
         "cpython-3.13.9+20261101-x86_64-pc-windows-msvc-install_only.tar.gz",
         "MinGit-2.52.0-64-bit.zip", "MinGit-2.52.0-busybox-64-bit.zip", "Git-2.52.0-64-bit.exe"]]
-    src = dict((s[0], s[2]) for s in F.SOURCES["windows"])
+    src = _patrones_extras()
     assert F.pick(assets, src["llama-cpu"])["name"] == "llama-b7000-bin-win-cpu-x64.zip"
     assert F.pick(assets, src["llama-vulkan"])["name"] == "llama-b7000-bin-win-vulkan-x64.zip"
     assert F.pick(assets, src["python"])["name"] == "cpython-3.12.12+20261101-x86_64-pc-windows-msvc-install_only.tar.gz"
     assert F.pick(assets, src["git"])["name"] == "MinGit-2.52.0-64-bit.zip"
-    lin = dict((s[0], s[2]) for s in F.SOURCES["linux"])
-    assert F.pick(assets, lin["llama-cpu"])["name"] == "llama-b7000-bin-ubuntu-x64.zip"
+    lin = dict((e["id"], e["patron"]) for e in F.cargar_extras("linux") if e.get("repositorio"))
+    assert F.pick(assets, lin["llama-cpu-linux"])["name"] == "llama-b7000-bin-ubuntu-x64.zip"
 
 
 def test_fetch_extras_extracts_and_flattens(tmp_path):
@@ -2906,7 +3031,7 @@ def test_fetch_extras_searches_past_releases_without_binaries(monkeypatch):
                 {"tag_name": "b12359", "assets": [{"name": "llama-b12359-bin-win-cpu-x64.zip"}]},
                 {"tag_name": "b12358", "assets": [{"name": "llama-b12358-bin-win-cpu-x64.zip"}]}]
     monkeypatch.setattr(F, "_get", lambda url: _json.dumps(releases).encode())
-    src = dict((s[0], s[2]) for s in F.SOURCES["windows"])
+    src = _patrones_extras()
     assert F.find_asset("ggml-org/llama.cpp", src["llama-cpu"])["name"] == "llama-b12359-bin-win-cpu-x64.zip"
     with pytest.raises(RuntimeError, match="nightly-tag.txt"):
         F.find_asset("ggml-org/llama.cpp", src["llama-vulkan"])
@@ -2914,8 +3039,8 @@ def test_fetch_extras_searches_past_releases_without_binaries(monkeypatch):
                                  "sd-master-52491bd-bin-win-vulkan-x64.zip", "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64-vulkan.zip",
                                  "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64.zip", "sd-master-52491bd-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip"]]
     assert F.pick(sd, src["sd"])["name"] == "sd-master-52491bd-bin-win-cpu-x64.zip"
-    lin = dict((s[0], s[2]) for s in F.SOURCES["linux"])
-    assert F.pick(sd, lin["sd"])["name"] == "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64.zip"
+    lin = dict((e["id"], e["patron"]) for e in F.cargar_extras("linux") if e.get("repositorio"))
+    assert F.pick(sd, lin["sd-linux"])["name"] == "sd-master-52491bd-bin-Linux-Ubuntu-26.04-x86_64.zip"
 
 
 def test_fetch_extras_retries_transient_errors(monkeypatch):
@@ -3129,7 +3254,8 @@ def test_local_model_gets_web_results_without_asking(env, monkeypatch):
         return [{"title": "Calendario", "url": "https://ejemplo.com/depor", "snippet": "Próximo partido: domingo PARTIDO-42"}]
     monkeypatch.setattr(web, "search", fake_search)
     load_model(client, h)
-    evs = sse(client.post("/api/chat", headers=h, json={"message": "eco del usuario: partido del deportivo", "use_web": True}))
+    # La búsqueda previa ya no depende del interruptor: ocurre porque el mensaje pide buscar («busca…»).
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "busca el próximo partido del deportivo. eco del usuario"}))
     assert any(e["type"] == "tool_call" and e["name"] == "web_search" for e in evs)
     assert "PARTIDO-42" in "".join(e["text"] for e in evs if e["type"] == "content")      # el modelo recibió los resultados
     cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
@@ -3726,26 +3852,35 @@ def test_remote_mcp_over_http(monkeypatch):
 
 def test_self_update_check_download_verify_and_swap(tmp_path, monkeypatch):
     import hashlib
+    import io
+    import tarfile
     import httpx
     from g3g3ai import updater as U
     monkeypatch.delenv("G3G3AI_NO_UPDATE_CHECK", raising=False)
     monkeypatch.setattr(U.sys, "platform", "linux")
-    new_bin = b"\x7fELF" + b"x" * 5000
-    asset = {"name": "G3G3AI-linux-x64", "id": 7, "size": len(new_bin),
-             "digest": "sha256:" + hashlib.sha256(new_bin).hexdigest(), "browser_download_url": "https://x/y"}
+    monkeypatch.setattr(U.sys, "frozen", True, raising=False)
+    exe = tmp_path / "G3" / "G3"                                 # <carpeta del programa>/G3
+    exe.parent.mkdir()
+    exe.write_bytes(b"\x7fELF-viejo")
+    monkeypatch.setattr(U.sys, "executable", str(exe))
+    assert U.update_mode() == "portatil" and U.asset_name() == "G3-linux-x64-portable.tar.gz"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:            # portátil: la carpeta del programa entera
+        data = b"\x7fELF" + b"x" * 5000
+        info = tarfile.TarInfo("G3"); info.size = len(data); t.addfile(info, io.BytesIO(data))
+    asset = {"name": "G3-linux-x64-portable.tar.gz", "id": 7, "size": buf.getbuffer().nbytes,
+             "digest": "sha256:" + hashlib.sha256(buf.getvalue()).hexdigest(), "browser_download_url": "https://x/y"}
 
     def handler(req):
         if req.url.path.endswith("/releases/latest"):
-            return httpx.Response(200, json={"tag_name": "v99.0.0", "name": "G3G3AI 99.0.0", "body": "## Novedades\n- todo",
+            return httpx.Response(200, json={"tag_name": "v99.0.0", "name": "G3 99.0.0", "body": "## Novedades\n- todo",
                                              "assets": [asset], "html_url": "https://github.com/x"})
         if req.url.path.endswith("/releases/assets/7"):
             assert req.headers["accept"] == "application/octet-stream"
-            return httpx.Response(200, content=new_bin)
+            return httpx.Response(200, content=buf.getvalue())
         return httpx.Response(404)
     t = httpx.MockTransport(handler)
     monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Client(transport=t).get(url, **{k: v for k, v in kw.items() if k in ("headers",)}))
-    real_stream = httpx.stream
-
     class _S:
         def __init__(self, method, url, **kw):
             self.c = httpx.Client(transport=t)
@@ -3755,21 +3890,23 @@ def test_self_update_check_download_verify_and_swap(tmp_path, monkeypatch):
         def __exit__(self, *a):
             return self.cm.__exit__(*a)
     monkeypatch.setattr(httpx, "stream", _S)
-    exe = tmp_path / "G3G3AI"
-    exe.write_bytes(b"\x7fELF-viejo")
-    monkeypatch.setattr(U, "installed_exe", lambda: exe)
     launched = []
-    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: launched.append((argv, kw.get("env", {}).get("G3G3AI_WAIT_PID"))))
+    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: launched.append(argv))
     up = U.Updater(cfg={}, token_fn=lambda: "")
     monkeypatch.setattr(up, "_exit_soon", lambda: launched.append("exit"))
     info = up.check(force=True)
     assert info["newer"] and info["can_install"] and info["latest"] == "99.0.0" and "Novedades" in info["notes"]
     up._install(info)
     assert up.state["phase"] == "restarting", up.state
-    assert exe.read_bytes() == new_bin and launched[0][0] == [str(exe)] + U.sys.argv[1:] and launched[-1] == "exit"
+    stage = tmp_path / "G3" / ".G3-nueva"
+    assert (stage / "G3").read_bytes().startswith(b"\x7fELF")    # el portátil nuevo queda preparado
+    assert not Path(str(exe) + ".new.tar.gz").exists()           # la descarga se consume al descomprimir
+    script = (tmp_path / ".g3-actualizar.sh").read_text(encoding="utf-8")
+    assert "kill -0" in script and "datos" in script             # espera a cerrar y conserva datos/
+    assert launched[0][:2] == ["/bin/sh", str(tmp_path / ".g3-actualizar.sh")] and launched[-1] == "exit"
+    assert exe.read_bytes() == b"\x7fELF-viejo"                  # en Linux lo cambia el script cuando la app se cierra
     # Huella distinta: no se instala
     asset["digest"] = "sha256:" + "0" * 64
-    exe.write_bytes(b"\x7fELF-viejo")
     up2 = U.Updater(cfg={}, token_fn=lambda: "")
     monkeypatch.setattr(up2, "_exit_soon", lambda: None)
     up2._install(up2.check(force=True))
@@ -3777,21 +3914,89 @@ def test_self_update_check_download_verify_and_swap(tmp_path, monkeypatch):
     assert U.parse_version("v0.42.0") < U.parse_version("0.42.1") < U.parse_version("1.0")
 
 
-def test_self_update_windows_swap_script(tmp_path, monkeypatch):
+def test_self_update_windows_instalada_and_portable(tmp_path, monkeypatch):
+    """Releases falsas para las dos instalaciones de Windows: instalada (G3-Setup-*.exe silencioso)
+    y portátil (zip que se copia encima conservando datos\\)."""
+    import hashlib
+    import io
+    import zipfile
+    import httpx
     from g3g3ai import updater as U
+    monkeypatch.delenv("G3G3AI_NO_UPDATE_CHECK", raising=False)
     monkeypatch.setattr(U.sys, "platform", "win32")
-    exe, new = tmp_path / "G3G3AI.exe", tmp_path / "G3G3AI.exe.new"
-    exe.write_bytes(b"MZ-old")
-    new.write_bytes(b"MZ-new")
+    monkeypatch.setattr(U.sys, "frozen", True, raising=False)
+
+    def montar(portable: bool):
+        exe = tmp_path / "G3.exe"
+        exe.write_bytes(b"MZ-viejo")
+        (tmp_path / "portable.txt").unlink(missing_ok=True)
+        if portable:
+            (tmp_path / "portable.txt").write_text("")
+        monkeypatch.setattr(U.sys, "executable", str(exe))
+        zipb = io.BytesIO()
+        with zipfile.ZipFile(zipb, "w") as z:
+            z.writestr("G3.exe", b"MZ" + b"nuevo" * 100)
+            z.writestr("portable.txt", "")
+        asset = {"name": ("G3-windows-portable.zip" if portable else "G3-Setup-99.0.0.exe"), "id": 9,
+                 "size": zipb.getbuffer().nbytes if portable else len(b"MZ-falso"),
+                 "digest": "sha256:" + hashlib.sha256(zipb.getvalue() if portable else b"MZ-falso").hexdigest()}
+        release = {"tag_name": "v99.0.0", "name": "G3 99.0.0", "body": "", "html_url": "", "assets": [asset]}
+
+        def handler(req):
+            if req.url.path.endswith("/releases/latest"):
+                return httpx.Response(200, json=release)
+            if req.url.path.endswith("/releases/assets/9"):
+                return httpx.Response(200, content=zipb.getvalue() if portable else b"MZ-falso")
+            return httpx.Response(404)
+        tr = httpx.MockTransport(handler)
+        monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Client(transport=tr).get(url, **{k: v for k, v in kw.items() if k in ("headers",)}))
+
+        class _S:
+            def __init__(self, method, url, **kw):
+                self.c = httpx.Client(transport=tr)
+                self.cm = self.c.stream(method, url, headers=kw.get("headers"))
+            def __enter__(self):
+                return self.cm.__enter__()
+            def __exit__(self, *a):
+                return self.cm.__exit__(*a)
+        monkeypatch.setattr(httpx, "stream", _S)
+        return exe
+
+    # --- Instalada: descarga G3-Setup-<versión>.exe y lo ejecuta en silencioso al cerrar la app
+    exe = montar(portable=False)
+    assert U.update_mode() == "instalada"
+    up = U.Updater(cfg={}, token_fn=lambda: "")
     started = []
-    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: started.append(argv))
-    up = U.Updater(cfg={})
     monkeypatch.setattr(up, "_exit_soon", lambda: started.append("exit"))
-    up._swap_and_restart(exe, new)
-    script = (tmp_path / "g3g3ai-actualizar.cmd").read_text(encoding="utf-8")
-    assert f'move /Y "{new}" "{exe}"' in script and f'start "" "{exe}"' in script and "tasklist" in script
+    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    info = up.check(force=True)
+    assert info["asset"]["name"] == "G3-Setup-99.0.0.exe" and info["can_install"]
+    up._install(info)
+    assert up.state["phase"] == "restarting"
+    script = (tmp_path / "g3-actualizar.cmd").read_text(encoding="utf-8")
+    assert "tasklist" in script and "/VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART" in script
     assert started[0][:2] == ["cmd", "/c"] and started[-1] == "exit"
-    assert exe.read_bytes() == b"MZ-old"          # en Windows lo cambia el script cuando la app se cierra
+    assert exe.read_bytes() == b"MZ-viejo"                       # lo instala el Setup cuando la app se cierra
+
+    # --- Portátil: descarga el zip, lo descomprime y lo copia encima conservando datos\
+    exe = montar(portable=True)
+    assert U.update_mode() == "portatil" and U.asset_name() == "G3-windows-portable.zip"
+    (tmp_path / "datos").mkdir()
+    (tmp_path / "datos" / "g3g3ai.db").write_text("conversaciones")
+    up = U.Updater(cfg={}, token_fn=lambda: "")
+    started = []
+    monkeypatch.setattr(up, "_exit_soon", lambda: started.append("exit"))
+    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    up._install(up.check(force=True))
+    assert up.state["phase"] == "restarting"
+    stage = tmp_path / ".G3-nueva"
+    assert (stage / "G3.exe").read_text(encoding="utf-8").startswith("MZ")
+    assert (tmp_path / "datos" / "g3g3ai.db").read_text() == "conversaciones"   # datos intactos
+    assert not (stage / "datos").exists()                        # el zip no lleva datos
+    script = (tmp_path / "g3-actualizar.cmd").read_text(encoding="utf-8")
+    assert "robocopy" in script and "/PURGE" not in script       # copia encima sin borrar datos\
+    assert 'rmdir /S /Q' in script and f'start "" "{exe}"' in script
+    assert started[0][:2] == ["cmd", "/c"] and started[-1] == "exit"
 
 
 def test_qr_encodes_a_scannable_pairing_link():
@@ -3855,21 +4060,21 @@ def test_self_update_on_macos_replaces_the_app_bundle(tmp_path, monkeypatch):
     import httpx  # noqa: F401
     from g3g3ai import updater as U
     monkeypatch.setattr(U.sys, "platform", "darwin")
-    assert U.asset_name() == "G3G3AI-macos.zip"
-    app = tmp_path / "G3G3AI.app"
-    (app / "Contents" / "MacOS").mkdir(parents=True)
-    exe = app / "Contents" / "MacOS" / "G3G3AI"
-    exe.write_bytes(b"x")
     monkeypatch.setattr(U.sys, "frozen", True, raising=False)
+    assert U.asset_name() == "G3G3AI-macos.zip"
+    app = tmp_path / "G3.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    exe = app / "Contents" / "MacOS" / "G3"
+    exe.write_bytes(b"x")
     monkeypatch.setattr(U.sys, "executable", str(exe))
     assert U.installed_exe() == app.resolve()                      # se cambia la carpeta .app entera
     script = U.mac_script(app, tmp_path / ".stage", 4242, ["--port", "8800"])
     import shlex
-    stage_app = tmp_path / ".stage" / "G3G3AI.app"
+    stage_app = tmp_path / ".stage" / "G3.app"
     assert "kill -0 4242" in script and f"mv {shlex.quote(str(stage_app))} {shlex.quote(str(app))}" in script and "open -n" in script
     assert script.index("kill -0") < script.index("mv ")          # primero espera a que la app se cierre
     # Abierta desde Descargas (Gatekeeper la «traslada», sólo lectura): se explica qué hacer
-    translocated = tmp_path / "AppTranslocation" / "X" / "d" / "G3G3AI.app"
+    translocated = tmp_path / "AppTranslocation" / "X" / "d" / "G3.app"
     (translocated / "Contents" / "MacOS").mkdir(parents=True)
     t_exe = translocated / "Contents" / "MacOS" / "G3G3AI"
     t_exe.write_bytes(b"x")
@@ -3903,7 +4108,7 @@ def test_github_tool_reads_ci_logs_and_dispatches_workflow(monkeypatch):
         if p.endswith("/dispatches"):
             return httpx.Response(204)
         if p.endswith("/releases/latest"):
-            return httpx.Response(200, json={"name": "G3G3AI 0.44.0", "tag_name": "v0.44.0", "published_at": "x", "html_url": "u", "assets": [{"name": "G3G3AI.exe", "size": 3145728}], "body": "notas"})
+            return httpx.Response(200, json={"name": "G3 0.44.0", "tag_name": "v0.44.0", "published_at": "x", "html_url": "u", "assets": [{"name": "G3.exe", "size": 3145728}], "body": "notas"})
         if p.endswith("/repos/o/r"):
             return httpx.Response(200, json={"default_branch": "dev"})
         return httpx.Response(404)
@@ -3920,14 +4125,14 @@ def test_github_tool_reads_ci_logs_and_dispatches_workflow(monkeypatch):
     assert "✕ tests (id 77)" in out and "job_log job_id=77" in out
     log = run(action="job_log", job_id=77, tail=5)
     assert "AssertionError" in log and "primer error en la línea 2" in log and "Z ok" not in log   # sin marcas de hora
-    assert "v0.44.0" in run(action="release") and "G3G3AI.exe (3 MB)" in run(action="release")
+    assert "v0.44.0" in run(action="release") and "G3.exe (3 MB)" in run(action="release")
     assert "lanzado" in run(action="dispatch", workflow="build.yml") and ("POST", "/repos/o/r/actions/workflows/build.yml/dispatches") in seen
     assert {"runs", "run", "job_log", "release"} <= GH.READ_ACTIONS and "dispatch" in GH.WRITE_ACTIONS
 
 
-# --- El navegador no puede mandar órdenes a G3G3AI desde otra web (CSRF) ------------------------
+# --- El navegador no puede mandar órdenes a G3 desde otra web (CSRF) ------------------------
 def _local_server(tmp_path, monkeypatch, tokenless=True):
-    """Levanta un G3G3AI de verdad en 127.0.0.1 (el TestClient simula un cliente «testclient», no una IP) y
+    """Levanta un G3 de verdad en 127.0.0.1 (el TestClient simula un cliente «testclient», no una IP) y
     devuelve (base, cfg, home, apagar)."""
     import threading
 
@@ -4283,3 +4488,242 @@ def test_task_folders_are_readable_only_for_that_task(env):
         raise AssertionError("debería estar fuera")
     except FileAccessError:
         pass
+
+
+# --- Lote 5: modelos locales rápidos (historial de solo-añadir, herramientas estables, paginación) -------
+def _load_ctx(client, h, ctx=16384):
+    """Carga el modelo fake con un contexto fijo para que los presupuestos del test sean deterministas."""
+    model = [m for m in client.get("/api/models/local", headers=h).json() if not m["mmproj"]][0]["path"]
+    client.post("/api/llama/load", headers=h, json={"path": model, "ctx": ctx})
+    for _ in range(50):
+        if client.get("/api/llama/status", headers=h).json()["state"] == "ready":
+            return
+        time.sleep(0.2)
+    raise AssertionError("el modelo no cargó")
+
+
+def test_local_prompt_solo_anade_entre_peticiones(env, monkeypatch):
+    """En local, cada petición al modelo debe empezar EXACTAMENTE igual que la anterior (caché de prefijo).
+    La única ruptura admisible es la compactación del historial, que además debe ocurrir como mucho una vez
+    y de golpe (no un poco en cada paso)."""
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    log = tmp / "peticiones.jsonl"
+    monkeypatch.setenv("FAKE_LLAMA_LOG", str(log))
+    paths = []
+    for n in range(4):
+        f = home / f"acta-{n}.txt"
+        f.write_text("\n".join(f"linea {i:04d} del acta numero {n}" for i in range(1, 261)))
+        paths.append(str(f))
+    monkeypatch.setenv("FAKE_READ_PATHS", os.pathsep.join(paths))
+    _load_ctx(client, h, 16384)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "lecturas_grandes", "use_tools": True}))
+    assert any(e["type"] == "tool_call" and e["name"] == "read_file" for e in evs)
+    assert "".join(e["text"] for e in evs if e["type"] == "content").endswith("archivos.")
+    reqs = [json.loads(line) for line in log.read_text("utf-8").splitlines() if line.strip()]
+    assert len(reqs) == 5, f"deberían ser 5 peticiones (4 lecturas + informe): {len(reqs)}"
+    # system, tools y mensajes anteriores idénticos: la lista de herramientas no cambia nunca (ni su orden)
+    assert all(r["tools"] == reqs[0]["tools"] for r in reqs)
+    assert all(r["messages"][0] == reqs[0]["messages"][0] for r in reqs)
+    compactions = 0
+    for a, b in zip(reqs, reqs[1:]):
+        ma, mb = a["messages"], b["messages"]
+        if mb[:len(ma)] == ma:
+            continue                      # sólo añadido: la caché de prefijo aprovecha todo
+        compactions += 1
+        # compactación «de golpe»: la ruptura es en un resultado de herramienta antiguo, no al final
+        i = next(k for k, (x, y) in enumerate(zip(ma, mb)) if x != y)
+        assert i < len(ma) - 2, "la compactación debe tocar mensajes antiguos, no el final del historial"
+    assert compactions <= 1, f"la compactación debe ocurrir como mucho una vez, no {compactions}"
+    # las lecturas se hicieron y llegaron completas al modelo (sin recortes por el camino)
+    tools_txt = [m["content"] for r in reqs for m in r["messages"] if m["role"] == "tool"]
+    assert sum(1 for t in tools_txt if "Archivo:" in t) >= 4
+
+
+def test_debug_prompts_guarda_peticiones(env, monkeypatch):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    monkeypatch.setenv("G3G3AI_DEBUG_PROMPTS", "1")
+    _load_ctx(client, h)
+    sse(client.post("/api/chat", headers=h, json={"message": "hola, ¿qué tal?", "use_tools": True}))
+    from g3g3ai.config import DATA_DIR
+    dumps = sorted((DATA_DIR / "debug").glob("req-*.json"))
+    assert dumps, "G3G3AI_DEBUG_PROMPTS=1 debe guardar cada petición en DATA_DIR/debug/"
+    data = json.loads(dumps[0].read_text("utf-8"))
+    assert data["messages"] and data["messages"][0]["role"] == "system"
+    assert isinstance(data["tools"], list) and data["model"]
+    monkeypatch.setenv("G3G3AI_DEBUG_PROMPTS", "")
+    n = len(list((DATA_DIR / "debug").glob("req-*.json")))
+    sse(client.post("/api/chat", headers=h, json={"message": "otra cosa"}))
+    assert len(list((DATA_DIR / "debug").glob("req-*.json"))) == n   # sin la variable, no se guarda nada
+
+
+def test_grupos_de_herramientas_pegajosos(env):
+    """Los grupos de TOOL_GROUPS que se activan en una conversación se quedan el resto de ella (nunca se
+    quitan) y el orden de las herramientas no cambia."""
+    client, cfg, home, tmp = env
+    ctx = _ctx(cfg, agent=True)
+    ctx.compact_specs, ctx.profile = True, "standard"
+    ctx.focus = "¿por qué falla el ajuste de temperatura?"
+    n1 = ctx.names()
+    assert "app_settings" in n1
+    ctx.focus = "cuanto es dos mas dos"      # sin palabras clave del grupo
+    n2 = ctx.names()
+    assert "app_settings" in n2, "el grupo activado no se puede quitar en mitad de la conversación"
+    assert n2 == n1, "el orden y la lista de herramientas deben ser estables"
+    # Conversación nueva (estado limpio), sin palabras clave: ese grupo no se ofrece
+    ctx2 = _ctx(cfg, agent=True)
+    ctx2.compact_specs, ctx2.profile = True, "standard"
+    ctx2.focus = "cuanto es dos mas dos"
+    assert "app_settings" not in ctx2.names()
+    # Con palabras clave sí: los grupos sólo entran por el tema o por uso previo
+    ctx2.focus = "¿por qué falla el ajuste de temperatura?"
+    assert "app_settings" in ctx2.names()
+
+
+def test_grupos_estables_entre_turnos_en_local(env, monkeypatch):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    log = tmp / "peticiones.jsonl"
+    monkeypatch.setenv("FAKE_LLAMA_LOG", str(log))
+    _load_ctx(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "¿por qué falla el ajuste de temperatura?",
+                                                        "use_tools": True}))
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    sse(client.post("/api/chat", headers=h, json={"message": "cuanto es dos mas dos", "conversation_id": cid,
+                                                  "use_tools": True}))
+    reqs = [json.loads(line) for line in log.read_text("utf-8").splitlines() if line.strip()]
+    assert len(reqs) >= 2
+    names = [[t["function"]["name"] for t in r["tools"] or []] for r in reqs]
+    assert "app_settings" in names[0] and "diagnose" in names[0]
+    assert all(n == names[0] for n in names), "las herramientas no pueden cambiar de un turno a otro"
+
+
+def test_read_file_pagina_segun_el_contexto_local(env):
+    import asyncio
+    client, cfg, home, tmp = env
+    big = home / "grande.txt"
+    big.write_text("\n".join(f"linea {i:04d} de contenido de prueba" for i in range(1, 2001)))
+    ctx = _ctx(cfg)
+    ctx.result_limit = 6000                      # lo que fija el servidor para modelos locales
+    out = asyncio.run(ctx.run("read_file", {"path": str(big)}))
+    assert "de 2000; para seguir" in out and "start_line=" in out, out[-200:]
+    assert len(out) <= 6000 + 300, len(out)
+    out2 = asyncio.run(ctx.run("read_file", {"path": str(big), "start_line": 201}))
+    assert "201: " in out2 and "de 2000" in out2
+    # sin límite local se conserva el corte amplio de siempre (READ_LIMIT_FOR_AI)
+    ctx.result_limit = None
+    out3 = asyncio.run(ctx.run("read_file", {"path": str(big)}))
+    assert "de 2000; para seguir" in out3 and len(out3) <= 31_000
+
+
+def test_medidor_de_contexto_incluye_herramientas(env):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    _load_ctx(client, h)
+    evs = sse(client.post("/api/chat", headers=h, json={"message": "hola, ¿qué tal?"}))
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")
+    base = client.get(f"/api/conversations/{cid}/context?provider=local", headers=h).json()
+    ag = client.get(f"/api/conversations/{cid}/context?provider=local&agent=1", headers=h).json()
+    assert ag["used"] > base["used"], "con herramientas el medidor no puede contar menos que sin ellas"
+    # El cálculo exacto: la diferencia por herramientas son las definiciones que se enviarían
+    import types
+    from g3g3ai.context import HistoryBuilder
+    builder = HistoryBuilder(None, cfg, types.SimpleNamespace(params={}), lambda pid: {"type": "openai"},
+                             lambda pid: True, None)
+    ctx = _ctx(cfg, agent=True)
+    conv = {"messages": [{"id": 1, "role": "user", "content": "hola"}], "summary": "", "summary_upto": 0}
+    plain = builder.usage(conv, "local", 2048, "system de prueba")
+    with_tools = builder.usage(conv, "local", 2048, "system de prueba", ctx=ctx)
+    tt = builder.tools_tokens("local", ctx)
+    assert tt > 0
+    assert with_tools["used"] - plain["used"] == tt
+    assert builder.tools_tokens("local", None) == 0
+
+
+def test_notas_del_historial_no_cambian_los_mensajes_antiguos(env):
+    """<registro_de_herramientas> se añade al reconstruir el historial: su contenido debe depender sólo de la
+    metadata del propio mensaje, para que un turno nuevo no reescriba el principio del prompt (caché de prefijo)."""
+    import asyncio
+    import types
+    from g3g3ai.context import HistoryBuilder
+
+    class DB:
+        def update_message_meta(self, *a):
+            pass
+
+        def set_summary(self, *a):
+            pass
+
+    client, cfg, home, tmp = env
+    msgs = []
+    conv = {"id": "c", "messages": msgs, "summary": "", "summary_upto": 0}
+    builder = HistoryBuilder(DB(), cfg, types.SimpleNamespace(params={"ctx": 8192}, vision=False),
+                             lambda pid: {"type": "openai"}, lambda pid: True, None)
+
+    def snapshot():
+        out = {}
+
+        async def run():
+            async for ev in builder.build(conv, "local", "m", "system", 2048):
+                if ev["type"] == "_history":
+                    out["m"] = ev["messages"]
+
+        asyncio.run(run())
+        return [m["content"] for m in out["m"]]
+
+    prev, mid = None, 0
+    for i in range(10):
+        mid += 1
+        msgs.append({"id": mid, "role": "user", "content": f"tarea {i}"})
+        mid += 1
+        msgs.append({"id": mid, "role": "assistant", "content": "hecho",
+                     "meta": {"tools": [{"type": "tool_call", "name": "read_file", "args": "{}"},
+                                        {"type": "tool_result", "name": "read_file", "result": "ok"}]}})
+        cur = snapshot()
+        assert "<registro_de_herramientas>" in cur[-1]
+        if prev is not None:
+            assert cur[:len(prev)] == prev, f"los mensajes antiguos cambiaron al llegar el turno {i}"
+        prev = cur
+
+
+def test_los_prompts_exigen_calcular_con_python():
+    from g3g3ai import profiles
+    from g3g3ai.agent_prompt import AGENT_PROMPT
+    assert "Python" in profiles.SMALL_AGENT_PROMPT and "run_command" in profiles.SMALL_AGENT_PROMPT
+    assert "de cabeza" in profiles.SMALL_AGENT_PROMPT
+    assert "Python" in AGENT_PROMPT and "run_command" in AGENT_PROMPT
+    assert "de cabeza" in AGENT_PROMPT
+
+
+def test_llama_cache_ram_y_cache_reuse(env):
+    from g3g3ai import llama
+    assert llama.cache_ram_mib(32 * 1024 ** 3) == 4915      # 15 % de 32 GB de RAM
+    assert llama.cache_ram_mib(64 * 1024 ** 3) == 8192      # tope de 8192 MiB
+    assert llama.cache_ram_mib(1024 ** 3) == 512            # mínimo con RAM desconocida o pequeña
+    cmd = llama.build_cmd("llama-server", "m.gguf", 8080, 8192, 8, 99, "", None, True, 4915)
+    assert cmd[cmd.index("-np") + 1] == "1"                 # una sola ranura, siempre
+    assert cmd[cmd.index("--cache-ram") + 1] == "4915"
+    assert cmd[cmd.index("--cache-reuse") + 1] == "256"
+    cmd2 = llama.build_cmd("llama-server", "m.gguf", 8080, 8192, 8, 99, "", None, False, 4915)
+    assert "--cache-reuse" not in cmd2 and "--cache-ram" in cmd2
+    cmd3 = llama.build_cmd("llama-server", "m.gguf", 8080, 8192, 8, 99, "--cache-ram 100", None, True, 4915)
+    assert cmd3[cmd3.index("--cache-ram") + 1] == "100"      # los «Argumentos extra» mandan
+    # Un modelo que no admite --cache-reuse se recuerda y su aviso no ensucia el log
+    client, cfg, home, tmp = env
+    mgr = llama.LlamaManager(cfg)
+    mgr.model_path = "m.gguf"
+    line = mgr._log_line("cache_reuse is not supported by this context, it will be disabled")
+    assert line and "no admite --cache-reuse" in line and "cache_reuse is not supported" not in line
+    assert "m.gguf" in mgr.no_cache_reuse
+    assert mgr._log_line("llama_cpp: otra línea normal") == "llama_cpp: otra línea normal"
+
+
+def test_llama_guarda_el_motivo_del_contexto_automatico(env):
+    """En Modelos se ve el contexto elegido y por qué («N tokens · cabe en … GB libres»)."""
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    load_model(client, h)
+    params = client.get("/api/llama/status", headers=h).json()["params"]
+    assert params["ctx"] >= 4096 and params.get("ctx_auto") is True
+    assert "tokens" in params.get("ctx_reason", "")

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 import re
+import time
 import uuid
 from typing import AsyncIterator
 
@@ -207,6 +209,27 @@ TOOL_BUDGET_CHARS = 400_000    # ~100k tokens de resultados de herramientas ante
 TRIM_TO = 0.6                  # al recortar se baja hasta el 60 %: así se recorta pocas veces (la caché del proveedor se conserva)
 TRIM_HEAD = 800                # lo que se conserva del principio de un resultado recortado
 TRIMMED_MARK = "[… resto recortado para ahorrar contexto"
+# Modelos locales: el historial es de SOLO-AÑADIR (la caché de prefijo de llama-server reprocesa todo lo que
+# cambie hacia atrás). Sólo se compacta cuando ya no cabe, y de golpe: hasta el 45 % del presupuesto y dejando
+# intacto únicamente el paso actual. Si se recortara «un poco en cada paso», cada petición empezaría distinta a
+# la anterior y el servidor volvería a leer miles de tokens en cada paso (f_keep bajo en el log de llama-server).
+LOCAL_KEEP_STEPS = 1
+LOCAL_TRIM_TO = 0.45
+
+
+def _debug_request(payload: dict) -> None:
+    """G3G3AI_DEBUG_PROMPTS=1: guarda cada petición al modelo (messages + tools) en DATA_DIR/debug/
+    para poder compararlas y ver qué cambia entre una y la siguiente."""
+    if not os.environ.get("G3G3AI_DEBUG_PROMPTS"):
+        return
+    try:
+        from .config import DATA_DIR
+        d = DATA_DIR / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        name = f"req-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}.json"
+        (d / name).write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass  # la depuración nunca debe tumbar una respuesta
 
 
 def _trimmed(text: str) -> str:
@@ -214,9 +237,11 @@ def _trimmed(text: str) -> str:
             "anterior; si vuelves a necesitar ese detalle, léelo de nuevo (por ejemplo con start_line/max_lines).]")
 
 
-def _trim_results(holders: list[tuple[int, object, object]], budget: int) -> None:
+def _trim_results(holders: list[tuple[int, object, object]], budget: int,
+                  keep_steps: int = KEEP_STEPS, target: float = TRIM_TO) -> None:
     """holders: (paso, contenedor, clave) de cada resultado de herramienta, en orden. Recorta los más antiguos
-    (nunca los de los últimos KEEP_STEPS pasos) sólo si los resultados superan el presupuesto."""
+    (nunca los de los últimos `keep_steps` pasos) sólo si los resultados superan el presupuesto; al recortar,
+    baja de golpe hasta `target` veces el presupuesto para no tener que volver a tocarlos en cada paso."""
     def size(h):
         return len(str(h[1][h[2]] or ""))
     if sum(size(h) for h in holders) <= budget:
@@ -224,7 +249,7 @@ def _trim_results(holders: list[tuple[int, object, object]], budget: int) -> Non
     last = max((h[0] for h in holders), default=0)
     total = sum(size(h) for h in holders)
     for step, box, key in holders:
-        if total <= budget * TRIM_TO or step > last - KEEP_STEPS:
+        if total <= budget * target or step > last - keep_steps:
             break
         text = box[key]
         if not isinstance(text, str) or len(text) <= TRIM_HEAD + 200 or TRIMMED_MARK in text:
@@ -238,14 +263,43 @@ def _budget(opts: dict | None) -> int:
     return min(TOOL_BUDGET_CHARS, int(n_ctx * 3 * 0.5)) if n_ctx else TOOL_BUDGET_CHARS
 
 
-def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
+def _pop_tool_image(ctx: T.ToolContext | None) -> tuple[str, str] | None:
+    """(media, base64) que una herramienta dejó para el modelo (p. ej. la captura del navegador). Se consume:
+    sólo se envía una vez, junto al resultado de la llamada que la hizo."""
+    img = getattr(ctx, "tool_image", None) if ctx is not None else None
+    if img is not None:
+        ctx.tool_image = None
+    return img
+
+
+def _prompt_estimate(messages: list[dict], tools: list | None = None) -> int:
+    """Estimación del tamaño del prompt en tokens (≈4 caracteres por token), para avisar mientras se lee.
+    Incluye las definiciones de herramientas, que también se procesan en cada petición."""
+    chars = 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            chars += len(c)
+        elif isinstance(c, list):
+            for blk in c:
+                if isinstance(blk, dict) and isinstance(blk.get("content"), str):
+                    chars += len(blk["content"])
+                elif isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    chars += len(blk["text"])
+    if tools:
+        chars += len(json.dumps(tools, ensure_ascii=False))
+    return chars // 4
+
+
+def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS,
+                 keep_steps: int = KEEP_STEPS, target: float = TRIM_TO) -> None:
     holders, step = [], 0
     for m in msgs:
         if m.get("role") == "assistant":
             step += 1
         elif m.get("role") == "tool":
             holders.append((step, m, "content"))
-    _trim_results(holders, budget)
+    _trim_results(holders, budget, keep_steps, target)
 
 
 def _trim_anthropic(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
@@ -338,7 +392,7 @@ _PROCESS_SESSION = "g3g3ai-" + uuid.uuid4().hex
 
 def auth_headers(p: dict) -> dict:
     from . import __version__
-    h = {"User-Agent": f"G3G3AI/{__version__}"}
+    h = {"User-Agent": f"G3/{__version__}"}
     if p.get("api_key"):
         h["Authorization"] = f"Bearer {p['api_key']}"
     if "opencode.ai" in (p.get("base_url") or ""):
@@ -627,11 +681,19 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
     cjk_ok = any(_CJK.search(str(m.get("content") or "")) for m in messages if m.get("role") == "user")
     used_tools = False
     tail, after_length = "", False   # último carácter mostrado y si el paso anterior se cortó por longitud
+    # Las herramientas se congelan al empezar: si cambiaran entre pasos (p. ej. al activarse un grupo), cambiaría
+    # también el principio del prompt y la caché de prefijo dejaría de servir.
+    tools_spec = ctx.openai_specs() if ctx else None
+    announced = False  # aviso «Leyendo el contexto» una vez, antes de la primera palabra
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600), trust_env=not local) as c:
         for _ in range(steps_for(ctx)):
             # Un paso nuevo (tras herramientas o un aviso) empieza párrafo; una continuación por longitud, no.
             sep_pending, after_length = bool(tail) and not after_length, False
-            _trim_openai(msgs, _budget(opts))
+            if local:
+                # Historial de sólo añadir: no se toca lo ya enviado salvo compactación, y ésta es de golpe.
+                _trim_openai(msgs, _budget(opts), keep_steps=LOCAL_KEEP_STEPS, target=LOCAL_TRIM_TO)
+            else:
+                _trim_openai(msgs, _budget(opts))
             body = {"model": model, "messages": msgs, "stream": True,
                     "temperature": opts.get("temperature"), "max_tokens": max_tokens,
                     "stream_options": {"include_usage": True}}
@@ -641,8 +703,14 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                 body["return_progress"] = True  # llama.cpp informa de cuánto lleva leído del prompt (barra de progreso)
                 if not opts.get("thinking"):
                     body["chat_template_kwargs"] = {"enable_thinking": False}  # Qwen3 y similares: sin «pensar» (más rápido)
-            if ctx:
-                body["tools"] = ctx.openai_specs()
+            if tools_spec is not None:
+                body["tools"] = tools_spec
+            _debug_request({"model": model, "messages": msgs, "tools": tools_spec})
+            if local and not announced:  # si el motor no manda progreso, al menos se ve que está leyendo
+                announced = True
+                est = _prompt_estimate(msgs, tools_spec)
+                if est >= 4000:  # sólo cuando de verdad hay mucho que leer (no en cada mensaje)
+                    yield {"type": "status", "text": f"Leyendo el contexto (~{format(est, ',').replace(',', '.')} tokens)…"}
             content, calls, finish, details = "", {}, None, []
             usage_seen = None
             for attempt in range(3):
@@ -667,6 +735,7 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                             if j.get("timings"):
                                 t = j["timings"]
                                 yield {"type": "stats", "tokens_per_second": t.get("predicted_per_second"),
+                                       "prompt_tokens_per_second": t.get("prompt_per_second"),
                                        "tokens": t.get("predicted_n"), "prompt_tokens": t.get("prompt_n")}
                             elif j.get("usage"):
                                 u = j["usage"]
@@ -820,6 +889,12 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                 yield ev
             for i, k in enumerate(ordered):
                 msgs.append({"role": "tool", "tool_call_id": k["id"] or f"call_{i}", "content": sinks[i][0]})
+            img = _pop_tool_image(ctx)
+            if img:   # la captura del navegador va como imagen del turno siguiente (sólo si el modelo ve imágenes)
+                media, b64 = img
+                msgs.append({"role": "user", "content": [
+                    {"type": "text", "text": "(Captura de pantalla del navegador)"},
+                    {"type": "image_url", "image_url": {"url": f"data:{media};base64,{b64}"}}]})
             if ctx.abort_loop:
                 yield {"type": "content", "text": "\n\n[Detenido: repetí la misma acción varias veces sin avanzar. "
                                                   "Dime cómo quieres que siga.]"}
@@ -838,6 +913,7 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
     continuations = nudges = verifies = 0
     used_tools = False
     tail, after_length = "", False
+    tools_spec = ctx.anthropic_specs() if ctx else None   # congeladas: mismas herramientas en cada paso (caché)
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600)) as c:
         for _ in range(steps_for(ctx)):
             sep_pending, after_length = bool(tail) and not after_length, False
@@ -848,8 +924,9 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     "max_tokens": max(int(opts.get("max_tokens") or 0), ANTHROPIC_MIN_TOKENS)}
             if system:
                 body["system"] = system
-            if ctx:
-                body["tools"] = ctx.anthropic_specs()
+            if tools_spec is not None:
+                body["tools"] = tools_spec
+            _debug_request({"model": model, "system": system, "messages": msgs, "tools": tools_spec})
             blocks: dict[int, dict] = {}
             stop_reason = None
             a_in = 0
@@ -937,6 +1014,11 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                 yield ev
             for b, sk in zip(uses, sinks):
                 results.append({"type": "tool_result", "tool_use_id": b["id"], "content": sk[0]})
+            img = _pop_tool_image(ctx)
+            if img:   # la captura del navegador se adjunta al mismo mensaje de resultados
+                media, b64 = img
+                results.append({"type": "text", "text": "(Captura de pantalla del navegador)"})
+                results.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}})
             msgs.append({"role": "user", "content": results})
             if ctx.abort_loop:
                 yield {"type": "content", "text": "\n\n[Detenido: repetí la misma acción varias veces sin avanzar. "

@@ -62,7 +62,7 @@ final class Shortcuts {
             return new ShortcutInfo.Builder(c, id)
                     .setShortLabel(shortLabel)
                     .setLongLabel(longLabel)
-                    .setIcon(Icon.createWithResource(c, R.drawable.ic_launcher))
+                    .setIcon(Icon.createWithResource(c, R.mipmap.ic_launcher))
                     .setIntent(intent)
                     .build();
         } catch (Exception e) {

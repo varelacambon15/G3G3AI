@@ -1,8 +1,8 @@
-# G3G3AI para Android (versión de prueba)
+# G3 para Android (versión de prueba)
 
 Dos formas de uso:
 
-1. **Conectar a un equipo** (otro equipo con G3G3AI): todas las funciones, incluidos modelos locales,
+1. **Conectar a un equipo** (otro equipo con G3): todas las funciones, incluidos modelos locales,
    agente, búsqueda web y archivos.
 2. **Chat directo con API**: sin equipo encendido. La app habla directamente con el proveedor que elijas, del mismo
    catálogo que el escritorio: **OpenCode Go**, OpenRouter, Claude, OpenAI, DeepSeek, Gemini, Groq, Cerebras, Mistral,
@@ -45,4 +45,4 @@ Dos formas de uso:
 ## Compilar
 `gradle -p android assembleRelease` (Gradle 8.11 y Android SDK 35). GitHub Actions lo hace en cada push.
 
-`termux-install.sh` es otra cosa: ejecuta el servidor G3G3AI completo dentro de Termux (experimental).
+`termux-install.sh` es otra cosa: ejecuta el servidor G3 completo dentro de Termux (experimental).

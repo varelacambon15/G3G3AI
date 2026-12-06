@@ -36,9 +36,10 @@ def main() -> None:
     from .config import DATA_DIR, Config
 
     _fix_stdio(DATA_DIR)
-    ap = argparse.ArgumentParser(prog="G3G3AI")
+    ap = argparse.ArgumentParser(prog="G3")
     ap.add_argument("--headless", action="store_true", help="Sólo servidor, sin ventana")
     ap.add_argument("--browser", action="store_true", help="Abrir en el navegador en vez de en ventana propia")
+    ap.add_argument("--tray", action="store_true", help="Arrancar minimizado en la bandeja (inicio con Windows)")
     ap.add_argument("--port", type=int)
     args = ap.parse_args()
     from .updater import wait_for_previous
@@ -49,8 +50,9 @@ def main() -> None:
     url = f"http://127.0.0.1:{port}/"
 
     server = None
+    app = None
     if _port_in_use(port):
-        print(f"G3G3AI ya está en marcha en el puerto {port}; abriendo la interfaz.")
+        print(f"G3 ya está en marcha en el puerto {port}; abriendo la interfaz.")
     else:
         import uvicorn
 
@@ -67,7 +69,7 @@ def main() -> None:
                 break
             time.sleep(0.1)
         if args.headless:
-            print(f"G3G3AI escuchando en {url} (contraseña: {cfg['token']})")
+            print(f"G3 escuchando en {url} (contraseña: {cfg['token']})")
             try:
                 while t.is_alive():
                     t.join(1)
@@ -77,6 +79,15 @@ def main() -> None:
             return
 
     opened = False
+    extras = None
+    if app is not None:
+        try:
+            from . import desktop_extras
+            extras = desktop_extras.install(cfg, url, app)
+            if extras is not None:
+                extras.attach_routes(app)     # endpoints de la ventana rápida (captura, pegar…)
+        except Exception as e:  # noqa: BLE001  (nunca impedir que arranque)
+            print(f"No se pudieron preparar los extras de escritorio: {e}")
     if not args.browser and not os.environ.get("G3G3AI_NO_WEBVIEW"):
         try:
             import webview  # pywebview
@@ -86,11 +97,41 @@ def main() -> None:
                 webview.settings["ALLOW_DOWNLOADS"] = True     # exportar conversaciones y copias de seguridad
             except Exception:  # noqa: BLE001  (versiones antiguas de pywebview)
                 pass
-            webview.create_window("G3G3AI", url, width=1280, height=840, min_size=(380, 500), text_select=True)
-            webview.start()
+            window = webview.create_window("G3", url, width=1280, height=840, min_size=(380, 500),
+                                           text_select=True, hidden=bool(args.tray))
+            if extras is not None:
+                extras.set_window(window)
+
+                def on_closing():
+                    # Cerrar la ventana la oculta en la bandeja (si el ajuste está activo).
+                    if extras.quitting or not cfg["close_to_tray"]:
+                        extras.close_quick()
+                        extras.stop()
+                        return True
+                    extras.hide_main()
+                    return False
+
+                try:
+                    window.events.closing += on_closing
+                except Exception:  # noqa: BLE001
+                    pass
+
+            def after_start():
+                if extras is not None:
+                    extras.start()
+                if args.tray:
+                    try:
+                        window.hide()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            webview.start(after_start)
             opened = True
         except Exception as e:  # noqa: BLE001
             print(f"No se pudo abrir la ventana propia ({e}); uso el navegador.")
+        finally:
+            if extras is not None:
+                extras.stop()
     if not opened:
         webbrowser.open(url)
         if server:

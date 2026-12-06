@@ -9,7 +9,7 @@ Un plugin es una carpeta con cualquiera de estas piezas:
 
 Se instalan desde un repositorio de GitHub («usuario/repo», o un enlace, también a una subcarpeta) o desde una
 carpeta del equipo. Si el repositorio es un «marketplace» (.claude-plugin/marketplace.json), se instalan los
-plugins que declara. Se guardan en la carpeta de configuración de G3G3AI, en «plugins».
+plugins que declara. Se guardan en la carpeta de configuración de G3, en «plugins».
 """
 from __future__ import annotations
 
@@ -193,7 +193,7 @@ class Plugins:
             raise PluginError("No reconozco el origen: escribe «usuario/repositorio», un enlace de GitHub o una carpeta.")
         owner, repo, ref, sub = m.group(1), m.group(2), m.group(3), (m.group(4) or "").strip("/")
         import httpx
-        h = {"User-Agent": "G3G3AI", **({"Authorization": f"Bearer {token}"} if token else {})}
+        h = {"User-Agent": "G3", **({"Authorization": f"Bearer {token}"} if token else {})}
         url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{ref or ''}".rstrip("/")
         try:
             r = httpx.get(url, headers=h, follow_redirects=True, timeout=60)

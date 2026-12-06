@@ -22,7 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * «Compartir con G3G3AI» desde cualquier app: texto, enlaces, fotos y documentos. Lee lo compartido,
+ * «Compartir con G3» desde cualquier app: texto, enlaces, fotos y documentos. Lee lo compartido,
  * lo guarda en preferencias (con copia en caché, caduca en una hora) y abre el último equipo usado
  * (o el chat directo si no hay equipos); la página lo coloca en el cuadro de texto sin enviarlo.
  */

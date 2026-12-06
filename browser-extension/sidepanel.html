@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>G3</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header>
+    <b>G3</b>
+    <span id="state" class="state"></span>
+    <span class="grow"></span>
+    <button id="open-app" title="Abrir esta conversación en la aplicación">Abrir en G3</button>
+    <button id="open-options" title="URL, contraseña y emparejamiento">Opciones</button>
+  </header>
+  <main id="messages">
+    <p class="hint">Chat con tu G3 local. Con el botón derecho (o los atajos) puedes pedir resúmenes,
+      traducciones o explicaciones de la página que estés viendo.</p>
+  </main>
+  <footer>
+    <textarea id="input" rows="3" placeholder="Escribe un mensaje… (Intro envía, Mayús+Intro salta de línea)"></textarea>
+    <button id="send" class="primary">Enviar</button>
+  </footer>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

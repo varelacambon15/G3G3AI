@@ -1,7 +1,7 @@
-// G3G3AI · Utilidades, API, Markdown, archivos en el chat, estado, acceso y navegación.
+// G3 · Utilidades, API, Markdown, archivos en el chat, estado, acceso y navegación.
 // Parte 1/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 "use strict";
-/* G3G3AI — interfaz web (sin dependencias) */
+/* G3 — interfaz web (sin dependencias) */
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -18,6 +18,7 @@ const h = (tag, attrs = {}, ...kids) => {
 const store = {
   get(k, d) { try { const v = localStorage.getItem("g3:" + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("g3:" + k, JSON.stringify(v)); } catch { /* sin almacenamiento */ } },
+  remove(k) { try { localStorage.removeItem("g3:" + k); } catch { /* sin almacenamiento */ } },
 };
 const fmtSize = (b) => {
   if (!b) return "0 B";
@@ -27,9 +28,157 @@ const fmtSize = (b) => {
 };
 const baseName = (p) => String(p).split(/[\\/]/).pop();
 const joinPath = (dir, name) => dir.replace(/[\\/]+$/, "") + (dir.includes("\\") && !dir.includes("/") ? "\\" : "/") + name;
-function toast(msg, ms = 3500) {
-  const d = h("div", {}, msg); $("#toast").append(d); setTimeout(() => d.remove(), ms);
+function toast(msg, ms = 3500, kind = null) {
+  const node = msg?.nodeType ? msg : String(msg);
+  let k = kind;
+  if (!k) {
+    const s = typeof node === "string" ? node : "";
+    k = /^(⚠|⛔)|\baviso/i.test(s) ? "warn" : /^(✕|Error)|no se pudo|falló|denegad/i.test(s) ? "error" : "ok";
+  }
+  const d = h("div", { class: "t-" + k }, ico({ ok: "check", warn: "alert", error: "x", info: "info" }[k] || "info"), node);
+  $("#toast").append(d); setTimeout(() => d.remove(), ms);
 }
+// Esqueletos de carga (bloques grises animados) en lugar del texto «Cargando…» o spinners.
+// Respeta prefers-reduced-motion (la animación se apaga en style.css).
+function skeleton(lines = 3, { tall = false } = {}) {
+  const box = h("div", { class: "skeleton", "aria-hidden": "true" });
+  const widths = ["w-80", "w-60", "w-40"];
+  for (let i = 0; i < Math.max(1, lines); i++) {
+    box.append(h("div", { class: "sk-line " + (tall && i === 0 ? "tall" : widths[i % widths.length]) }));
+  }
+  return box;
+}
+
+// Errores de proveedor legibles, en un único sitio: los toasts y las tarjetas muestran la frase corta y
+// el texto técnico original queda en «Detalles». Los que no se reconocen se muestran tal cual.
+function providerError(raw) {
+  const s = String(raw ?? "").trim();
+  const m = s.match(/\b(401|403|404|408|429|5\d\d)\b/);
+  const code = m ? Number(m[1]) : 0;
+  let short = "";
+  if (code === 401 || code === 403) short = "La clave no es válida";
+  else if (code === 404) short = "La dirección (URL base) o el modelo no existe";
+  else if (code === 429) short = "Sin cupo ahora: reintenta en un rato";
+  else if (code === 408 || /timeout|timed out|tiempo agotado|no responde/i.test(s)) short = "El proveedor no responde";
+  else if (code >= 500) short = "El proveedor tiene un problema: reintenta en un rato";
+  return { short: short || s, detail: s, mapped: !!short };
+}
+const providerErrorText = (raw) => providerError(raw).short;
+
+// --- Diálogos propios ------------------------------------------------------------------------
+// alert/confirm/prompt del navegador no son fiables en el móvil, en la app Android (WebView) ni
+// en la de escritorio (pywebview). Este diálogo usa <dialog> (foco atrapado, Esc cancela) y se ve
+// igual en todas partes: claro/oscuro, táctil y con el teclado.
+function uiDialog(opts = {}) {
+  const { title = "", text = "", fields = [], accept = "Aceptar", cancel = "Cancelar",
+          danger = false, cancelValue = null, result = (v) => v, acceptValue } = opts;
+  return new Promise((resolve) => {
+    const titleId = "ui-title-" + Math.random().toString(36).slice(2, 8);
+    const form = h("form", { class: "ui-form" });
+    const err = h("p", { class: "ui-error hidden", role: "alert" });
+    const wrap = h("div", { class: "ui-fields" });
+    const els = new Map();
+    const read = () => Object.fromEntries(fields.map((f) => [f.key, els.get(f.key)?.inp.value ?? ""]));
+    const shows = (f, all) => !f.when || !!f.when(all, els);
+    const values = () => {
+      const all = read(), out = {};
+      for (const f of fields) if (shows(f, all)) out[f.key] = all[f.key];
+      return out;
+    };
+    const refresh = () => {
+      const all = read();
+      for (const f of fields) els.get(f.key)?.box.classList.toggle("hidden", !shows(f, all));
+    };
+    for (const f of fields) {
+      const id = "ui-f-" + Math.random().toString(36).slice(2, 8);
+      let inp;
+      if (f.type === "select") {
+        inp = h("select", { id }, (f.options || []).map((o) => {
+          const [v, label] = Array.isArray(o) ? o : [o, o];
+          return h("option", { value: v }, label);
+        }));
+        inp.value = f.value ?? "";
+      } else if (f.type === "textarea") {
+        inp = h("textarea", { id, rows: f.rows || 3, placeholder: f.placeholder || "" }, f.value ?? "");
+      } else if (f.type === "checkbox") {
+        inp = h("input", { id, type: "checkbox", checked: !!f.value });
+      } else {
+        inp = h("input", { id, type: f.type || "text", placeholder: f.placeholder || "", autocomplete: f.autocomplete || "off" });
+        inp.value = f.value ?? "";
+      }
+      const box = h("div", { class: "ui-field" + (f.type === "checkbox" ? " check" : "") },
+        h("label", { for: id }, f.label || ""), inp, f.help ? h("small", { class: "ui-help" }, f.help) : null);
+      els.set(f.key, { box, inp });
+      wrap.append(box);
+      inp.addEventListener("input", () => { err.classList.add("hidden"); refresh(); });
+      inp.addEventListener("change", () => { err.classList.add("hidden"); refresh(); });
+    }
+    const cancelBtn = cancel ? h("button", { type: "button", class: "ghost" }, cancel) : null;
+    const acceptBtn = h("button", { type: "submit", class: "primary" + (danger ? " ui-danger" : "") }, accept);
+    form.append(
+      title ? h("h3", { id: titleId }, title) : null,
+      text ? h("p", { class: "ui-text" }, text) : null,
+      fields.length ? wrap : null,
+      err,
+      h("div", { class: "ui-actions" }, cancelBtn, acceptBtn));
+    const label = title || String(text).split("\n")[0].slice(0, 80);
+    const dlg = h("dialog", { class: "ui-dialog", role: "dialog", "aria-modal": "true",
+      ...(title ? { "aria-labelledby": titleId } : label ? { "aria-label": label } : {}) }, form);
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      try { dlg.close(); } catch { /* ya cerrado */ }
+      dlg.remove();
+      resolve(value);
+    };
+    const submit = () => {
+      const all = read();
+      const missing = fields.find((f) => shows(f, all) && f.required && !String(all[f.key] ?? "").trim());
+      if (missing) {
+        err.textContent = `Completa «${missing.label || missing.key}».`;
+        err.classList.remove("hidden");
+        els.get(missing.key)?.inp.focus();
+        return;
+      }
+      finish(acceptValue !== undefined ? acceptValue : result(values()));
+    };
+    form.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    cancelBtn?.addEventListener("click", () => finish(cancelValue));
+    dlg.addEventListener("cancel", (e) => { e.preventDefault(); finish(cancelValue); });
+    dlg.addEventListener("close", () => { if (!done) finish(cancelValue); });
+    dlg.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      const t = e.target;
+      if (t.tagName === "TEXTAREA" || t.tagName === "BUTTON" || t.tagName === "SELECT") return;
+      e.preventDefault();
+      if (form.requestSubmit) form.requestSubmit(); else submit();
+    });
+    document.body.append(dlg);
+    refresh();
+    dlg.showModal();
+    const first = [...els.values()].map((x) => x.inp).find((x) => x.offsetParent !== null && x.type !== "checkbox");
+    (first || acceptBtn).focus();
+    if (first && first.tagName === "INPUT" && first.type === "text" && first.value) first.select();
+  });
+}
+// Confirmación: devuelve true/false. Con `peligro: true` el botón de aceptar sale en rojo.
+const uiConfirm = (texto, { aceptar = "Aceptar", cancelar = "Cancelar", peligro = false } = {}) =>
+  uiDialog({ text: texto, accept: aceptar, cancel: cancelar, danger: peligro, cancelValue: false, acceptValue: true });
+// Pregunta corta: devuelve el texto o null si se cancela.
+const uiPrompt = (titulo, { valor = "", placeholder = "", ayuda = "", aceptar = "Aceptar", cancelar = "Cancelar" } = {}) =>
+  uiDialog({
+    title: titulo, accept: aceptar, cancel: cancelar, cancelValue: null,
+    fields: [{ key: "value", value: valor, placeholder, help: ayuda }],
+    result: (v) => v.value,
+  });
+// Aviso: espera a que se cierre.
+const uiAlert = (texto, { aceptar = "Cerrar" } = {}) =>
+  uiDialog({ text: texto, accept: aceptar, cancel: null, cancelValue: undefined, result: () => undefined });
+// Formulario corto: campos [{key, label, type, value, placeholder, help, required, options, when}].
+// Devuelve un objeto con los valores o null si se cancela.
+const uiForm = (titulo, campos, { aceptar = "Guardar", cancelar = "Cancelar", peligro = false } = {}) =>
+  uiDialog({ title: titulo, fields: campos, accept: aceptar, cancel: cancelar, danger: peligro, cancelValue: null });
 
 // Copiar al portapapeles: navigator.clipboard sólo existe en conexiones seguras (https o localhost);
 // al entrar por la IP de la red local o desde la app se usa el método clásico.
@@ -53,7 +202,20 @@ async function api(path, opts = {}) {
     o.body = JSON.stringify(o.body); o.headers["Content-Type"] = "application/json";
   }
   const r = await fetch(path, o);
-  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("No autorizado"); }
+  if (r.status === 401 && path !== "/api/login" && !path.startsWith("/api/lock/")) { showLogin(); throw new Error("No autorizado"); }
+  if (r.status === 423) {
+    showLockScreen().catch(() => {});
+    let msg = "G3 está bloqueado";
+    try { const j = await r.json(); msg = j.detail || msg; } catch { /* */ }
+    throw new Error(msg);
+  }
+  if (r.status === 402) {
+    let j = {};
+    try { j = await r.json(); } catch { /* */ }
+    const err = new Error(j.detail || "Tope de gasto alcanzado");
+    err.budgetStop = true; err.spent = j.spent; err.limit = j.limit;
+    throw err;
+  }
   if (!r.ok) {
     let msg = r.statusText;
     try { const j = await r.json(); msg = j.detail || msg; } catch { /* */ }
@@ -104,6 +266,7 @@ document.addEventListener("click", (e) => {
   if (!a || !e.target.closest("#messages")) return;
   e.preventDefault(); fileMenu(a.dataset.path, a);
 });
+let MD_CITES = null, MD_DEPTH = 0;
 function inlineMd(s) {
   const codes = [];
   s = s.replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
@@ -113,15 +276,23 @@ function inlineMd(s) {
     .replace(/~~(.+?)~~/g, "<del>$1</del>")
     .replace(/\[([^\]]+)\]\(file:\/\/\/?([^)]+)\)/g, (_, t, p) => {
       const path = decodeURIComponent(p).replace(/^\/(?=[A-Za-z]:)/, "");
-      return `<a href="#" class="path-link" data-path="${esc(path)}">📄 ${t}</a>`;
+      return `<a href="#" class="path-link" data-path="${esc(path)}">${ico("file").outerHTML} ${t}</a>`;
     })
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  if (MD_CITES?.length) {
+    s = s.replace(/(?<![\w])\[(\d{1,3})\]/g, (m, n) => {
+      const src = MD_CITES.find((x) => Number(x.n) === Number(n));
+      return src && typeof citeChipHtml === "function" ? citeChipHtml(Number(n), src) : m;
+    });
+  }
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => {
     const c = codes[+i].trim();
     return PATH_RX.test(c) ? `<code class="path-link" data-path="${esc(c)}" title="Abrir / descargar">${esc(codes[+i])}</code>` : `<code>${esc(codes[+i])}</code>`;
   });
 }
-function md(src) {
+function md(src, cites) {
+  if (cites !== undefined) MD_CITES = cites;
+  MD_DEPTH++;
   src = src.replace(/\s*<registro_de_herramientas>[\s\S]*?(<\/registro_de_herramientas>|$)/g, "");   // registro interno que el modelo imita
   const lines = src.replace(/\r/g, "").split("\n");
   let out = "", i = 0, para = [];
@@ -178,7 +349,9 @@ function md(src) {
     para.push(l); i++;
   }
   flush();
-  return out;
+  const result = out;
+  if (--MD_DEPTH === 0) MD_CITES = null;
+  return result;
 }
 // Separa <think>…</think> que algunos modelos meten en el contenido.
 function splitThink(text) {
@@ -222,7 +395,17 @@ function closeSide() { document.body.classList.remove("side-open"); }
 const space = () => (S.code ? "code" : "chat");
 const convSpace = (c) => (c && c.kind === "code" ? "code" : "chat");
 const convKey = (sp = space()) => (sp === "code" ? "conv_code" : "conv");
+// Nueva navegación agrupada: Biblioteca (Archivos, Mis instrucciones, Perfiles), Automatizar (Tareas, Equipo)
+// y Configuración (Modelos, Conectores, Ajustes). Las vistas siguen siendo las mismas: sólo cambia cómo se llega.
+const VIEW_GROUP = { files: "library", prompts: "library", profiles: "library",
+                     tasks: "automate", team: "automate",
+                     models: "config", connectors: "config", settings: "config" };
+const GROUP_DEFAULT = { library: "files", automate: "tasks", config: "settings" };
+const VIEW_TITLES = { models: "Modelos", team: "Equipo", connectors: "Conectores", tasks: "Tareas",
+  files: "Archivos", settings: "Ajustes", projects: "Proyectos",
+  prompts: "Mis instrucciones", profiles: "Perfiles" };
 function setView(v, keepConv = false) {
+  if (GROUP_DEFAULT[v]) v = store.get("view_" + v, GROUP_DEFAULT[v]);   // un grupo abre su última pestaña
   S.view = v;
   const real = v === "code" ? "chat" : v;
   const wasCode = !!S.code;
@@ -234,9 +417,18 @@ function setView(v, keepConv = false) {
   if (!keepConv && (v === "chat" || v === "code") && S.conv && convSpace(S.conv) !== v) openSpaceConv();
   else if (!keepConv && (v === "chat" || v === "code") && !S.conv && wasCode !== S.code) openSpaceConv();
   if (wasCode !== S.code && typeof renderConvList === "function") renderConvList();
-  $$("[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
-  $$(".view").forEach((s) => s.classList.toggle("active", s.id === "view-" + real));
-  $("#top-title").textContent = real === "chat" ? (S.conv?.title || (S.code ? "Code" : "")) : { models: "Modelos", team: "Equipo", connectors: "Conectores", tasks: "Tareas", files: "Archivos", settings: "Ajustes", projects: "Proyectos" }[real];
+  const group = VIEW_GROUP[real] || null;
+  if (group) store.set("view_" + group, real);
+  $$("[data-view]").forEach((b) => {
+    const bv = b.dataset.view;
+    b.classList.toggle("active", bv === v || (!!group && bv === group));
+  });
+  $$(".view").forEach((s) => s.classList.toggle("active",
+    s.id === "view-" + real || (!!group && s.id === "view-" + group)));
+  $("#top-title").textContent = real === "chat" ? (S.conv?.title || (S.code ? "Code" : "")) : (VIEW_TITLES[real] || "");
+  // «Deshacer cambios» sólo tiene sentido en la conversación a la que pertenece, no en Modelos/Ajustes…
+  const undoBtn = $("#undo-btn");
+  if (undoBtn) undoBtn.classList.toggle("hidden", real !== "chat" || !S.convId || !(S.changes || []).length);
   closeSide();
   if (S.code && !wasCode) enterCode();
   if (!S.code && typeof closeCodeSheet === "function") closeCodeSheet();
@@ -247,6 +439,8 @@ function setView(v, keepConv = false) {
   if (real === "projects") renderProjects();
   if (real === "team") loadTeam();
   if (real === "connectors") loadConnectors();
+  if (real === "prompts" && typeof renderPromptsPage === "function") renderPromptsPage();
+  if (real === "profiles" && typeof renderProfilesSettings === "function") renderProfilesSettings();
   if (real === "settings") { loadSettings(); if (typeof drawUpdateCard === "function") { drawUpdateCard(); if (!UPD.info) checkUpdate(false, true); } }
   store.set("view", v);
 }
@@ -262,6 +456,8 @@ $("#menu-btn").addEventListener("click", () => {
   else { document.body.classList.remove("side-collapsed"); store.set("collapsed", false); }
 });
 $("#side-collapse").addEventListener("click", () => { document.body.classList.add("side-collapsed"); store.set("collapsed", true); });
+$("#side-search").addEventListener("click", () => { closeSide(); if (typeof openPalette === "function") openPalette(); });
+$("#top-menu-btn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover($("#top-menu"), e.currentTarget); });
 $("#scrim").addEventListener("click", closeSide);
 $("#top-new").addEventListener("click", () => { setView(S.code ? "code" : "chat", true); newChat(); });
 if (store.get("collapsed", false)) document.body.classList.add("side-collapsed");

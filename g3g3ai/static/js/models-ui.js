@@ -1,4 +1,4 @@
-// G3G3AI · Iconos, estado, proveedores, selector de modelos, menús y permisos.
+// G3 · Iconos, estado, proveedores, selector de modelos, menús y permisos.
 // Parte 2/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Iconos (línea, monocromos, como en Claude) ---------------------------------------------------
 const ICON_PATHS = {
@@ -51,6 +51,17 @@ const ICON_PATHS = {
   star: '<path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6z"/>',
   plug: '<path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/>',
   key: '<circle cx="8" cy="15" r="3.5"/><path d="m10.5 12.5 8-8M16 7l2.5 2.5M14 9l2 2"/>',
+  bolt: '<path d="M13 3 5 13.5h5.5L10 21l8-10.5h-5.5L13 3Z"/>',
+  eye: '<path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.8"/>',
+  eyeOff: '<path d="M4 4l16 16"/><path d="M9.5 6.4A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a16 16 0 0 1-2.7 3.4M6.2 8.3A15.7 15.7 0 0 0 2.5 12S6 18 12 18a9.8 9.8 0 0 0 3.3-.6"/><path d="M9.9 9.9a2.8 2.8 0 0 0 3.9 3.9"/>',
+  library: '<path d="M4 19.5V6a1.5 1.5 0 0 1 1.5-1.5H10v15H5.5A1.5 1.5 0 0 1 4 19.5Z"/><path d="M10 4.5h4.5A1.5 1.5 0 0 1 16 6v13.5H10"/><path d="m17.8 8 2.7 10.6"/><path d="M6.8 9h1.4M6.8 12h1.4"/>',
+  external: '<path d="M14 4h6v6"/><path d="m20 4-8.5 8.5"/><path d="M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
+  shield: '<path d="M12 3.5 5 6v5.5c0 4.4 2.8 7.6 7 9 4.2-1.4 7-4.6 7-9V6l-7-2.5Z"/><path d="m9 12 2 2 4-4"/>',
+  flask: '<path d="M9.5 3h5M10.5 3v5.2L5.2 17.4A2 2 0 0 0 7 20.5h10a2 2 0 0 0 1.8-3.1L13.5 8.2V3"/><path d="M7.5 14.5h9"/>',
+  skip: '<path d="M5 5.5v13l9-6.5-9-6.5Z"/><path d="M18 5.5v13"/>',
+  // Iconos añadidos para lote 17 (reemplazan emojis)
+  starOutline: '<path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6z" fill="none" stroke="currentColor" stroke-width="1.7"/>',
+  hourglass: '<path d="M6 4h12M6 4v16M6 20h12M10 8v8M14 8v8"/>',
 };
 function ico(name, cls = "") {
   const s = document.createElement("span");
@@ -77,12 +88,13 @@ const TOOL_UI = {
   build_exe: ["terminal", "Compiló", "Compilando", "script"], web_search: ["globe", "Buscó en la web", "Buscando en la web", "query"],
   fetch_url: ["globe", "Abrió", "Abriendo", "url"], mail_search: ["mail", "Buscó en el correo", "Buscando en el correo", "query"],
   mail_read: ["mail", "Leyó el correo", "Leyendo el correo", "id"], mail_save_attachments: ["clip", "Guardó adjuntos en", "Guardando adjuntos en", "folder"],
-  compare_dirs: ["folder", "Comparó carpetas", "Comparando carpetas", "a"], system_info: ["cpu", "Consultó el equipo", "Consultando el equipo", null],
+  compare_dirs: ["folder", "Comparó carpetas", "Comparando carpetas", "a"], system_info: ["cpu", "Consultó este ordenador", "Consultando este ordenador", null],
   delegate: ["users", "Ayudante", "Ayudante trabajando", "task"], delegate_edit: ["users", "Ayudante (copia aislada)", "Ayudante trabajando", "task"],
   apply_patch: ["check", "Aplicó la propuesta", "Aplicando la propuesta", "id"], github: ["git", "GitHub", "GitHub", "action"],
-  request_folder_access: ["lock", "Pidió acceso a", "Pidiendo acceso a", "path"], app_settings: ["gear", "Ajustes", "Ajustes", "action"], team_delegate: ["users", "Delegó en", "Delegando en", "member"], diagnose: ["check", "Comprobó G3G3AI", "Comprobando G3G3AI", null], steam_games: ["cube", "Juegos de Steam", "Juegos de Steam", "query"],
+  request_folder_access: ["lock", "Pidió acceso a", "Pidiendo acceso a", "path"], app_settings: ["gear", "Ajustes", "Ajustes", "action"], team_delegate: ["users", "Delegó en", "Delegando en", "member"], diagnose: ["check", "Comprobó G3", "Comprobando G3", null], steam_games: ["cube", "Juegos de Steam", "Juegos de Steam", "query"],
   game_diagnostics: ["cube", "Diagnosticó", "Diagnosticando", "game"], generate_image: ["image", "Generó una imagen", "Generando una imagen", null],
   ask_local_model: ["cpu", "Consultó el modelo local", "Consultando el modelo local", null],
+  browser: ["globe", "Navegador", "Navegador", null],
 };
 
 // --- Estado general ----------------------------------------------------------------------
@@ -91,7 +103,7 @@ async function refreshStatus() {
     S.status = await api("/api/status");
     const l = S.status.llama, pill = $("#status-pill");
     pill.className = "pill " + l.state;
-    pill.textContent = { ready: "● " + l.model, loading: "◌ cargando…", error: "✕ error", stopped: "○ sin modelo local" }[l.state];
+    pill.textContent = { ready: "● " + l.model, loading: "◌ cargando…", error: "error", stopped: "○ sin modelo local" }[l.state];
     pill.title = l.error || l.model_path || "";
     if (S.view === "models") renderLlamaStatus();
     updateModelBtn();
@@ -104,12 +116,30 @@ const MS = { favs: [], hidden: [], catalog: [] };  // catalog: [{value, label, g
 // Modelos que no sirven para chatear (embeddings): fuera de los dos selectores.
 const EMBEDDING_RE = /(^|[-_./:])(embedding|embeddings|embed)([-_./:]|$)/i;
 const isEmbeddingModel = (name) => EMBEDDING_RE.test(String(name || ""));
+// Modelos que no son de conversación (voz, proyectores) y modelos de imagen: se muestran aparte.
+const NONCHAT_RE = /(^|[-_./:])(asr|whisper|embedding|embeddings|embed|mmproj|tts|vad|parakeet|sensevoice|kokoro|piper|xtts|bark|vocoder)([-_./:]|$)/i;
+const isNonChatModel = (name) => NONCHAT_RE.test(String(name || ""));
+const IMAGE_MODEL_RE = /(^|[-_.])(sd|sdxl|flux|stable-diffusion|z-image|qwen-image|wan)([-_.\d]|$)/i;
+const isImageModel = (name) => IMAGE_MODEL_RE.test(String(name || ""));
+// ¿Hay motor y algún modelo de chat descargado? Si no, «Modelo local» no debe parecer disponible.
+async function localModelInfo() {
+  const l = S.status?.llama;
+  if (!l) return { ok: true };   // aún no hay estado: no marcarlo como roto por error
+  if (!l.binary) return { ok: false, reason: "sin motor — instálalo en Modelos" };
+  if (l.model) return { ok: true };
+  try {
+    const files = await api("/api/models/local");
+    const chat = files.filter((m) => !m.mmproj && !isNonChatModel(m.name) && !isImageModel(m.name));
+    if (chat.length) return { ok: true };
+  } catch { /* sin lista: se marca como no disponible */ }
+  return { ok: false, reason: "sin modelo — carga uno en Modelos" };
+}
 // Agrupación común al selector del chat y al de Tareas: Favoritos primero y luego un grupo por proveedor.
 // Los ocultos no salen, salvo el valor ya elegido (para no perderlo al editarlo).
 function modelMenuGroups(prev) {
   const groups = [];
   const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
-  if (favs.length) groups.push(["⭐ Favoritos", favs]);
+  if (favs.length) groups.push(["Favoritos", favs]);
   const byGroup = new Map();
   for (const m of MS.catalog) {
     if (MS.favs.includes(m.value)) continue;
@@ -141,13 +171,16 @@ async function loadProviders() {
   const prev = store.get("model", "local::local");
   updateAutoTitle();
   const lm = S.status?.llama?.model;
-  MS.catalog = [{ value: "local::local", label: lm ? `${lm}` : "Modelo local (cárgalo en Modelos)", group: "Local (llama.cpp)", pid: "local" }];
+  const local = await localModelInfo();
+  const localLabel = lm ? `${lm}` : local.ok ? "Modelo local (cárgalo en Modelos)" : `Modelo local — ${local.reason}`;
+  MS.catalog = [{ value: "local::local", label: localLabel, group: "Local (llama.cpp)", pid: "local",
+    disabled: !local.ok, note: local.ok ? "" : local.reason }];
   const empty = [];
   for (const p of S.providers.filter((p) => !["local", "auto"].includes(p.id) && p.enabled)) {
     let models = S.models[p.id];
     if (!models) {
       try { models = S.models[p.id] = await api(`/api/providers/${p.id}/models`); }
-      catch (e) { models = []; toast(`${p.name}: ${e.message}`); }
+      catch (e) { models = []; toast(`${p.name}: ${providerErrorText(e.message)}`); }
     }
     if (!models.length) empty.push(p.name);
     for (const m of models) {
@@ -166,14 +199,14 @@ function renderModelSelect(prev, empty = []) {
     const g = h("optgroup", { label: group });
     for (const m of items) {
       // En «Favoritos» se añade siempre el proveedor; en el resto sólo si el nombre se repite.
-      const label = group === "⭐ Favoritos" ? `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}` : m.label;
-      g.append(h("option", { value: m.value }, label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
+      const label = group === "Favoritos" ? `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}` : m.label;
+      g.append(h("option", { value: m.value, disabled: m.disabled || null }, label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
     }
     sel.append(g);
   }
   for (const name of empty) sel.append(h("optgroup", { label: name }, h("option", { disabled: true }, "(sin modelos — revisa la clave API)")));
   const nHidden = MS.catalog.filter((m) => MS.hidden.includes(m.value)).length;
-  sel.append(h("optgroup", { label: "──────" }, h("option", { value: "__manage__" }, "⚙ Gestionar modelos…" + (nHidden ? ` (${nHidden} ocultos)` : ""))));
+  sel.append(h("optgroup", { label: "──────" }, h("option", { value: "__manage__" }, "Gestionar modelos…" + (nHidden ? ` (${nHidden} ocultos)` : ""))));
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
   updateFavButton();
 }
@@ -199,7 +232,8 @@ function renderTaskModelSelect() {
 // --- Selector de modelos con buscador ---------------------------------------------------------
 const shortModel = (m) => {
   if (!m) return "Elige un modelo";
-  if (m.pid === "local") return S.status?.llama?.model ? S.status.llama.model.replace(/\.gguf$/i, "") : "Modelo local";
+  if (m.pid === "local") return m.note ? `Modelo local · ${m.note}`
+    : S.status?.llama?.model ? S.status.llama.model.replace(/\.gguf$/i, "") : "Modelo local";
   return m.label.split("/").pop();
 };
 function updateModelBtn() {
@@ -207,10 +241,14 @@ function updateModelBtn() {
   const auto = $("#auto-toggle").checked;
   const m = MS.catalog.find((x) => x.value === $("#model-select").value);
   b.querySelector(".mb-name").textContent = auto ? "Auto (local ↔ API)" : shortModel(m);
-  b.title = auto ? "En modo Auto el modelo se elige solo; desactívalo en ⚙ para elegir" : (m ? `${m.label} · ${m.group} — Ctrl+Mayús+M` : "Elegir modelo");
+  b.title = auto ? "En modo Auto el modelo se elige solo; desactívalo en el menú «+» para elegir" : (m ? `${m.label} · ${m.group} — Ctrl+Mayús+M` : "Elegir modelo");
   b.disabled = auto;
 }
 function pickModel(value) {
+  const item = MS.catalog.find((x) => x.value === value);
+  if (item?.disabled) { toast(item.note || "Ese modelo no está disponible", 5000); return; }
+  const retry = !!S.retryAfterModel;
+  S.retryAfterModel = false;
   setTimeout(() => refreshUsage(), 0);
   const sel = $("#model-select");
   if (![...sel.options].some((o) => o.value === value)) renderModelSelect(value);   // un modelo oculto también se puede elegir
@@ -218,12 +256,13 @@ function pickModel(value) {
   const rec = [value, ...store.get("recent_models", []).filter((x) => x !== value)].slice(0, 5);
   store.set("recent_models", rec);
   updateModelBtn(); closeModelPicker();
+  if (retry && !S.streaming) setTimeout(() => send("", [], true), 0);   // desde la tarjeta de error: reintentar con el nuevo
 }
-function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("pointerup", pickerOutside, true); }
+function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("pointerup", pickerOutside, true); S.retryAfterModel = false; }
 function pickerOutside(e) { if (!e.target.closest("#model-picker") && !e.target.closest("#model-btn")) closeModelPicker(); }
 function openModelPicker() {
   if ($("#model-picker")) { closeModelPicker(); return; }
-  if ($("#auto-toggle").checked) { toast("Estás en modo Auto: desactívalo en ⚙ para elegir modelo"); return; }
+  if ($("#auto-toggle").checked) { toast("Estás en modo Auto: desactívalo en el menú «+» para elegir modelo"); return; }
   const cur = $("#model-select").value;
   const search = h("input", { type: "search", placeholder: "Buscar modelo o proveedor…", autocomplete: "off" });
   const list = h("div", { class: "mp-list", role: "listbox" });
@@ -244,7 +283,7 @@ function openModelPicker() {
         MS.favs = fav ? MS.favs.filter((x) => x !== m.value) : [...MS.favs, m.value];
         MS.hidden = MS.hidden.filter((x) => x !== m.value);
         renderModelSelect(); draw(); await saveModelPrefs();
-      } }, fav ? "★" : "☆"));
+      } }, ico("star")));
     rows.push({ el, value: m.value });
     return el;
   };
@@ -308,7 +347,7 @@ function updateFavButton() {
   updateModelBtn();
   const v = $("#model-select").value, on = MS.favs.includes(v);
   const b = $("#fav-btn");
-  b.textContent = on ? "★" : "☆"; b.classList.toggle("on", on);
+  b.replaceChildren(ico("star")); b.classList.toggle("on", on);
   b.title = on ? "Quitar de favoritos" : "Marcar este modelo como favorito";
   b.disabled = !v || v === "__manage__" || $("#auto-toggle").checked;
 }
@@ -318,7 +357,7 @@ $("#fav-btn").addEventListener("click", async () => {
   MS.favs = MS.favs.includes(v) ? MS.favs.filter((x) => x !== v) : [...MS.favs, v];
   MS.hidden = MS.hidden.filter((x) => x !== v);
   renderModelSelect(v); await saveModelPrefs();
-  toast(MS.favs.includes(v) ? "⭐ Añadido a favoritos" : "Quitado de favoritos");
+  toast(MS.favs.includes(v) ? "Añadido a favoritos" : "Quitado de favoritos");
 });
 // Ventana «Gestionar modelos»
 function openModelsDialog() { $("#md-search").value = ""; renderModelsDialog(); $("#models-dialog").showModal(); $("#md-search").focus(); }
@@ -339,16 +378,19 @@ function renderModelsDialog() {
     box.append(h("div", { class: "md-group" },
       h("b", { class: "grow" }, `${group} `, h("span", { class: "muted" }, `(${models.length})`)),
       h("button", { class: "ghost small", title: "Oculta todos menos los favoritos",
-        onclick: () => update(() => { MS.hidden = [...new Set([...MS.hidden, ...values.filter((v) => !MS.favs.includes(v))])]; }) }, "🙈 Ocultar todos"),
-      h("button", { class: "ghost small", onclick: () => update(() => { MS.hidden = MS.hidden.filter((x) => !values.includes(x)); }) }, "👁 Mostrar todos")));
+        onclick: () => update(() => { MS.hidden = [...new Set([...MS.hidden, ...values.filter((v) => !MS.favs.includes(v))])]; }) }, ico("eyeOff"), " Ocultar todos"),
+      h("button", { class: "ghost small", title: "Vuelve a mostrarlos en el selector",
+        onclick: () => update(() => { MS.hidden = MS.hidden.filter((x) => !values.includes(x)); }) }, ico("eye"), " Mostrar todos")));
     for (const m of models) {
       const fav = MS.favs.includes(m.value), hid = MS.hidden.includes(m.value);
       box.append(h("div", { class: "md-row" + (hid ? " hidden-model" : "") },
         h("span", { class: "grow md-name" }, m.label.replace(/^(💻|☁) /, "")),
         h("button", { class: "icon-btn" + (fav ? " star-on" : ""), title: fav ? "Quitar de favoritos" : "Añadir a favoritos",
-          onclick: () => update(() => { MS.favs = fav ? MS.favs.filter((x) => x !== m.value) : [...MS.favs, m.value]; if (!fav) MS.hidden = MS.hidden.filter((x) => x !== m.value); }) }, fav ? "★" : "☆"),
+          "aria-label": fav ? "Quitar de favoritos" : "Añadir a favoritos",
+          onclick: () => update(() => { MS.favs = fav ? MS.favs.filter((x) => x !== m.value) : [...MS.favs, m.value]; if (!fav) MS.hidden = MS.hidden.filter((x) => x !== m.value); }) }, ico("star")),
         h("button", { class: "icon-btn", title: hid ? "Mostrar en el selector" : "Ocultar del selector",
-          onclick: () => update(() => { MS.hidden = hid ? MS.hidden.filter((x) => x !== m.value) : [...MS.hidden, m.value]; if (!hid) MS.favs = MS.favs.filter((x) => x !== m.value); }) }, hid ? "🙈" : "👁")));
+          "aria-label": hid ? "Mostrar en el selector" : "Ocultar del selector",
+          onclick: () => update(() => { MS.hidden = hid ? MS.hidden.filter((x) => x !== m.value) : [...MS.hidden, m.value]; if (!hid) MS.favs = MS.favs.filter((x) => x !== m.value); }) }, ico(hid ? "eyeOff" : "eye"))));
     }
   }
 }
@@ -359,6 +401,7 @@ $("#model-select").addEventListener("change", (e) => {
     e.target.value = lastModel || store.get("model", "local::local"); updateFavButton(); openModelsDialog(); return;
   }
   lastModel = e.target.value; store.set("model", e.target.value); updateFavButton();
+  setTimeout(() => { if (typeof refreshContext === "function") refreshContext(); }, 0);  // el medidor depende del modelo
 });
 function currentModel() {
   if ($("#auto-toggle").checked) return { provider: "auto", model: "auto" };
@@ -375,8 +418,6 @@ function updateAutoTitle() {
 }
 $("#auto-toggle").checked = store.get("auto", false);
 $("#auto-toggle").addEventListener("change", (e) => { store.set("auto", e.target.checked); updateAutoTitle(); updateFavButton(); });
-$("#web-toggle").checked = store.get("web", false);
-$("#web-toggle").addEventListener("change", (e) => store.set("web", e.target.checked));
 $("#tools-toggle").checked = store.get("tools", true);   // el agente viene activado: sin él el modelo no puede ver nada del equipo
 $("#tools-toggle").addEventListener("change", (e) => store.set("tools", e.target.checked));
 
@@ -385,43 +426,79 @@ function togglePopover(menu, btn) {
   const open = menu.classList.contains("hidden");
   $$(".popover").forEach((p) => p.classList.add("hidden"));
   $$(".round-btn").forEach((b) => b.classList.remove("open"));
-  if (open) { menu.classList.remove("hidden"); btn.classList.add("open"); }
+  if (open) {
+    menu.classList.remove("hidden"); btn.classList.add("open");
+    // Los menús altos (el «+», con dos secciones) nunca deben salirse por arriba de la ventana
+    if (menu.classList.contains("pop-menu")) {
+      const top = btn.getBoundingClientRect().top;
+      menu.style.maxHeight = Math.max(180, Math.round(top - 16)) + "px";
+    }
+  }
 }
 $("#plus-btn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover($("#plus-menu"), e.currentTarget); });
-$("#tools-btn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover($("#tools-menu"), e.currentTarget); });
 $$(".popover").forEach((p) => p.addEventListener("click", (e) => e.stopPropagation()));
-$$("#plus-menu > button, #tools-menu > button").forEach((b) => b.addEventListener("click", () => {
+$$("#plus-menu > button, #top-menu > button").forEach((b) => b.addEventListener("click", () => {
   $$(".popover").forEach((p) => p.classList.add("hidden")); $$(".round-btn").forEach((x) => x.classList.remove("open"));
 }));
 document.addEventListener("click", () => { $$(".popover").forEach((p) => p.classList.add("hidden")); $$(".round-btn").forEach((b) => b.classList.remove("open")); });
 const MODE_HINT = { normal: "Pregunta según Ajustes", plan: "Sólo lee y propone un plan; no cambia nada", edits: "Edita archivos sin preguntar; los comandos sí preguntan" };
 $("#mode-select").value = store.get("mode", "normal");
 $("#mode-select").addEventListener("change", (e) => { store.set("mode", e.target.value); renderActiveTools(); });
+// Chips junto al cuadro de mensaje: SOLO aparecen cuando algo no está en su valor normal y el × lo devuelve a él.
+function stateChip(label, title, clear) {
+  return h("button", { class: "state-chip", title, onclick: clear },
+    h("span", { class: "chip-label" }, label), h("span", { class: "chip-x", "aria-hidden": "true" }, ico("x")));
+}
 function renderActiveTools() {
-  const box = $("#active-tools"); box.innerHTML = "";
+  const box = $("#active-tools"); if (!box) return;
+  box.innerHTML = "";
   const mode = $("#mode-select").value;
   $("#mode-hint").textContent = MODE_HINT[mode];
-  if (mode !== "normal" && $("#tools-toggle").checked) {
-    box.append(h("span", { title: "Pulsa para volver al modo normal", onclick: () => { $("#mode-select").value = "normal"; $("#mode-select").dispatchEvent(new Event("change")); } },
-      (mode === "plan" ? "📝 Plan" : "✏ Ediciones") + " ✕"));
+  const toolsOn = $("#tools-toggle").checked;
+  const th = $("#tools-hint");
+  if (th) th.textContent = toolsOn ? "Archivos y comandos (con tu permiso)" : "Desactivado: sólo conversación";
+  // El valor actual de los permisos vive en el menú «+», sección «Cómo trabaja»
+  const slot = $("#perm-slot");
+  if (slot) { slot.innerHTML = ""; if (toolsOn) slot.append(permChip()); }
+  if (S.temp || S.conv?.kind === "temp") {
+    box.append(stateChip("Chat temporal", "No se guarda en el historial, la memoria ni la sincronización. Pulsa × para salir",
+      () => { setView(S.code ? "code" : "chat", true); newChat(); }));
   }
-  const items = [["auto-toggle", "Auto"], ["web-toggle", "Web"], ["tools-toggle", "Agente"]];
-  let any = false;
-  for (const [id, label] of items) {
-    if (!$("#" + id).checked) continue;
-    any = true;
-    box.append(h("span", { title: "Pulsa para desactivar", onclick: () => { $("#" + id).checked = false; $("#" + id).dispatchEvent(new Event("change")); } }, label + " ✕"));
+  if (mode !== "normal" && toolsOn) {
+    box.append(stateChip(mode === "plan" ? "Modo Plan" : "Aceptar ediciones",
+      mode === "plan" ? "Sólo lee y propone un plan. Pulsa × para volver al modo normal" : "Edita archivos sin preguntar. Pulsa × para volver al modo normal",
+      () => { $("#mode-select").value = "normal"; $("#mode-select").dispatchEvent(new Event("change")); }));
   }
-  $("#tools-btn").classList.toggle("on", any || (mode !== "normal" && $("#tools-toggle").checked));
-  if ($("#tools-toggle").checked) box.append(permChip());
+  if ($("#auto-toggle").checked) {
+    box.append(stateChip("Auto", "El modelo se elige solo en cada mensaje. Pulsa × para desactivarlo",
+      () => { $("#auto-toggle").checked = false; $("#auto-toggle").dispatchEvent(new Event("change")); }));
+  }
+  if (!toolsOn) {
+    box.append(stateChip("Agente desactivado", "La IA no puede ver archivos ni ejecutar comandos. Pulsa × para activarlo",
+      () => { $("#tools-toggle").checked = true; $("#tools-toggle").dispatchEvent(new Event("change")); }));
+  }
+  const pv = typeof profileValue === "function" ? profileValue() : "";
+  if (pv) {
+    const p = (typeof PERSONAS !== "undefined" ? PERSONAS : []).find((x) => x.id === pv);
+    box.append(stateChip("Perfil: " + (p ? p.name : pv), "Este chat usa un perfil de uso. Pulsa ✕ para quitarlo",
+      () => { const sel = $("#profile-select"); if (sel) { sel.value = ""; sel.dispatchEvent(new Event("change")); } renderActiveTools(); }));
+  }
+  if (S.settings?.full_control) {
+    box.append(stateChip("Control total", "La IA puede trabajar en todo el ordenador. Pulsa ✕ para desactivarlo",
+      async () => {
+        try { S.settings = await api("/api/settings", { method: "PUT", body: { full_control: false } }); toast("Control total desactivado"); }
+        catch (e) { toast(e.message, 6000); }
+        renderActiveTools();
+      }));
+  }
 }
 // --- Nivel de permisos en el propio chat: Manual / Semi-auto / Auto ----------------------------------
 const PERM_LEVELS = {
-  manual: { label: "Manual", icon: "🔒", desc: "Te pregunta antes de cada comando y de cada cambio en tus archivos.",
+  manual: { label: "Manual", icon: "lock", desc: "Te pregunta antes de cada comando y de cada cambio en tus archivos.",
             set: { ai_write: "ask", ai_commands: "ask", commands_trusted: false } },
-  semi: { label: "Semi-auto", icon: "🤝", desc: "Crea y edita en tus carpetas y ejecuta lo habitual (python, pruebas, git de lectura) sin preguntar; pregunta ante lo nuevo o arriesgado.",
+  semi: { label: "Semi-auto", icon: "users", desc: "Crea y edita en tus carpetas y ejecuta lo habitual (python, pruebas, git de lectura) sin preguntar; pregunta ante lo nuevo o arriesgado.",
           set: { ai_write: "ask", ai_commands: "ask", commands_trusted: true } },
-  auto: { label: "Auto", icon: "⚡", desc: "Hace lo que haga falta sin preguntar (siempre dentro de tus carpetas; lo peligroso se sigue bloqueando).",
+  auto: { label: "Auto", icon: "bolt", desc: "Hace lo que haga falta sin preguntar (siempre dentro de tus carpetas; lo peligroso se sigue bloqueando).",
           set: { ai_write: "auto", ai_commands: "auto", commands_trusted: true } },
 };
 function permLevel(st) {
@@ -429,9 +506,22 @@ function permLevel(st) {
   if (st.ai_write === "auto" && st.ai_commands === "auto") return "auto";
   return st.commands_trusted ? "semi" : "manual";
 }
+// Modo de permisos ACTUAL, en el lenguaje de Ajustes: lo muestra el chip de la barra del chat.
+function permModeLabel(st = S.settings) {
+  if (($("#mode-select")?.value || "normal") === "plan") return "Plan";   // modo Plan: sólo lectura
+  if (!st) return null;
+  if (st.full_control) return "Control total";
+  const w = st.ai_write, c = st.ai_commands;
+  if (w === "ask" || c === "ask") return "Preguntar";
+  if (w === "auto" && c === "auto") return "Automático";
+  return "Desactivado";
+}
 function permChip() {
   const lvl = permLevel(S.settings) || "manual", L = PERM_LEVELS[lvl];
-  const chip = h("span", { class: "perm-chip perm-" + lvl, title: "Permisos del agente: " + L.desc, onclick: (e) => { e.stopPropagation(); permMenu(chip); } }, L.icon + " " + L.label + " ▾");
+  const mode = permModeLabel() || "Permisos";
+  const chip = h("span", { class: "perm-chip perm-" + lvl,
+    title: `Permisos actuales: ${mode}. Pulsa para cambiarlos (Ajustes → Permisos). ${L.desc}`,
+    onclick: (e) => { e.stopPropagation(); permMenu(chip); } }, ico(L.icon), h("span", {}, " " + mode + " ▾"));
   if (!S.settings) api("/api/settings").then((st) => { S.settings = st; renderActiveTools(); }).catch(() => {});
   return chip;
 }
@@ -445,31 +535,32 @@ function permMenu(anchor) {
       try { S.settings = await api("/api/settings", { method: "PUT", body: L.set }); toast(`Permisos: ${L.label}`); }
       catch (e) { toast(e.message, 6000); }
       renderActiveTools();
-    } }, h("span", { class: "pm-ico" }, L.icon), h("span", { class: "pm-text" }, h("b", {}, L.label), h("small", {}, L.desc)))));
+    } }, h("span", { class: "pm-ico" }, ico(L.icon)), h("span", { class: "pm-text" }, h("b", {}, L.label), h("small", {}, L.desc)))));
   document.body.append(menu);
   const r = anchor.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, r.left)) + "px";
   menu.style.top = Math.max(8, r.top - menu.offsetHeight - 6) + "px";
   setTimeout(() => document.addEventListener("pointerup", function off(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("pointerup", off); } }), 0);
 }
-["auto-toggle", "web-toggle", "tools-toggle"].forEach((id) => $("#" + id).addEventListener("change", renderActiveTools));
+["auto-toggle", "tools-toggle"].forEach((id) => $("#" + id).addEventListener("change", renderActiveTools));
 
 // --- Deshacer los cambios que la IA hizo en archivos ------------------------------------------
 async function refreshChanges() {
   const b = $("#undo-btn");
   if (!S.convId) { b.classList.add("hidden"); S.changes = []; if (S.code) renderCodeChanges(); return; }
+  if (!(S.view === "chat" || S.view === "code")) { b.classList.add("hidden"); return; }   // fuera de la conversación: oculto
   try {
     const { files } = await api(`/api/conversations/${S.convId}/changes`);
     S.changes = files;
     b.classList.toggle("hidden", !files.length);
-    b.textContent = `↩ Deshacer cambios (${files.length})`;
+    b.replaceChildren(ico("rewind"), ` Deshacer cambios de la IA (${files.length})`);
   } catch { b.classList.add("hidden"); S.changes = []; }
   codeState.diffs = {};
   if (S.code) renderCodeChanges();
 }
 $("#undo-btn").addEventListener("click", async () => {
-  const list = (S.changes || []).map((c) => (c.created ? "🆕 se borrará: " : "↩ se restaurará: ") + c.path).join("\n");
-  if (!confirm(`Los archivos que la IA tocó en esta conversación volverán a como estaban antes:\n\n${list}\n\n(No se pueden deshacer los comandos que haya ejecutado.) ¿Continuar?`)) return;
+  const list = (S.changes || []).map((c) => (c.created ? "Se borrará: " : "Se restaurará: ") + c.path).join("\n");
+  if (!(await uiConfirm(`Los archivos que la IA tocó en esta conversación volverán a como estaban antes:\n\n${list}\n\n(No se pueden deshacer los comandos que haya ejecutado.) ¿Continuar?`, { aceptar: "Deshacer", peligro: true }))) return;
   try {
     const r = await api(`/api/conversations/${S.convId}/undo`, { method: "POST" });
     toast(`Deshecho: ${r.restored.length} restaurados, ${r.deleted.length} borrados` + (r.failed.length ? `, ${r.failed.length} con problemas` : ""), 5000);
@@ -549,7 +640,7 @@ async function openUsagePanel() {
     if (pm.allowance) rows.push(["Descontado del cupo del plan", money(pm.allowance)]);
     rows.push(["Cobrado (fuera del plan)", money(pm.cost)]);
     if (pm.list_cost) rows.push(["Valor a precio normal", money(pm.list_cost)]);
-    pop.append(h("div", { class: "usage-month" }, h("b", {}, "Desde G3G3AI este mes"),
+    pop.append(h("div", { class: "usage-month" }, h("b", {}, "Desde G3 este mes"),
       ...rows.map(([k, v]) => h("div", { class: "meter-head" }, h("span", {}, k), h("span", {}, v)))));
   }
   if (month?.budget) pop.append(h("p", { class: "muted small" }, `Gasto total del mes: ${money(month.total.cost)} de tu límite de ${money(month.budget)}.`));
@@ -575,7 +666,7 @@ function modelInfoCard(m) {
   const card = h("div", { class: "mp-card-in" });
   card.append(h("b", {}, i.name || shortModel(m)), h("small", { class: "muted" }, m.group));
   if (m.pid === "local") {
-    card.append(h("p", {}, "Se ejecuta en tu equipo con llama.cpp: gratis, sin Internet y privado (nada sale del ordenador)."),
+    card.append(h("p", {}, "Se ejecuta en tu ordenador con llama.cpp: gratis, sin Internet y privado (nada sale del ordenador)."),
       h("p", { class: "muted small" }, "Más lento y menos capaz que los grandes modelos por API; ideal para lo privado o sin conexión. Se cambia en «Modelos»."));
     return card;
   }
@@ -593,7 +684,7 @@ function modelInfoCard(m) {
     const mu = i.go.monthly;
     const val = typeof mu === "number" ? mu : mu && typeof mu === "object" ? (mu.go ?? Object.values(mu)[0]) : null;
     if (typeof val === "number") facts.push(["Cupo en Go", `$${val}/mes si sólo usas este modelo (≈ $${(val / 5).toFixed(0)} cada 5 h)` + (mu && typeof mu === "object" && mu["go-plus"] ? ` · Go Plus $${mu["go-plus"]}` : "")]);
-    if (i.go.training) facts.push(["⚠ Privacidad", "entrena con tus peticiones"]);
+    if (i.go.training) facts.push(["Privacidad (atención)", "entrena con tus peticiones"]);
     else if (i.go.zdr) facts.push(["Privacidad", "no guarda tus datos"]);
     if (i.go.limited_regions) facts.push(["Regiones", "no disponible en algunos países"]);
   }

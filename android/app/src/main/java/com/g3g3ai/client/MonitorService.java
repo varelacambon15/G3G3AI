@@ -19,7 +19,7 @@ import org.json.JSONObject;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Servicio en primer plano («G3G3AI está respondiendo…») que vigila /api/activity mientras el PC
+ * Servicio en primer plano («G3 está respondiendo…») que vigila /api/activity mientras el PC
  * genera una respuesta y la app está en segundo plano o con la pantalla bloqueada: por cada
  * respuesta terminada o error nuevo lanza una notificación, y también cuando hay aprobaciones
  * pendientes. Se detiene cuando no queda nada en marcha (o a los 60 minutos).
@@ -76,18 +76,18 @@ public class MonitorService extends Service {
     private void createChannels() {
         if (Build.VERSION.SDK_INT < 26) return;
         NotificationManager nm = getSystemService(NotificationManager.class);
-        NotificationChannel estado = new NotificationChannel(CH_STATE, "G3G3AI en marcha", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel estado = new NotificationChannel(CH_STATE, "G3 en marcha", NotificationManager.IMPORTANCE_LOW);
         estado.setDescription("Aviso discreto mientras el PC genera una respuesta y la app está en segundo plano");
         nm.createNotificationChannel(estado);
-        NotificationChannel avisos = new NotificationChannel(CH_ALERTS, "Respuestas de G3G3AI", NotificationManager.IMPORTANCE_DEFAULT);
+        NotificationChannel avisos = new NotificationChannel(CH_ALERTS, "Respuestas de G3", NotificationManager.IMPORTANCE_DEFAULT);
         avisos.setDescription("Avisa cuando una respuesta termina o la IA necesita tu permiso");
         nm.createNotificationChannel(avisos);
     }
 
     private void goForeground() {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH_STATE) : new Notification.Builder(this);
-        b.setSmallIcon(R.drawable.ic_launcher)
-                .setContentTitle("G3G3AI está respondiendo…")
+        b.setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("G3 está respondiendo…")
                 .setContentText("Te avisaremos cuando termine o necesite tu permiso.")
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
@@ -177,7 +177,7 @@ public class MonitorService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, (title + "|" + cid).hashCode(), open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH_ALERTS) : new Notification.Builder(this);
-        b.setSmallIcon(R.drawable.ic_launcher)
+        b.setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(clip(title, 80))
                 .setContentText(clip(text, 200))
                 .setStyle(new Notification.BigTextStyle().bigText(clip(text, 600)))

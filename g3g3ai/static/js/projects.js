@@ -1,4 +1,4 @@
-// G3G3AI · Adjuntos, proyectos e instrucciones por conversación.
+// G3 · Adjuntos, proyectos e instrucciones por conversación.
 // Parte 5/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Adjuntos --------------------------------------------------------------------------
 const isImage = (name) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name || "");
@@ -6,8 +6,8 @@ const fileUrl = (path) => "/api/files/download?" + qs({ path, inline: true });
 function renderAttachments() {
   const c = $("#attachments"); c.innerHTML = "";
   S.attachments.forEach((a, i) => c.append(h("span", { class: "chip" },
-    isImage(a.name) ? h("img", { class: "thumb", src: fileUrl(a.path), alt: "" }) : "📎 ", a.name,
-    h("button", { onclick: () => { S.attachments.splice(i, 1); renderAttachments(); } }, "✕"))));
+    isImage(a.name) ? h("img", { class: "thumb", src: fileUrl(a.path), alt: "" }) : ico("clip"), a.name,
+    h("button", { onclick: () => { S.attachments.splice(i, 1); renderAttachments(); } }, ico("x")))));
 }
 function addAttachment(path) {
   if (!S.attachments.some((a) => a.path === path)) S.attachments.push({ path, name: baseName(path) });
@@ -48,11 +48,14 @@ function projectName(id) { return PJ.list.find((p) => p.id === id)?.name; }
 async function renderProjects() {
   const page = $("#projects-page"); page.innerHTML = "";
   if (PJ.cur) return renderProject(PJ.cur);
+  page.replaceChildren(skeleton(3));           // esqueleto mientras carga la lista
   await loadProjects();
+  page.innerHTML = "";
   page.append(h("div", { class: "page-head" }, h("h1", { class: "page-title" }, "Proyectos"),
     h("button", { class: "primary", onclick: newProject }, ico("plus"), "Nuevo proyecto")));
   if (!PJ.list.length) {
     page.append(h("div", { class: "card proj-empty" },
+      ico("project", "empty-ico"),
       h("h2", {}, "Agrupa tu trabajo"),
       h("p", { class: "muted" }, "Un proyecto reúne conversaciones sobre un mismo tema con unas instrucciones y unos documentos que la IA tiene siempre presentes: tus plantillas, criterios, el contrato de referencia… Así no tienes que adjuntarlos ni explicarlos en cada conversación."),
       h("button", { class: "primary", onclick: newProject }, "Crear el primero")));
@@ -65,7 +68,8 @@ async function renderProjects() {
       (p.last_used ? ` · ${ago(p.last_used * 1000)}` : ""))))));
 }
 async function newProject() {
-  const name = prompt("Nombre del proyecto"); if (!name?.trim()) return;
+  const name = await uiPrompt("Nuevo proyecto", { placeholder: "Nombre del proyecto", ayuda: "Podrás cambiarlo y añadir instrucciones y documentos después." });
+  if (!name?.trim()) return;
   try { const p = await api("/api/projects", { method: "POST", body: { name: name.trim() } }); await loadProjects(); openProject(p.id); }
   catch (e) { toast(e.message); }
 }
@@ -78,8 +82,12 @@ async function renderProject(id) {
   page.innerHTML = "";
   $("#top-title").textContent = p.name;
   const save = async (fields) => {
-    try { Object.assign(p, await api(`/api/projects/${id}`, { method: "PATCH", body: fields })); loadProjects(); toast("Guardado", 1500); }
-    catch (e) { toast(e.message, 6000); }
+    $("#toast")?.replaceChildren();   // avisos anteriores (p. ej. «Equipo guardado») no deben tapar este
+    try {
+      Object.assign(p, await api(`/api/projects/${id}`, { method: "PATCH", body: fields }));
+      loadProjects();
+      toast("Guardado", 1500);
+    } catch (e) { toast(e.message, 6000); }
   };
   const name = h("input", { class: "proj-name", value: p.name, onchange: () => name.value.trim() && save({ name: name.value.trim() }) });
   const instr = h("textarea", { rows: 6, placeholder: "Por ejemplo: «Soy técnico de RRHH. Responde en tablas cuando compares datos y cita siempre de qué documento sale cada cifra.»" }, p.instructions || "");
@@ -95,9 +103,27 @@ async function renderProject(id) {
     docs.innerHTML = "";
     if (!p.files.length) docs.append(h("p", { class: "muted" }, "Aún no hay documentos. Añade los que la IA deba consultar siempre (PDF, Word, Excel, texto…)."));
     for (const f of p.files) docs.append(h("div", { class: "proj-doc" }, ico("doc"), h("span", { class: "grow", title: f }, baseName(f)),
-      h("button", { class: "icon-btn", title: "Quitar del proyecto", onclick: async () => { await save({ files: p.files.filter((x) => x !== f) }); drawDocs(); } }, "✕")));
+      h("button", { class: "icon-btn", title: "Quitar del proyecto", "aria-label": "Quitar del proyecto", onclick: async () => { await save({ files: p.files.filter((x) => x !== f) }); drawDocs(); } }, ico("x"))));
   };
   drawDocs();
+  const searchIn = h("input", { type: "search", placeholder: "Busca una palabra en los documentos…", "aria-label": "Buscar en los documentos del proyecto" });
+  const searchOut = h("div", { class: "proj-search-out" });
+  let searchTimer = 0;
+  const runSearch = async () => {
+    const q = searchIn.value.trim();
+    searchOut.innerHTML = "";
+    if (q.length < 2) return;
+    try {
+      const r = await api(`/api/projects/${id}/search?` + qs({ q }));
+      if (!r.results?.length) { searchOut.append(h("p", { class: "muted small" }, "Sin resultados en los documentos.")); return; }
+      for (const hit of r.results) {
+        searchOut.append(h("div", { class: "proj-hit" },
+          h("small", { class: "muted" }, `(${baseName(hit.path)}${hit.page ? `, pág. ${hit.page}` : ""})`),
+          h("p", {}, hit.text.length > 480 ? hit.text.slice(0, 480) + "…" : hit.text)));
+      }
+    } catch (e) { searchOut.append(h("p", { class: "muted small" }, e.message)); }
+  };
+  searchIn.addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 250); });
   const convs = h("div", { class: "proj-convs" });
   if (!p.conversations.length) convs.append(h("p", { class: "muted" }, "Todavía no hay conversaciones en este proyecto."));
   for (const c of p.conversations) convs.append(h("button", { class: "proj-conv", onclick: () => { setView("chat"); openConversation(c.id); } },
@@ -113,10 +139,15 @@ async function renderProject(id) {
           h("div", { class: "row" }, teamSel, h("button", { class: "ghost small", onclick: () => setView("team") }, "Editar equipos"))),
         h("div", { class: "card" }, h("h2", {}, "Documentos"), docs,
           h("button", { class: "ghost small", onclick: () => openPicker("Añadir documento al proyecto", async (path) => {
+            const chk = await api("/api/files/exists?" + qs({ path })).catch(() => ({ exists: true }));
+            if (!chk.exists) { toast(`«${baseName(path)}» ya no existe en esa carpeta. Elige otro documento.`, 7000); return; }
             if (!p.files.includes(path)) { await save({ files: [...p.files, path] }); drawDocs(); }
           }) }, ico("plus"), "Añadir documentos")),
+        h("div", { class: "card" }, h("h2", {}, "Buscar en los documentos"),
+          h("p", { class: "muted small" }, "La IA los consulta por fragmentos y cita el archivo y la página. Aquí puedes comprobar qué encontraría."),
+          searchIn, searchOut),
         h("button", { class: "ghost small danger", onclick: async () => {
-          if (!confirm(`¿Borrar el proyecto «${p.name}»? Sus conversaciones se conservan, fuera del proyecto.`)) return;
+          if (!(await uiConfirm(`¿Borrar el proyecto «${p.name}»? Sus conversaciones se conservan, fuera del proyecto.`, { aceptar: "Borrar", peligro: true }))) return;
           await api(`/api/projects/${id}`, { method: "DELETE" }); PJ.cur = null; renderProjects(); loadConversations();
         } }, "Borrar proyecto"))));
 }
@@ -169,7 +200,7 @@ async function loadPicker(path) {
     const ul = $("#picker-list"); ul.innerHTML = "";
     for (const e of d.entries.filter((x) => !S.pickFolder || x.is_dir)) ul.append(h("li", { onclick: () => {
       if (e.is_dir) loadPicker(e.path); else if (!S.pickFolder) { pickFile(e.path); $("#picker").close(); }
-    } }, h("span", { class: "name" }, (e.is_dir ? "📁 " : "📄 ") + e.name), e.is_dir ? null : h("span", { class: "sub" }, fmtSize(e.size))));
+    } }, h("span", { class: "name" }, ico(e.is_dir ? "folder" : "file"), " " + e.name), e.is_dir ? null : h("span", { class: "sub" }, fmtSize(e.size))));
   } catch (e) { toast(e.message); }
 }
 async function uploadFiles(fileList, dir) {

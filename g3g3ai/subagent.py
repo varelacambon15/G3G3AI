@@ -95,6 +95,19 @@ def _text(p: Path) -> str | None:
         return None
 
 
+def diff_of(src: Path, changes: dict) -> str:
+    """Diff unificado de unos cambios {rel: {base, new}} contra los archivos del original."""
+    parts = []
+    for rel, c in sorted(changes.items()):
+        old = _text(src / rel) if c["base"] is not None else ""
+        new = c["new"] or ""
+        d = "".join(difflib.unified_diff((old or "").splitlines(keepends=True), new.splitlines(keepends=True),
+                                          f"a/{rel}" if c["base"] is not None else "/dev/null",
+                                          f"b/{rel}" if c["new"] is not None else "/dev/null", n=2))
+        parts.append(d or f"(sin cambios de texto en {rel})")
+    return "".join(parts)[:MAX_DIFF_CHARS]
+
+
 def collect_patch(src: Path, copy: Path, manifest: dict[str, str]) -> dict:
     """Compara la copia con el original. {changes: {rel: {base, new}}, diff, skipped}."""
     changes: dict[str, dict] = {}
@@ -114,15 +127,7 @@ def collect_patch(src: Path, copy: Path, manifest: dict[str, str]) -> dict:
     for rel, base in manifest.items():
         if rel not in seen:
             changes[rel] = {"base": base, "new": None}  # borrado
-    parts = []
-    for rel, c in sorted(changes.items()):
-        old = _text(src / rel) if c["base"] is not None else ""
-        new = c["new"] or ""
-        d = "".join(difflib.unified_diff((old or "").splitlines(keepends=True), new.splitlines(keepends=True),
-                                          f"a/{rel}" if c["base"] is not None else "/dev/null",
-                                          f"b/{rel}" if c["new"] is not None else "/dev/null", n=2))
-        parts.append(d or f"(sin cambios de texto en {rel})")
-    return {"changes": changes, "diff": "".join(parts)[:MAX_DIFF_CHARS], "skipped": skipped}
+    return {"changes": changes, "diff": diff_of(src, changes), "skipped": skipped}
 
 
 def new_patch_id() -> str:

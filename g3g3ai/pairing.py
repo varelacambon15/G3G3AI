@@ -4,7 +4,7 @@
   (POST /api/pair). Tras 5 intentos fallidos se bloquea 1 minuto.
 - QR: lleva un enlace http a la página /m del propio PC (cualquier cámara lo abre): ahí se elige «Abrir en la app»
   o «Usar en el navegador».
-- Descubrimiento: el PC contesta por UDP (puerto 8799) a «¿hay algún G3G3AI?» con su nombre y puerto, para que la
+- Descubrimiento: el PC contesta por UDP (puerto 8799) a «¿hay algún G3?» con su nombre y puerto, para que la
   app los encuentre sola en la misma red. No revela ningún secreto.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ CODE_TTL = 600
 MAX_FAILS = 5
 LOCK_SECONDS = 60
 DISCOVERY_PORT = 8799
-DISCOVERY_QUERY = b"G3G3AI?"
+DISCOVERY_QUERY = b"G3?"
 
 
 class PairError(Exception):
@@ -31,6 +31,7 @@ class Pairing:
     def __init__(self):
         self._code: str | None = None
         self._expires = 0.0
+        self._used: str | None = None
         self._fails = 0
         self._locked_until = 0.0
         self._lock = threading.Lock()
@@ -39,6 +40,7 @@ class Pairing:
         with self._lock:
             self._code = f"{secrets.randbelow(1_000_000):06d}"
             self._expires = time.time() + CODE_TTL
+            self._used = None
             self._fails = 0
             return self._code, self._expires
 
@@ -57,10 +59,15 @@ class Pairing:
             code = "".join(ch for ch in str(code or "") if ch.isdigit())
             if self._code and now < self._expires and secrets.compare_digest(code, self._code):
                 self._code, self._fails = None, 0
+                self._used = code
                 return
             self._fails += 1
             if self._fails >= MAX_FAILS:
                 self._locked_until, self._fails = now + LOCK_SECONDS, 0
+            if self._used and self._code is None:
+                if secrets.compare_digest(code, self._used):
+                    raise PairError("Este código ya se usó. Pide uno nuevo en el PC (Ajustes → Acceso).")
+                raise PairError("Código incorrecto.")
             if not self._code or now >= self._expires:
                 raise PairError("El código ha caducado. Pide uno nuevo en el PC (Ajustes → Acceso).")
             raise PairError("Código incorrecto.")
@@ -125,7 +132,7 @@ def start_discovery(get_info) -> threading.Thread | None:
 
 
 PAGE = """<!doctype html><html lang="es"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Conectar con G3G3AI</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Conectar con G3</title>
 <style>
 :root{color-scheme:light dark;--bg:#faf9f5;--fg:#1f1e1d;--mut:#75716a;--acc:#c2603f;--card:#fff;--bd:#e6e3da}
 @media(prefers-color-scheme:dark){:root{--bg:#262624;--fg:#f1efe8;--mut:#a9a59b;--card:#30302d;--bd:#444}}
@@ -136,8 +143,8 @@ color:var(--fg);text-decoration:none;font-size:16px;margin:10px 0;width:100%;box
 .btn.p{background:var(--acc);border-color:var(--acc);color:#fff}small{color:var(--mut)}#msg{color:#c0392b;min-height:1.4em}
 </style></head><body><main>
 <h1>Conectar con __NAME__</h1>
-<p>Elige cómo quieres usar G3G3AI en este móvil.</p>
-<a class="btn p" href="__INTENT__">Abrir en la app de G3G3AI</a>
+<p>Elige cómo quieres usar G3 en este móvil.</p>
+<a class="btn p" href="__INTENT__">Abrir en la app de G3</a>
 <small>Si no la tienes: <a href="https://github.com/varelacambon15/G3G3AI/releases/latest">descargar la app</a>.</small>
 <button class="btn" id="web">Usar en el navegador</button>
 <div id="msg"></div>

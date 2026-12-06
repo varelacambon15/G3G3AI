@@ -14,9 +14,270 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-06 (tarde-noche) — Integración 16, 17, 17b, 18 y 19 + commit de seguridad (director: Claude Opus 5.5)
+
+- **Integrados** (detalle en sus entradas): 16 datos/ajustes, 17 reorganización de la interfaz, 17b marca «G3» +
+  instalador Inno Setup + zip portátil, 18 comodidad, 19 gasto/bloqueo/diagnóstico.
+- **Correcciones del director al revisar:**
+  - 19: `Config.update_public` ya no acepta claves de bloqueo (se podía quitar el PIN guardando Ajustes); test nuevo.
+  - 17+19: tarjeta de bloqueo en la pestaña «Permisos»; `budget_monthly`/`budget_hard_stop` en «Datos y dispositivos».
+  - 17b: bloque `_PORTATIL` duplicado en `config.py`; iconos binarios restaurados tras la fusión; **9 URLs rotas** del
+    instalador (`g3-setup.iss`, `extras.json`) corregidas y fijadas a versiones reales: llama.cpp b13028 (CPU/Vulkan),
+    whisper.cpp b5907 + modelo de `ggerganov/whisper.cpp`, FFmpeg 7.1.1 (GyanD), Python 3.12.16 (pbs 20261201),
+    MinGit 2.56.1.2, stable-diffusion.cpp master-1202 (Vulkan), Tesseract 5.4.0 (UB-Mannheim en GitHub), Kokoro
+    (thewh1teagle/kokoro-onnx). Las 22 URLs responden.
+- **Decisiones del usuario:** nombre visible «G3», icono monograma naranja `#E2703A` (interno sigue `g3g3ai`);
+  instalador + zip portátil (sin `.exe` suelto ni puente de actualización: instalará a mano); modelo incluido solo
+  Gemma 4 E2B (~3,1 GB con visión); en Control total la gestión de modelos no pregunta salvo si el disco quedaría
+  con < 5 GB.
+- **Pendiente:** lote 20 parte A en curso (Radeon), 21B en curso (programas del PC), luego 20 resto, 20b
+  (buscador/recomendador/tarjetas `propose_options`), 21A, 22, 23, 25 y 24 (consolidación). Antes de la release:
+  auditoría completa del director y corrección directa. Las versiones fijadas del instalador deberían regenerarse en
+  la compilación (anotado para el 24). SHA-256 de los extras salvo Gemma: sin rellenar.
+- **Verificación:** suites por lote en verde (último completo del 18: 386 passed, 6 skipped).
+
+## 2026-12-06 · OpenCode (coder) — Lote 18: comodidad de uso diario
+
+**Objetivo:** atajos de teclado con chuleta, búsqueda con resaltado en Ajustes, conversaciones muy largas
+fluidas (paginación) y pequeñas comodidades (borradores, arrastrar y soltar, pegar imagen).
+
+**Hecho:**
+
+- **Buscador de Ajustes (ya existía, completado):** el filtrado sin acentos, entre pestañas y con Esc ya
+  funcionaba (y la paleta Ctrl+K ya buscaba ajustes). Añadido el **resaltado de la coincidencia**:
+  `<mark data-hl>` en los textos de las opciones visibles (`settings.js`, `highlightSettingMatches`),
+  con restauración limpia al borrar la búsqueda.
+- **Atajos y chuleta (`main.js`, `index.html`):** nuevos **Ctrl+N** (nueva conversación), **Ctrl+Mayús+S**
+  (barra lateral), **Ctrl+,** (Ajustes), **Ctrl+/** (chuleta), **Ctrl+Mayús+C** (copiar última respuesta),
+  **Ctrl+Mayús+;** (copiar último bloque de código) y **↑** en el cuadro vacío (editar el último mensaje).
+  Diálogo «Atajos de teclado» agrupado (General/Conversación), también en el menú «⋯» (`#top-shortcuts`)
+  y en la paleta Ctrl+K; muestra **⌘ en Mac**. Los atajos que ya existían (Ctrl+K, Ctrl+Mayús+O/M/I,
+  Esc para detener, Mayús+Tab, dictado) se han dejado como estaban. El diálogo se registra en la lista
+  de atajos del sistema de escritorio vía texto, sin capturar los atajos reservados del navegador
+  (Ctrl+N y Ctrl+Mayús+C no llegan a la página en Chrome; sí en la app de escritorio y Android).
+- **Conversaciones largas:** `GET /api/conversations/{cid}` admite ahora **`?limit=N&before=<id exclusivo>`**
+  y devuelve `total`, `offset` (índice absoluto del primer mensaje) y `has_more`; las ramas se siguen
+  calculando con la lista completa (índices de `branchNav` intactos). `openConversation` pide una ventana
+  de 40 (centrada en el mensaje buscado cuando hay salto desde búsqueda) y el botón «Ver anteriores»
+  **carga del servidor** (`?before=`) en vez de sólo repintar del caché; el pintado parcial que ya existía
+  se queda igual cuando la conversación entera está en memoria (p. ej. tras una rama). Búsqueda, exportar,
+  checkpoints y reenganche del streaming no cambian de endpoint.
+  **Medición (600 mensajes sintéticos, local):** API completa 86 ms / 158 KB → ventana 8 ms / 11 KB
+  (~11× más rápida, ~14× menos datos); apertura completa navegación→pintado: **74-100 ms** (40 mensajes
+  pintados, botón «Ver 560 mensajes anteriores»).
+- **Comodidades (`chat.js`):** **borrador por conversación** (`draft:<cid>` en localStorage; se guarda al
+  escribir, al cambiar de conversación, al ocultar la página; se limpia al enviar o encolar; guarda que no
+  pisa el borrador persistido antes de la primera carga), **arrastrar y soltar en toda la ventana** (velo
+  «Suelta para adjuntar» con `body.dropping`; no duplica si el cuadro de mensajes ya gestionó la caída) y
+  **pegar imagen del portapapeles** en el cuadro y fuera de él (sólo imágenes, sin robar Ctrl+V a otros
+  campos).
+- **CSS (`style.css`):** velo de arrastre, resaltado `mark[data-hl]` y estilos del diálogo de atajos (`kbd`).
+- **Tests:** `tests/test_lote18.py` — 3 de API (ventana, `?before=`, 404) y 4 de interfaz (buscador con
+  resaltado y Esc; chuleta con Ctrl+/ y desde el menú; borrador al cambiar de conversación; 600 mensajes
+  abren en <1 s con ventana de 40 y carga del servidor al pulsar «Ver anteriores»).
+- **README:** sección Atajos ampliada y mención de borradores/arrastrar/pegar.
+
+**Pendiente / notas:** la ventana con salto por búsqueda carga el mensaje buscado y ~20 mensajes después
+(no hay paginación hacia delante); Ctrl+N y Ctrl+Mayús+C son reservados del navegador Chrome (funcionan en
+la app y en WebView); `sw.js` sin lista de precacheado, no hace falta versión nueva para los JS cambiados.
+
+## 2026-12-06 · OpenCode (coder) — Lote 17b: nueva marca «G3» con icono naranja
+
+**Objetivo:** la app pasa a llamarse **G3** en todo lo que ve el usuario, con el icono naranja mandarina
+`#E2703A` (maestro en `scratchpad/g3icon/g3-icon.svg`, ya generado) y acento de interfaz naranja. Sin tocar
+compatibilidad de datos: paquete `g3g3ai`, carpetas de datos/config, `g3g3ai.db`, `.g3bak`, cabeceras API,
+`applicationId` Android, ID de extensión, claves de configuración, esquema UDP de descubrimiento (`"G3G3AI?"`)
+ni User-Agent del móvil.
+
+**Hecho:**
+
+- **Nombre visible:** «G3» en título/`<title>`, barra lateral, diálogos, avisos, bandeja y ventana rápida
+  (estáticos + Java Android), extensión del navegador (name/short_name, títulos), app Android
+  (`android:label`), README (título y textos; línea «Antes llamada G3G3AI»), ejecutable e instalador
+  (`packaging/g3g3ai.spec` → `G3.exe` / `G3.app` en modo carpeta COLLECT también en Windows y Linux).
+  Quedan sólo usos internos justificados (rutas `~/G3G3AI-*`, `G3G3AI.md`, env vars `G3G3AI_*`, repo URL,
+  `APP_ID "G3G3AI.Desktop"`, nombres en minúscula `g3g3ai` de módulo/MCP/tipos de mensaje).
+- **Iconos:** copiados de `scratchpad/g3icon/out/` a `g3g3ai/static/` (icon.svg + PNG 32/192/512, añadidos al
+  `manifest.webmanifest`), `packaging/` (icon.ico multi-tamaño + icon.png, usado por bandeja y PyInstaller),
+  `browser-extension/icons/` (añadidos al `manifest.json`, versión 1.1.0) y `android/app/src/main/res/`
+  (mipmap-* y adaptativo anydpi-v26 con fondo `#E2703A`); manifest Android con `android:icon`/`roundIcon`
+  apuntando a mipmap, Java usa `R.mipmap.ic_launcher`, vector azul antiguo retirado. `versionCode 19`,
+  `versionName "0.47.0"`.
+- **Acento AA:** `--accent: #e2703a` (claro) / `#e8865a` (oscuro); los botones con texto blanco usan tonos más
+  oscuros `--accent-btn` (#b0572d claro → **4.94:1**, #ba5a2c oscuro → **4.58:1**, ambos ≥ 4.5:1 AA verificado
+  con getComputedStyle). Pantalla de bienvenida: icono naranja + «G3».
+- **Instalador y portátil (Windows):** `packaging/g3-setup.iss` (Inno Setup 6.5+: por usuario sin admin en
+  `{localappdata}\Programs\G3`, menú Inicio + escritorio opcional, casilla «Iniciar G3 con Windows» que escribe
+  el mismo valor `Run\G3` que la app, cierra G3 de forma ordenada antes de instalar, componentes descargados
+  de sus fuentes oficiales con tamaños, SHA-256 verificado con GetSHA256, licencias en `licencias\`,
+  desinstalador que pregunta si se conservan conversaciones/ajustes (por defecto SÍ) y limpia restos visibles de
+  `G3G3AI.exe`). `packaging/extras.json` fija versiones/sumas (fuente común del instalador, del zip portátil y
+  de `fetch_extras.py`, que ahora lee de ahí y verifica SHA-256). Zip portátil con `portable.txt`: `config.py`
+  guarda datos y ajustes en `datos\` al lado del exe. Gemma 4 E2B Q4_K_M + mmproj-F16 (nombres/SHA-256 reales
+  de HF, repos `unsloth`) a `<programa>\modelos`; si está, `models_dir` apunta allí y el modelo se autocarga al
+  primer arranque (`last_model`/`autoload_last_model`); si no, el asistente de primer arranque actúa de
+  recomendador.
+- **Actualizaciones:** `updater.py` distingue instalada (descarga `G3-Setup-<versión>.exe`, `/VERYSILENT
+  /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS` tras cerrar la app; el instalador la reabre) y portátil (zip que se
+  copia encima conservando `datos\`; en Linux `G3-linux-x64-portable.tar.gz` cambiando la carpeta). Sin puente
+  para versiones antiguas: no se publica `G3G3AI.exe`.
+- **CI y script local:** `build.yml` compila en modo carpeta, prueba `dist\G3\G3.exe` y el portátil, instala
+  Inno Setup (choco) y publica `G3-Setup-<versión>.exe`, `G3-windows-portable.zip`,
+  `G3-linux-x64-portable.tar.gz`, `G3G3AI-macos.zip` (sin renombrar) y `G3-android.apk`. `compilar-windows.ps1`
+  genera el portátil y avisa si falta Inno Setup (entonces sólo zip); `.bat` actualizado.
+- **Autostart migrado:** `desktop_extras.py` usa valor `G3` y borra el `G3G3AI` antiguo al activar (sin
+  duplicados). **Capturas:** `docs/capturas/principal-{claro,oscuro}.png` (Playwright, script
+  `packaging/capturas_ui.py`).
+- **Tests:** `test_app.py` (updater con releases falsas para instalada y portátil, fetch_extras desde
+  extras.json, carpeta protegida sigue siendo `G3G3AI`) y `test_desktop_extras.py` (migración de la clave Run).
+
+**Pendientes / riesgos:**
+
+- Sumas SHA-256 vacías en `extras.json` para la mayoría de extras (sólo Gemma y mmproj tienen la real de HF):
+  la verificación se activa al rellenarlas; hasta entonces esos extras se descargan sin verificación (se avisa
+  por consola). Completar con las sumas oficiales de cada fuente.
+- URLs de extras con versión fijada a ojo (llama.cpp y sd.cpp usan `releases/latest/download/<nombre>`, que
+  exige que el nombre del asset encaje; si cambia el patrón, `fetch_extras.py` lo avisa y la app puede
+  descargar el componente luego). Revisar en la primera compilación de CI.
+- El instalador (.iss) requiere Inno Setup 6.5+ por `GetSHA256`; no se ha podido compilar el .iss aquí (no hay
+  ISCC en este equipo).
+- «Gemma ~1,5 GB» del encargo: el Q4_K_M real pesa ~3,1 GB + mmproj (~1 GB); el texto de la casilla refleja el
+  tamaño real.
+
+**Verificación:** pytest completo en verde (ver abajo), `node --check` de los JS tocados, JSON de la extensión
+y XML de Android válidos, `grep -ri G3G3AI` sólo con usos internos justificados, capturas claro/oscuro con
+contraste AA del acento.
+
+---
+
+## 2026-12-06 · OpenCode (coder) — Lote 14: agente, equipo, tareas y navegador (correcciones de auditoría)
+
+
+**Objetivo:** corregir los hallazgos de `audit/informe_agente.md` (A2, M1-M4, B1-B5, B8, UX-1/4/5) sin tocar A1
+(codificación de `__main__.py`) ni B7 (borrar conversación en curso), que lleva otro lote.
+
+**Hecho:**
+
+- **A2 (documentación honesta):** los permisos por defecto SIGUEN en «Automático» (decisión del usuario); se
+  corrigen `README.md` (permisos, control total, comandos, juegos, MCP y «pasos máximos = 100»), la ayuda del
+  diálogo MCP en `panels.js` y la descripción de `run_command` en `tools.py`.
+- **M1** `tools.py::_protected_reasons`: los argumentos de texto de `mcp__*` barren SIEMPRE las rutas
+  protegidas (nuevo `_text_values`) y dan `PROTECTED_REASON` → obliga a preguntar aunque sea «Automático».
+- **M2** `tools.py::run_batch`: `finally` que cancela las tareas paralelas lanzadas al cancelar el turno.
+- **M3** `server.py::run_task`: `except Exception` → `_stop_task_run(task)` antes de devolver «Falló»;
+  `tasks.py::chat_attempt` cuenta `effect_*` al LLEGAR cada `tool_call`/`tool_result` (el `done` lo confirma).
+- **M4** `browser.py`: `DANGEROUS` ampliada (compra, pedido, finalizar, aceptar, términos, suscri*, donar,
+  order, place order, buy now…), `select` analiza también el texto de la OPCIÓN y `press` Enter es sensible
+  cuando la página tiene formularios (`page_forms` se guarda en el snapshot).
+- **B1** `TaskStore.delete(tid, with_convs)` + `GET /api/tasks` con `convs` + `DELETE …?with_convs=1`; el
+  diálogo de `panels.js` ofrece «Borrar también sus N conversaciones» (marcada por defecto, con `uiForm`).
+- **B2** «Permitir siempre aquí» persiste en la tabla nueva `conv_allow` (`db.conv_allow/add_conv_allow/
+  clear_conv_allow`): el servidor lo recupera al abrir la conversación y lo guarda con `ToolContext.on_allow`.
+  Nunca ampara rutas protegidas ni acciones sensibles (siguen preguntando).
+- **B3** `chat.js::notifyApproval(ev, cid)`: si la aprobación es de OTRA conversación, toast global con
+  botón «Ir» (y notificación del sistema).
+- **B4** `server.py`: los eventos `approval` entran en `trace` y `approval_result` les pone `state`
+  (approved/denied/expired) → quedan en `meta.tools` y se pintan en solo lectura.
+- **B5** `Files.search` con `SEARCH_DEADLINE` (60 s) y `truncated/reason` como `grep`; el aviso llega en la
+  propia herramienta y en `/api/files/search` (`local-models.js` lo enseña).
+- **B8** `tasks.py`: bloqueo de instancia única por carpeta de datos (`scheduler.lock` con PID vivo;
+  `acquire_instance_lock`/`release_instance_lock`). Si otra instancia viva ya lo tiene, este proceso NO arranca
+  el planificador y lo registra en el log (se decide en el `lifespan` de `server.py`).
+- **UX-1** cuenta atrás en la tarjeta de aprobación («Quedan 12:30; si no respondes se deniega sola») y estado
+  `expired` con texto claro al caducar (`ts`/`timeout` en el evento, `timed_out` en `approval_result`).
+- **UX-4** el chip `.perm-chip` de la barra del chat muestra el modo real (Automático / Preguntar / Control
+  total / Plan, y «Desactivado» si no hay ninguno) y abre el selector existente (`permMenu`).
+- **UX-5** botón «Reintentar» junto a la última ejecución fallida en la lista de Tareas.
+
+**Verificación:** `python -m pytest -q tests` → **323 pasan, 6 omitidas** (13 min; antes 309). `node --check`
+en todos los JS tocados. Pruebas nuevas en `tests/test_lote14.py` (14).
+
+---
+
+## 2026-12-06 · OpenCode (coder) — Lote 12: navegador para el agente y extensión de Chrome/Edge
+
+**Objetivo:** que el agente use un navegador real (como «Claude in Chrome») y una extensión MV3 para el navegador.
+
+**Hecho:**
+
+- `g3g3ai/browser.py` (nuevo): Playwright async, ventana única y visible (Edge → Chrome → Chromium de
+  Playwright) con perfil propio en `DATA_DIR/browser-profile`, auto-cierre a los 15 min sin uso y worker con
+  bucle propio (da igual el bucle del llamante). Herramienta `browser` con `open/snapshot/click/type/select/
+  press/scroll/back/tabs/switch/screenshot/extract/wait`; snapshot con referencias `eN` (~6.000 caracteres) y
+  capturas en `image_dir/capturas` para la tarjeta del chat (y para el modelo si `tc.vision`).
+- Permisos en `tools.py`: leer/navegar como lectura; `click/type/select/press` como escritura (nivel de
+  «La IA puede modificar archivos»; «Control total» no pregunta) PERO «acción sensible» (enviar, comprar, pagar,
+  borrar, publicar, confirmar…) pide SIEMPRE con aviso fuerte (nuevo prefijo `SENSITIVE_REASON`, como
+  `PROTECTED_REASON`). Sin Playwright la herramienta no se ofrece (y «Comprobar todo» lo explica).
+- `providers.py`: la captura de `screenshot()` se adjunta al resultado de la herramienta (rutas OpenAI y
+  Anthropic) sólo si el modelo ve imágenes (`tc.vision` lo fija `server.py` con `builder.supports_vision`).
+- `server.py`: CORS sólo para orígenes `chrome-extension://` / `extension://` y siempre con token (preflight
+  incluido; `/api/pair` y `/api/login` responden con CORS para el emparejamiento por código). Nuevos
+  `GET /api/browser/status` y `POST /api/browser/extension/open`. Comprobación «Navegador del agente» en
+  `/api/diagnostics`.
+- `browser-extension/` (MV3 sin build): manifest con permisos mínimos, `background.js` (menús contextuales y
+  atajos → panel lateral con título/URL/texto recortado a 30.000 caracteres; en Gmail/Outlook toma el correo
+  abierto), panel lateral con chat SSE + Markdown simple + «Abrir en G3», y Opciones con URL, contraseña y
+  emparejamiento por código (reutiliza `/api/pair` de `pairing.py`). Va en el .exe (`packaging/g3g3ai.spec`).
+- UI: tarjeta del navegador en lenguaje claro + captura (`chat.js`, `models-ui.js`); sección «Extensión del
+  navegador» en Conectores con los pasos y botón que abre la carpeta. README: «Navegador» y «Extensión».
+
+**Criterio tomado (ambigüedades del encargo):** `type(submit=true)` cuenta como acción sensible (puede enviar el
+formulario); con «La IA puede modificar archivos» en *Desactivado*, las acciones de escritura del navegador
+preguntan igual (nivel = preguntar); el navegador no se ofrece en tareas sin supervisión ni en ayudantes aislados;
+las capturas se guardan en `image_dir/capturas` (visible para la interfaz) y Playwright NO se añade a
+`requirements.txt` (es opcional).
+
+**Verificación:** `python -m pytest -q tests` (venv de desarrollo) y `tests/test_browser.py` (flujo real con
+Chromium headless + página local, permiso fuerte en «Enviar» con Control total, campo de contraseña rechazado,
+sin Playwright no aparece, CORS y manifest).
+
+**Objetivo:** plantillas con `/atajo`, conversación temporal, comparar dos modelos y búsqueda en documentos de proyectos. (El punto 5, avisos nativos de escritorio, queda fuera de este encargo.)
+
+**Hecho:**
+
+- `g3g3ai/prompts.py` + tabla `prompts` en `db.py`: CRUD, seis plantillas de oficina, variables `{texto}`, `{fecha}`…, expansión de `/atajo` (también en tareas programadas) y sincronización con tombstones.
+- Conversación temporal: `kind='temp'`; fuera del historial, la búsqueda, la exportación, la sincronización y la memoria; se borra al salir o al arrancar. UI: menú +, `Ctrl+Mayús+I` / `Ctrl+Alt+T`, paleta y franja de aviso.
+- Comparar dos modelos: `POST /api/chat/compare` (paralelo) y `/use-answer`; UI lado a lado con tiempo/tokens/coste y «Quedarme con esta» (la anterior queda como versión).
+- Proyectos: índice por fragmentos (`project_index.py`, FTS5 o palabras clave), `GET /api/projects/{id}/search`, herramienta `project_search` y citas «(archivo, pág. N)»; el contexto avisa cuando un documento no cabe entero.
+- Tests `tests/test_lote9.py` y prueba de interfaz en `tests/test_ui.py`; README actualizado.
+
+**Verificación:** `python -m pytest -q tests` → 240 pasan, 11 omitidas; falla `test_lote6::test_base_prompt_uses_user_language_for_every_visible_text` por un cambio ajeno previo en `agent_prompt.py` (no tocado en esta sesión).
+## 2026-12-06 · OpenCode (coder) — Lote 10: G3 siempre a mano en el escritorio
+
+**Objetivo:** bandeja del sistema, atajos globales, ventana rápida, acciones sobre el texto
+seleccionado, captura de pantalla y avisos nativos de Windows.
+
+**Hecho:**
+
+- Nuevo `g3g3ai/desktop_extras.py` (sólo se carga desde `desktop.py`): icono `pystray` con
+  «Abrir», «Pregunta rápida», «Nueva conversación», pausar/reanudar tareas y «Salir»; cierre a
+  la bandeja con el ajuste `close_to_tray`; arranque con Windows (`HKCU\\...\\Run`); atajos
+  globales con `pynput` (Ctrl+Alt+Espacio / R / P, editables o vacíos); captura con `mss` y
+  OCR de respaldo; portapapeles propio para «Reemplazar selección»; avisos `winotify`.
+- `g3g3ai/desktop.py`: `--tray`, arranque de extras, cierre a la bandeja y parada ordenada.
+- Página ligera `/quick` (`static/quick.html`, `static/js/quick.js`) con streaming, selector de
+  modelo, acciones de selección, captura y «Abrir en la app». Preguntas en conversaciones normales.
+- `server.py`: `POST /api/notify`, `GET /api/quick/actions`, ruta `/quick`, avisos de tareas
+  programadas y `app.state.scheduler/notifier`; `hub.py` avisa al terminar descargas;
+  `tasks.Scheduler` admite pausa/reanudar.
+- Ajustes → General: cierre a la bandeja, inicio con Windows, avisos y (avanzado) atajos y
+  `quick_actions`. Dependencias de escritorio en `requirements.txt` y en el `.spec`.
+- Tests nuevos `tests/test_desktop_extras.py` con dobles de pystray/pynput/winotify/registro.
+
+**Verificación:** `python -m pytest -q tests` → 249 pasan, 11 omitidos. Arranque real
+`python -m g3g3ai.desktop --tray --port 8877` con carpetas temporales: bandeja y atajos activos,
+`/api/desktop/status` OK y ventana rápida abierta (los atajos con teclas físicas no se pueden
+simular con eventos inyectados; pynput los ignora a propósito).
+
+**Pendiente / límites:** elegir zona de captura (fuera de alcance); el clic del aviso abre la
+conversación en el navegador porque `winotify` sólo permite lanzar un protocolo/URL.
+
+---
+
 ## 2026-11-21 · OpenCode — sesión inicial
 
-**Objetivo:** integrar el trabajo de OpenCode en G3G3AI de la misma forma que Claude,
+**Objetivo:** integrar el trabajo de OpenCode en G3 de la misma forma que Claude,
 con todo centralizado en OpenCode y con Claude como director del proyecto.
 
 **Hecho:**
@@ -29,7 +290,7 @@ con todo centralizado en OpenCode y con Claude como director del proyecto.
 - Añadidos `AGENTS.md` (instrucciones del proyecto), `CLAUDE.md` (puntero para Claude
   Code) y `opencode.json` (permisos: pedir confirmación en `git push` y `winget install`).
 - `Guia_OpenCode.pdf` queda sin trackear a propósito (no forma parte del repo).
-- PC unido a Tailscale como `pc-a` → `100.79.12.46` (G3G3AI quedará accesible en
+- PC unido a Tailscale como `pc-a` → `100.79.12.46` (G3 quedará accesible en
   `http://100.79.12.46:8800` desde cualquier dispositivo de la misma cuenta).
 
 **Fase 0 completada — PR #1 (seguridad):** https://github.com/varelacambon15/G3G3AI/pull/1
@@ -45,11 +306,11 @@ con todo centralizado en OpenCode y con Claude como director del proyecto.
 - Filosofía de producto añadida a `AGENTS.md`: sencilla de entender y de usar, pero
   extremadamente completa.
 
-**En curso — Fase 1: panel de OpenCode dentro de G3G3AI.**
+**En curso — Fase 1: panel de OpenCode dentro de G3.**
 
 - Diseño cerrado: pestaña «OpenCode» con lista de sesiones, chat con streaming,
   permisos respondibles y botón de «web completa» (proxy de la interfaz de OpenCode),
-  todo con la contraseña de G3G3AI.
+  todo con la contraseña de G3.
 - API de OpenCode ya mapeada: `session.list`, `session.create`, `session.prompt`,
   `session.message.list`, `event.subscribe` (SSE), `permission.request`,
   `session.interrupt`.
@@ -63,11 +324,11 @@ con todo centralizado en OpenCode y con Claude como director del proyecto.
 **Cómo verificar:**
 
 - `python -m pytest -q tests` desde la raíz del repo (venv en `.venv/`, creado con `uv`).
-- Arrancar G3G3AI y abrir `http://100.79.12.46:8800` desde otro dispositivo con Tailscale.
+- Arrancar G3 y abrir `http://100.79.12.46:8800` desde otro dispositivo con Tailscale.
 
 ---
 
-## 2026-11-29 · OpenCode — Pulido de G3G3AI: CSRF, túnel y medidor de contexto (trabajo de G3G3AI integrado en el PR #1)
+## 2026-11-29 · OpenCode — Pulido de G3: CSRF, túnel y medidor de contexto (trabajo de G3 integrado en el PR #1)
 
 **Objetivo:** traer al PR #1 la tanda `pulido-csrf-y-tests` (commit `2fcbc4d`) sin duplicar la
 comprobación de Host que ya tenía el PR.
@@ -104,3 +365,229 @@ comprobación de Host que ya tenía el PR.
 **Cómo verificar:** `python -m pytest -q tests` (0 fallos esperados). La fusión revisa sólo
 `g3g3ai/server.py`, `g3g3ai/context.py`, `tests/test_app.py`, `tests/fake_llama_server.py` y este
 archivo.
+
+## 2026-12-06 — Sesión de pulido grande (director: Claude Opus 5.5; workers OpenCode)
+- Subido (a76d57f): Control total + lote 2 (correcciones de la prueba de uso).
+- Integrado SIN commit en el repo: lote 3 (sincronización por clave, no pierde claves), lote 4 (Tareas fiables + corrección de la revisión), lote 5a/5b (modelos locales: historial de solo-añadir, contexto por metadatos GGUF, memoria compartida en iGPU), lote 6 (diálogos propios, acabado UI), lote 7 (Equipo fiable con progreso en vivo), lote 8 (búsqueda web automática).
+- Última suite antes del lote 4: 235 ok / 1 fallo (ya corregido). Tras el lote 4 la suite se lanzó y no se llegó a ver el resultado: ejecutarla otra vez.
+- En marcha en copias aparte (scratchpad `l9work`, `l10work`): lote 9 (plantillas /atajo, chat temporal, comparar modelos, búsqueda FTS en proyectos) y lote 10 (bandeja, atajo global, acciones sobre selección, captura, avisos Windows). Integrar con merge-file de 3 vías normalizando CRLF (base = `git show :ruta` del índice de la copia).
+- Pendiente: lotes 11 (perfiles, etiquetas/archivo, citas, resumen diario) y 12 (navegador Playwright + extensión), encargos en `scratchpad/encargo_lote11_*.md` y `encargo_lote12_*.md`; prueba en navegador; commit.
+- Paquetes instalados en .venv con uv: pystray, pynput, winotify, mss, pywin32, watchdog, pandas, matplotlib (falta añadirlos a requirements/spec: lo hace el lote 10).
+
+## 2026-12-06 — Lote 11: perfiles, etiquetas/archivo, citas y resumen diario (worker OpenCode)
+**Hecho:**
+- **Perfiles de uso** (`g3g3ai/personas.py`, config `profiles`): nombre, icono, modelo, instrucciones,
+  temperatura, modo chat/agente con permisos, web/correo, carpetas y equipo. Cuatro ejemplos (Correo,
+  Programador, Investigador, Privado). CRUD en `/api/profiles` y en Ajustes → Perfiles; selector junto
+  al modelo; `@nombre` al principio del mensaje; la conversación guarda `profile` y lo recuerda. Viaja
+  con `SYNC_KEYS`.
+- **Títulos y etiquetas** (`titling.py`): tras la primera respuesta, el modelo más barato disponible
+  (local → router rápido → chat) genera ≤6 palabras y 1-3 etiquetas reutilizando las existentes. Se
+  lanza como tarea aparte con 1,5 s de retardo: no bloquea. Columnas `conversations.tags`,
+  `archived` y `profile` con migración segura. Barra lateral con filtro por etiqueta y vista
+  «Archivadas»; ajuste `archive_after_days` (0 = desactivado) con archivado diario.
+- **Citas** (`citations.py` + `ToolContext.sources`): web_search/fetch_url, project_search, read_file y
+  mail_read apuntan la fuente con su número; la meta del mensaje guarda la lista normalizada. La UI
+  convierte `[n]` en chips con tooltip (título, origen, fragmento), abre URL/archivo y muestra «Fuentes».
+- **Resumen diario** (`activity.py`): herramienta de solo lectura `recent_activity` (correo 24 h, tareas
+  de ayer, archivos cambiados) y plantilla «Resumen de mi día» (L-V 8:00) en Tareas. `/api/daily-brief`
+  y tarjeta en la portada del chat por la mañana, con marca de leído.
+**Pruebas:** `tests/test_lote11.py` (7) y dos pruebas nuevas en `tests/test_ui.py` (selector de perfil
+y chip de cita). Suite completa: ver informe del encargo.
+
+## 2026-12-06 (tarde) — Integración de los lotes 9 a 12 (director: Claude Opus 5.5)
+- Integrados en el repo (sin commit): lote 9 (plantillas `/atajo`, chat temporal, comparar modelos, búsqueda en
+  documentos de proyecto), lote 10 (bandeja, atajos globales, ventana rápida, captura, avisos de Windows),
+  lote 11 (perfiles `@`, títulos y etiquetas automáticos, archivado, citas `[n]` con «Fuentes», resumen diario) y
+  lote 12 (herramienta `browser` con Playwright y perfil propio; extensión MV3 en `browser-extension/`).
+- Correcciones del director al integrar:
+  - Tareas: se conserva la versión fiable del lote 4; los avisos de Windows salen de `run_task_notified` en `server.py`.
+  - Extensión: una petición con origen de extensión SOLO se autoriza con el token en `Authorization` (ni acceso
+    local sin contraseña ni cookie). Prueba: `test_extension_sin_token_no_entra_ni_con_acceso_local`.
+  - Títulos automáticos: nunca con el modelo local (`-np 1`: le borraría la caché de la conversación).
+  - `requirements.txt`: dependencias de escritorio (win32) y `playwright` (opcional). Instaladas en `.venv`.
+- Suite completa: **309 passed, 6 skipped**.
+- En curso: auditoría por áreas (informes en la carpeta temporal de la sesión) → lotes de mejora.
+- Pendiente: probar a mano la extensión cargada en Edge/Chrome, la bandeja y los atajos en el exe; commit con permiso.
+
+## 2026-12-06 (noche) — Lote 13: correcciones del chat (auditoría) (worker OpenCode)
+**Hecho:**
+- **A1:** borrar una conversación cancela su generación como «Parar» (sin error de clave ajena ni evento de
+  error); el diálogo de la UI avisa si hay una respuesta en curso.
+- **A2:** `with_keepalive` ignora el `RuntimeError` de `aclose()` al cancelar; el turno acaba en `done` con
+  `stopped: true`, sin errores, y el texto parcial se guarda marcado como `finish: stopped` («Continuar»).
+- **A3/B1:** editar, regenerar y cambiar de versión avisan con un toast si fallan; `fork`/`branch` validan el
+  cuerpo y responden 400 en español («Falta message_id» / «Falta position»).
+- **M1:** `delete_messages_from` descarta las ramas de posiciones inexistentes (conserva la recién creada al
+  editar/regenerar); el diálogo de «Volver atrás» avisa de que se descartan versiones posteriores.
+- **M2:** si el envío falla antes de empezar (4xx/red), el texto y los adjuntos vuelven al cuadro; «Reintentar»
+  reenvía ese mismo mensaje.
+- **M3/B5:** limpieza horaria de temporales (>1 h sin actividad, sin run vivo), borrado al terminar el turno si
+  la pestaña desapareció y limpieza de `meta.streaming` huérfanos al arrancar.
+- **M4:** «Comparar modelos» usa un SSE por panel (`/api/chat/compare/one`): cada respuesta se pinta al llegar,
+  con «Generando…» y «Cancelar» independientes (cerrar el diálogo cancela ambos).
+- **M5:** al reengancharse desde el principio se envía antes el texto acumulado (`run["text"]`) para no perder
+  el comienzo en respuestas largas.
+- **M6:** traducción única de errores de proveedor (`providerError` en `core.js`): 401/403, 404, 429, timeout y
+  5xx con frase corta; el técnico queda en «Detalles».
+- **B2:** tope de 200 000 caracteres por mensaje con aviso claro. **B3:** consola cp1252 con
+  `reconfigure(errors="replace")`. **B4:** al borrar se limpia `queue:<cid>`. **U9:** «Deshacer» de 5 s al
+  borrar una conversación (borrado diferido en el cliente, se completa al cerrar la pestaña).
+- **Tests:** `tests/test_lote13.py` (11) y assert de C1 en `tests/test_ui.py`.
+**Pruebas:** `python -m pytest -q tests` → **320 passed, 6 skipped**. `node --check` de los JS tocados: OK.
+
+## 2026-12-06 (noche) — Lote 15: IA local (auditoría) (worker OpenCode)
+**Hecho (hallazgos 1–21):**
+- **Motor (1):** `find_llama_server` prefiere la variante Vulkan cuando se piden capas GPU y CPU cuando no, y
+  evalúa `extras.llama_server` antes del `rglob` de `engine/`; ruta cacheada e invalidada al instalar el motor.
+- **RAM (2):** `meminfo()` usa `hardware._ram/_ram_available` en Windows/macOS (caché 2 s); vuelven los badges
+  «cabe bien / justo / demasiado grande» y la línea de RAM.
+- **Sin bloqueos (3):** `local_models()`, la búsqueda y `/api/models/local` van por `asyncio.to_thread`; caché de
+  `local_models()` por mtime (5 s); el `.part` sólo se hashea si Hugging Face publica hash y se hace en hilo.
+- **Descargas (4, 5, 11):** no se duplican (se reutiliza la viva y la API responde 409), se valida un archivo ya
+  presente (mágico `GGUF` + tamaño del HEAD) y se reanuda si no cuadra; estado persistente en
+  `DATA_DIR/downloads/*.json` y reanudación en `lifespan()`; parciales visibles con «Continuar»; `quickModel`
+  deja de sondear a los 20 fallos y reactiva el botón; errores de red en español y 3 reintentos (5/15/45 s)
+  reutilizando el `.part`; tamaño estimado según cuantización.
+- **Carga (6–9):** plazo adaptativo `max(300, GB×90)` y al agotarse se cierra el motor con texto accionable;
+  tras `/health` 200 se comprueba `/props` (si es otro modelo: «el puerto X lo usa otro programa…») y se
+  comprueba el puerto libre antes de arrancar; dos cargas del mismo modelo no reinician el motor; `unload`
+  limpia el error anterior.
+- **Validación (10, 21):** `/api/llama/load`, `/api/hub/download`, `/api/models/quick` y `/api/engine/install`
+  responden 400 en español; `ctx:"auto"` y `gpu_layers:"auto"` aceptados; el modelo debe estar en `models_dir`
+  o en los `file_roots`.
+- **Recomendaciones (12–14, 16, 19):** al día (Qwen3.5-4B, Qwen3-30B-A3B y 35B-A3B ~20 GB; tier `moe35`);
+  «ya lo tienes» por arquitectura/parámetros del GGUF; el contexto descuenta la RAM ya ocupada y el
+  `--cache-ram` y explica quién puso el tope («límite del modelo» vs «máximo que aplica G3»); con iGPU y
+  ≥24 GB + motor Vulkan se recomienda Vulkan con todas las capas. **Medido en este equipo:** prefill CPU
+  ≈36 tok/s frente a Vulkan ≈87 tok/s (2,4×) con Qwen3.5-4B Q4_K_M.
+- **Resto (15, 17, 18, 20, 22, 23):** Ollama con `cancel()`, máximo de 30 min, detección de estancamiento y
+  botón «Cancelar»; mmproj por nombre de modelo (si hay varios, exige coincidencia); `/props` se guarda en
+  `params.engine_props`; textos de Ajustes por plataforma; aviso de descarga según tipo; sondeo de Ollama a 5 s
+  y caché de la lista de modelos.
+- **M1:** panel «¿Por qué va lento?» (`/api/llama/diagnose`) con tok/s de generación y prefill, motor/dispositivo,
+  contexto, RAM del proceso y libre, y hasta 3 acciones (bajar capas, bajar contexto, probar Vulkan).
+- **M5:** progreso real de carga leyendo el log (`load_tensors`, `offloaded x/y layers`) con barra.
+- **M7:** `llama_idle_unload` (minutos, 0 = nunca) libera el modelo tras inactividad y lo avisa.
+- **Medición `--kv-unified` / `-fa on`** (llama.cpp b13019, Vulkan, Qwen3.5-4B Q4_K_M, prompts de 8.039 tokens):
+  - sin flags: A 93,06 s (86,4 tok/s) · B 92,04 s (87,3) · volver a A: **234 ms** (4 tokens, caché de prefijo).
+  - `--kv-unified`: 92,16 s · 92,06 s · **277 ms** (no mejora).
+  - `--kv-unified -fa on`: 92,40 s · 92,12 s · **311 ms** (no mejora).
+  Conclusión: **no** se añaden `--kv-unified` ni `-fa on`; la caché de prompts ya funciona con `-np 1` y
+  `--cache-ram` en esta build (se deja el valor automático del motor).
+- **Tests:** `tests/test_lote15.py` (25) y ajuste de las expectativas del contexto automático en `test_app.py`
+  (ahora descuenta la caché de prompts, como pide el hallazgo 13).
+**Pruebas:** `python -m pytest -q tests` → **345 passed, 6 skipped** (12:44). `node --check` de
+`local-models.js` y `settings.js`: OK. `python -m py_compile`: OK.
+
+## 2026-12-06 (noche) — Lote 16: datos, sincronización, copias, proyectos y ajustes (worker OpenCode)
+
+Correcciones de la auditoría del área de datos (`informe_datos.md`), con tests en `tests/test_lote16.py` y el
+test de interfaz `test_settings_save_without_desktop_fields` en `tests/test_ui.py`.
+
+- **Restaurar copias (#2):** `backup.export_bytes` incluye marcas por clave y `import_bytes` fuerza
+  `settings_synced=False`, así los ajustes de la copia sustituyen a los actuales; `backup.inspect_bytes` +
+  `POST /api/backup/inspect` permiten resumir antes (ajustes, conversaciones, recuerdos, proyectos) y el toast
+  usa `settings_applied` (recuento real). `settings.js` pide confirmación con ese resumen.
+- **Sincronización (#3, #4, #6):** `workdir` viaja en el INSERT de `Sync.apply`; `tags` y `archived` se
+  propagan por la vía «flags» comparando `marked`; se exportan e importan `branches` y se borran las locales al
+  reemplazar (sin ramas fantasma). Tests de ida y vuelta.
+- **config.json (#5):** si no parsea se aparta como `config.json.corrupt-<fecha>`, se avisa por log y por
+  `/api/status` (`config_warning`), y `save()` mantiene `config.json.bak` de la última versión buena. Al arrancar
+  con el principal corrupto se usa el `.bak` válido si existe.
+- **Copias y nube (#8, #9):** importar basura devuelve 400 en español (`El archivo no parece una copia válida…`);
+  la nube añade una huella sha256 del texto cifrado para distinguir contraseña incorrecta de archivo dañado. Con
+  dañado no se sube automáticamente; sólo se reemplaza con confirmación («Sincronizar ahora»). El importador JS
+  del móvil (`direct.js`) entiende el formato nuevo y el anterior.
+- **Datos y diagnóstico (#10):** «Comprobar todo» añade la comprobación `data` (`PRAGMA integrity_check` y
+  copias `g3g3ai.db.bak-*`) y `POST /api/diagnostics/restore-db` restaura una copia (antes guarda otra de la
+  actual) avisando de que hay que reiniciar; la interfaz lo ofrece.
+- **Descargas (#11):** `inline` de html/svg/xhtml/xml lleva `Content-Security-Policy: sandbox; default-src 'none'`
+  y `X-Content-Type-Options: nosniff`.
+- **Ajustes (#12, #13):** campos `upload_max_mb`, `undo_max_mb`, `undo_max_days`, `host` y `llama_port`; botón
+  «Cambiar contraseña de acceso» (`POST /api/access/token`, local) con aviso de reconexión; frase guía en
+  «Datos y uso»; `agent_workdir` se oculta si coincide con la primera carpeta de escritura; «Modo Auto» pasa a
+  una tarjeta visible propia (sus selects ya no están en avanzadas).
+- **Sync y emparejamiento (#14, #15, #16, #17, #19):** mensaje de clave/hora al fallar el descifrado; URLs, QR y
+  descubrimiento usan el puerto real en escucha (`app.state.port`); «Este código ya se usó» distinto de
+  «caducado»; lápidas de más de 180 días se podan a diario y `Sync.status` se limita a 20 entradas; errores del
+  otro equipo traducidos y sin HTML.
+- **Archivos y proyectos (#18):** `POST /api/files/rename`, `POST /api/files/delete` (papelera
+  `G3G3AI-papelera` en la misma carpeta) y `GET /api/files/exists`; botones ✎/🗑 en el panel Archivos con
+  confirmación; al añadir documentos a un proyecto se comprueba que existen (400 en español y aviso en el
+  diálogo).
+- **Android (#20):** `network_security_config.xml` con `base-config` sin texto plano y HTTP sólo para localhost,
+  `*.local` y `*.ts.net` (Android no admite CIDR; si se conecta por IP, usar el nombre `.local` o Tailscale) y
+  `android:allowBackup="false"`. XML validado en tests.
+- **Escritorio (#21):** `/api/desktop/capture` y `/api/desktop/replace` exigen petición local
+  (`is_local_request`), como la ventana rápida.
+- **Búsqueda (mejora 5):** tabla `messages_fts` con tokenizador trigram y triggers de inserción/edición/borrado;
+  `DB.search` la usa (LIKE sobre el índice) y mantiene la búsqueda directa si no hay FTS5 o las palabras tienen
+  menos de 3 letras. Mismos resultados que antes (test comparativo).
+
+**Pruebas:** `python -m pytest -q tests` → **358 passed, 6 skipped** (~14 min); `node --check` de
+`settings.js`, `panels.js`, `local-models.js`, `projects.js` y `direct.js`: OK; `python -m py_compile`: OK.
+
+## Lote 19 — Confianza: gasto, bloqueo y diagnóstico
+
+- **Gasto (`costs.py`, `server.py`, `settings.js`):** `summary()` añade serie diaria, proveedores, mes anterior y
+  selector `?month=YYYY-MM`; nuevas claves `budget_monthly`, `budget_hard_stop`, `budget_notices` y
+  `budget_override_month` (`monthly_budget_usd` se mantiene como compatibilidad). Avisos 80/100 una vez por umbral
+  y mes (`check_thresholds`), aviso nativo con `app_notify`; `POST /api/usage/override` implementa «seguir este
+  mes». `/api/chat` y `/api/compare*` devuelven 402 con `budget_stop` si el tope duro afecta a un proveedor de pago;
+  los locales siguen. Chip `#budget-chip` en el chat.
+- **Bloqueo (`lock.py`, `server.py`, `lock.js`, `settings.js`):** PIN 4–8 con scrypt (N=2^14) + sal aleatoria,
+  `lock_enabled`/`lock_pin_hash`/`lock_pin_salt` en `SECRET_KEYS` (no se sincronizan). Bloqueo al iniciar y por
+  inactividad; middleware 423 para interfaz (cookie) y 200 para Bearer. 5 fallos → espera creciente. WebAuthn de
+  plataforma (Windows Hello) con verificación manual de CBOR/COSE y firma ES256/RS256. `--reset-lock` limpia el
+  bloqueo. Pantalla `#lock-screen` opaca y aviso de PIN olvidado.
+- **Diagnóstico (`diag_export.py`, `server.py`, `panels.js`, `settings.js`):** `GET /api/diagnostics/export` genera
+  un `.zip` con informe, diagnóstico JSON, ajustes enmascarados, proveedores sin claves, dependencias, sistema y
+  las últimas 2000 líneas de `g3g3ai.log` y llama-server; pasa una redacción extra con los valores secretos reales.
+  Botones en «Comprobar todo» y Ajustes → Datos.
+- **Pruebas:** `tests/test_lote19.py` (gasto por día/proveedor, avisos únicos, tope duro + override, PIN/423/Bearer,
+  `--reset-lock`, zip sin secretos). Suite completa: **378 passed, 6 skipped**.
+
+## 2026-12-06 (noche) — Lote 17: reorganización de la interfaz y pulido visual (worker OpenCode)
+
+Reorganización aprobada por el usuario; sin funciones nuevas salvo el puente «Continuar en Code».
+
+- **Navegación agrupada:** la barra lateral deja sólo Chats, Proyectos, Code, **Biblioteca** (Archivos ·
+  Mis instrucciones · Perfiles, como pestañas) y **Automatizar** (Tareas · Equipo), más un único
+  **Configuración** (Modelos · Conectores · Ajustes · «Comprobar todo»). Las vistas se reutilizan: `setView`
+  resuelve el grupo a su última pestaña (`store`) y las pestañas del grupo quedan activas. Los accesos
+  antiguos siguen funcionando: `showSettingsTab` acepta los nombres de pestaña viejos (`STAB_ALIAS` en
+  `settings.js`) y `diagAction` lleva a las nuevas.
+- **Cuadro de mensaje:** visible sólo «+», modelo, micrófono y Enviar. Todo lo demás dentro del menú «+» con
+  secciones «Añadir» y «Cómo trabaja» (auto, agente, modo, permisos con su valor, perfil, chat temporal,
+  instrucciones). Chips de estado (`stateChip`) sólo cuando algo no está en su valor normal, con × para
+  volver a él. Medidor de contexto y velocidad → anillo discreto (`ctx-ring`) con panel al pulsarlo
+  (contexto, tok/s y «/compact»).
+- **Cabecera:** título + menú «⋯» (nueva, exportar, deshacer cambios de la IA, panel de Code y
+  «Continuar en Code»). El botón del panel de Code en móvil vive ahora en ese menú (test ajustado).
+- **Puente «Continuar en Code»:** en el «⋯» de un chat normal (y en el menú de la conversación); pide la
+  carpeta con el selector existente, crea una conversación de Code con un resumen de los últimos mensajes
+  como primer mensaje (`POST /api/conversations` acepta `title`, `kind` y `message`; `workdir` vía
+  `update_conversation`) y la abre.
+- **Ajustes en 5 pestañas:** General · Modelos y proveedores · Permisos · Datos y dispositivos · Avanzado.
+  Campos movidos sin cambiar claves (`SETTINGS_SECTION`); buscador y guardado intactos.
+- **Iconos coherentes:** emojis de la interfaz sustituidos por `ico()` (nuevos en `ICON_PATHS`: flask,
+  skip; antes: bolt, eye, eyeOff, library, external, shield). Se mantienen los que son contenido (elección
+  de emoji de perfil) o dato (prefijo «🕒» de tareas: en la lista se pinta un icono, el título no cambia).
+  Estados con texto en vez de emoji en `settings.js`, `local-models.js`, `panels.js`, `organize.js`,
+  `projects.js`, `chat.js` y `hardware.py`.
+- **Esqueletos y estados vacíos:** `skeleton(lines)` en `core.js` (respeta `prefers-reduced-motion`) en
+  conversaciones, Modelos, Tareas, Proyectos, Conectores y Ajustes; estados vacíos con icono + frase +
+  acción en chats (saludo + 4 sugerencias), lista de conversaciones/búsqueda/archivadas, Archivos, Tareas,
+  Equipo, Conectores, Proyectos y Mis instrucciones.
+- **Sistema de diseño:** variables de espaciado (4/8/12/16/24/32), radios, sombras y colores de estado con
+  AA en claro y oscuro; `:focus-visible`, transiciones 150-200 ms en botones/menús/diálogos/toasts; toasts
+  con icono de estado (`toast(msg, ms, kind)`); botón peligroso en rojo en el diálogo de confirmación;
+  scroll suave al último mensaje (instantáneo con `prefers-reduced-motion`); menú «+» con altura máxima
+  según el hueco disponible (`togglePopover`) para no cortarse.
+- **README** actualizado a la navegación nueva (secciones de la barra lateral, menú «+», rutas de Ajustes).
+- **Tests:** `tests/test_ui.py` adaptado (helper `goto()` que abre el grupo antes de la pestaña; export en
+  el menú «⋯»; permisos desde el menú «+»; panel de Code desde el «⋯»; comprobaciones de que General no
+  muestra opciones de otras pestañas). Capturas en `tmp_capturas/` (claro/oscuro, 1280×800 y 375×812)
+  revisadas: sin desbordes en móvil; corregidos un fallo de render del estado vacío de Archivos
+  (`multiple`/`hidden` sin valor) y el icono sobredimensionado en botones de estados vacíos.

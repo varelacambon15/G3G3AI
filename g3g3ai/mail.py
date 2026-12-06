@@ -1,6 +1,6 @@
 """Búsqueda en tu correo (solo lectura): buzones de Thunderbird (mbox) y carpetas con archivos .eml.
 
-- Se construye un índice local (SQLite, con FTS5 si está disponible) en la carpeta de datos de G3G3AI; el correo
+- Se construye un índice local (SQLite, con FTS5 si está disponible) en la carpeta de datos de G3; el correo
   original nunca se modifica. El índice se actualiza solo con lo nuevo.
 - La IA no recibe rutas ni abre archivos: solo puede llamar a `mail_search` y `mail_read`, que consultan este índice.
 - Fuentes: el perfil de Thunderbird detectado (Mail e ImapMail) y las rutas extra de Ajustes → «Correo».

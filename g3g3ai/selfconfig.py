@@ -1,4 +1,4 @@
-"""La IA puede consultar y cambiar los ajustes de G3G3AI cuando el usuario se lo pide.
+"""La IA puede consultar y cambiar los ajustes de G3 cuando el usuario se lo pide.
 
 - Solo los ajustes de esta lista; nunca contraseñas ni claves API (esas se ponen en Ajustes a mano).
 - Leer es libre. Cambiar siempre pide confirmación mostrando «antes → después»; los ajustes que tocan la seguridad
@@ -18,6 +18,7 @@ SETTINGS: dict[str, tuple[str, bool]] = {
     "memory_api": ("Enviar la memoria también a modelos por API (sí/no)", False),
     "context_budget": ("Contexto máximo para APIs, en tokens", False),
     "router_mode": ("Modo Auto: smart | local_first | api_first", False),
+    "web_mode": ("Búsqueda en internet: auto (la usa cuando hace falta) | off (desactivada)", False),
     "web_provider": ("Buscador web: duckduckgo | brave | tavily", False),
     "agent_max_steps": ("Máximo de pasos con herramientas por respuesta", False),
     "agent_profile": ("Exigencia del agente: auto | small | standard | full", False),
@@ -47,7 +48,8 @@ SETTINGS: dict[str, tuple[str, bool]] = {
     "mcp_servers": ("Servidores MCP: líneas «nombre = comando args»", True),
 }
 CHOICES = {
-    "router_mode": {"smart", "local_first", "api_first"}, "web_provider": {"duckduckgo", "brave", "tavily"},
+    "router_mode": {"smart", "local_first", "api_first"}, "web_mode": {"auto", "off"},
+    "web_provider": {"duckduckgo", "brave", "tavily"},
     "agent_profile": {"auto", "small", "standard", "full"}, "ai_write": {"off", "ask", "auto"},
     "ai_commands": {"off", "ask", "auto"}, "command_sandbox": {"auto", "off"},
     "voice_engine": {"auto", "local", "cloud", "browser"},

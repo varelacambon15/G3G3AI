@@ -1,4 +1,4 @@
-"""Registro persistente de G3G3AI: deja rastro de los fallos aunque la app se cierre.
+"""Registro persistente de G3: deja rastro de los fallos aunque la app se cierre.
 
 Escribe en `DATA_DIR/g3g3ai.log` con rotación (2 MB × 3 copias) y recoge también las excepciones que
 nadie captura: las del hilo principal (`sys.excepthook`) y las del bucle de asyncio.

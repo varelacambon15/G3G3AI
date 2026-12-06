@@ -1,4 +1,4 @@
-// G3G3AI · Tareas, Equipo, «Comprobar todo», asistente inicial y medidor de contexto.
+// G3 · Tareas, Equipo, «Comprobar todo», asistente inicial y medidor de contexto.
 function taskModelShort(t) {
   const v = `${t.provider || "local"}::${t.model || ""}`;
   const cat = (typeof MS !== "undefined" && MS.catalog) ? MS.catalog : [];
@@ -8,83 +8,285 @@ function taskModelShort(t) {
   if ((t.provider || "") === "local" || !t.provider) return "Modelo local";
   return (t.model || "").split("/").pop() || t.model || "";
 }
+// Nombre corto del modelo + proveedor (sin el «provider · model» crudo)
+function taskModelLabel(t) {
+  const v = `${t.provider || "local"}::${t.model || ""}`;
+  const cat = (typeof MS !== "undefined" && MS.catalog) ? MS.catalog : [];
+  const m = cat.find((x) => x.value === v);
+  const short = taskModelShort(t);
+  if ((t.provider || "local") === "local" || (t.provider || "") === "auto") return short;
+  return `${short} · ${(m && m.group) || t.provider}`;
+}
 // Parte 3/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Tareas programadas ---------------------------------------------------------------------
 const fmtWhen = (ts) => ts ? new Date(ts * 1000).toLocaleString(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
+const RUN_ST = { ok: ["check", "ok"], error: ["x", "bad"], denied: ["alert", "warn"], skipped: ["skip", "muted"],
+                 timeout: ["clock", "bad"], interrupted: ["retry", "bad"], running: ["play", "muted"] };
+const RUN_TXT = { ok: "Terminada", error: "Falló", denied: "Denegada", skipped: "Saltada",
+                  timeout: "Tiempo agotado", interrupted: "Interrumpida", running: "En curso" };
+const RUN_BAD = ["error", "denied", "timeout", "skipped", "interrupted"];
+const fmtDur = (sec) => {
+  if (!(sec >= 0)) return "";
+  const s = Math.round(sec);
+  return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
+};
+const fmtCost = (c) => (c > 0 ? ` · ${c.toFixed(4)} $` : "");
+function updateTaskBadge(n) {
+  const b = $("#tasks-badge");
+  if (!b) return;
+  b.textContent = n > 99 ? "99+" : String(n);
+  b.classList.toggle("hidden", !n);
+}
+function taskRunRow(r) {
+  const [mark] = RUN_ST[r.status] || ["•"];
+  const dur = r.finished && r.started ? fmtDur(r.finished - r.started) : "";
+  return h("div", { class: "task-run " + (RUN_ST[r.status] || ["", "muted"])[1] },
+    h("span", { class: "run-ico" }, ico(mark)), " ",
+    h("span", { class: "muted" }, fmtWhen(r.finished || r.started)), " ",
+    h("span", { class: "grow" }, r.summary || RUN_TXT[r.status] || r.status),
+    h("span", { class: "muted" }, (dur ? " · " + dur : "") + fmtCost(r.cost || 0) + (r.manual ? " · manual" : "")
+      + (r.denied_count ? ` · ${r.denied_count} permiso${r.denied_count === 1 ? "" : "s"} denegado${r.denied_count === 1 ? "" : "s"}` : "")),
+    r.conv_id ? h("button", { class: "ghost small", onclick: async () => { setView("chat"); await openConversation(r.conv_id); } }, "Ver") : null);
+}
+async function runTask(t) {
+  const r = await api(`/api/tasks/${t.id}/run`, { method: "POST" }).catch((e) => ({ ok: false, error: e.message }));
+  if (r && r.ok === false) toast(r.error || "No se pudo ejecutar", 6000);   // p. ej. «Ya se está ejecutando»
+  else { toast("Ejecutando…"); setTimeout(loadTasks, 800); }
+}
 async function loadTasks() {
   if (typeof renderTaskModelSelect === "function") renderTaskModelSelect();
-  const box = $("#task-list"); box.innerHTML = "";
+  const box = $("#task-list");
+  if (!box.children.length) box.replaceChildren(skeleton(3));   // primera carga: esqueleto
   try {
-    const { tasks } = await api("/api/tasks");
+    const { tasks, unseen_failures } = await api("/api/tasks");
+    box.innerHTML = "";
     S.taskSeen = S.taskSeen || {};
-    if (!tasks.length) box.append(h("p", { class: "muted" }, "Aún no hay tareas."));
+    if (S.view === "tasks") {
+      api("/api/tasks/seen", { method: "POST" }).catch(() => {});   // abrir Tareas limpia el aviso
+      updateTaskBadge(0);
+    } else {
+      updateTaskBadge(unseen_failures || 0);
+    }
+    renderTaskTemplates(tasks);
+    if (!tasks.length) box.append(h("div", { class: "empty-box" }, ico("clock", "empty-ico"),
+      h("p", {}, "Aún no hay tareas programadas. Crea la primera y el agente trabajará solo a la hora que elijas."),
+      h("button", { class: "primary small", onclick: () => {
+        const f = $("#task-form"); f?.scrollIntoView({ behavior: "smooth", block: "start" }); f?.elements?.name?.focus();
+      } }, ico("plus"), "Nueva tarea")));
     for (const t of tasks) {
       S.taskSeen[t.id] = t.last_run;
+      const last = (t.runs || [])[0];
+      const done = t.schedule.kind === "once" && !t.next_run;       // «Terminada», no «pausada»
+      const lastLine = last
+        ? `Última (${fmtWhen(last.finished || last.started)}): ${RUN_ST[last.status] ? RUN_ST[last.status][0] + " " : ""}`
+          + `${RUN_TXT[last.status] || last.status}${last.summary ? ": " + last.summary : ""}`
+          + ((last.finished && last.started) ? ` (${fmtDur(last.finished - last.started)})` : "") + fmtCost(last.cost || 0)
+        : (t.last_status ? `Última (${fmtWhen(t.last_run)}): ${t.last_status}` : "Sin ejecuciones todavía");
       box.append(h("div", { class: "task" + (t.enabled ? "" : " off") },
         h("div", { class: "grow" },
-          h("b", {}, (t.running ? "⏳ " : "") + t.name), " ", h("span", { class: "muted" }, `· ${t.when}${t.mode === "edits" ? " · puede editar" : ""}${t.level ? " · " + { manual: "🔒 Manual", semi: "🤝 Semi-auto", auto: "⚡ Auto" }[t.level] : ""}`),
-          h("div", { class: "muted" }, `${t.provider || "local"} · ${t.model || ""} · próxima: ${t.enabled ? fmtWhen(t.next_run) : "pausada"}`),
-          (Array.isArray(t.write_roots) && t.write_roots.length) || t.create_only || t.model ? h("div", { class: "muted" },
+          h("b", {}, t.running ? ico("clock") : null, t.running ? " " : null, t.name), " ", h("span", { class: "muted" }, `· ${t.when}${t.mode === "edits" ? " · puede editar" : ""}${t.level ? " · " + { manual: "Manual", semi: "Semi-auto", auto: "Auto" }[t.level] : ""}`),
+          h("div", { class: "muted" }, `Modelo: ${taskModelLabel(t)} · próxima: ${t.enabled ? (done ? "Terminada" : fmtWhen(t.next_run)) : "pausada"}`),
+          (Array.isArray(t.write_roots) && t.write_roots.length) || t.create_only ? h("div", { class: "muted" },
             [Array.isArray(t.write_roots) && t.write_roots.length ? `Escribe solo en: ${t.write_roots.join(", ")}` : null,
-             t.create_only ? "solo crea archivos nuevos" : null,
-             t.model ? `Modelo: ${taskModelShort(t)}` : null].filter(Boolean).join(" · ")) : null,
-          t.last_status ? h("div", { class: "muted" }, `Última (${fmtWhen(t.last_run)}): ${t.last_status}`) : null),
+             t.create_only ? "solo crea archivos nuevos" : null].filter(Boolean).join(" · ")) : null,
+          h("div", { class: "task-last " + (last ? (RUN_ST[last.status] || ["", "muted"])[1] : "muted") },
+            lastLine,
+            last && ["error", "denied", "timeout", "interrupted"].includes(last.status)
+              ? h("button", { class: "ghost small", title: "Volver a ejecutar esta tarea ahora", disabled: t.running,
+                              onclick: () => runTask(t) }, "Reintentar") : null),
+          (t.runs || []).length ? h("details", { class: "task-history" },
+            h("summary", {}, `Historial (${t.runs.length})`),
+            t.runs.map(taskRunRow)) : null),
         h("div", { class: "row" },
           t.last_conv ? h("button", { class: "ghost small", onclick: async () => { setView("chat"); await openConversation(t.last_conv); } }, "Ver resultado") : null,
-          h("button", { class: "ghost small", disabled: t.running, onclick: async () => { await api(`/api/tasks/${t.id}/run`, { method: "POST" }).catch((e) => toast(e.message)); toast("Ejecutando…"); setTimeout(loadTasks, 800); } }, "Ejecutar ahora"),
-          h("button", { class: "ghost small", onclick: async () => { await api(`/api/tasks/${t.id}`, { method: "PATCH", body: { enabled: !t.enabled } }); loadTasks(); } }, t.enabled ? "Pausar" : "Reanudar"),
+          h("button", { class: "ghost small", disabled: t.running, onclick: () => runTask(t) }, "Ejecutar ahora"),
+          h("button", { class: "ghost small", onclick: () => duplicateTask(t) }, "Duplicar"),
+          done ? null : h("button", { class: "ghost small", onclick: async () => {
+            try { await api(`/api/tasks/${t.id}`, { method: "PATCH", body: { enabled: !t.enabled } }); }
+            catch (e) { toast(e.message, 6000); }   // p. ej. «Esa fecha ya pasó: edítala»
+            loadTasks();
+          } }, t.enabled ? "Pausar" : "Reanudar"),
           h("button", { class: "ghost small", onclick: () => startEditTask(t) }, "Editar"),
-          h("button", { class: "danger small", onclick: async () => { if (confirm(`¿Borrar la tarea «${t.name}»?`)) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); loadTasks(); } } }, "Borrar"))));
+          h("button", { class: "danger small", onclick: async () => {
+            const convs = Number(t.convs || 0);
+            const v = await uiForm(`¿Borrar la tarea «${t.name}»?`, [
+              ...(convs ? [{ key: "convs", type: "checkbox", value: true,
+                             label: `Borrar también sus ${convs} conversación${convs === 1 ? "" : "es"} de tareas programadas`,
+                             help: "Son las conversaciones que dejó al ejecutarse. Si no las marcas, se quedan guardadas "
+                               + "(ya nadie las podará al terminar cada ejecución)." }] : []),
+            ], { aceptar: "Borrar", peligro: true });
+            if (v === null) return;
+            try {
+              await api(`/api/tasks/${t.id}${v.convs ? "?with_convs=1" : ""}`, { method: "DELETE" });
+            } catch (e) { toast(e.message, 6000); return; }
+            loadTasks();
+          } }, "Borrar"))));
     }
-  } catch (e) { box.append(h("p", { class: "muted" }, e.message)); }
+  } catch (e) { box.innerHTML = ""; box.append(h("p", { class: "muted" }, e.message)); }
+}
+async function duplicateTask(t) {
+  try {
+    await api("/api/tasks", { method: "POST", body: {
+      name: `${t.name} (copia)`.slice(0, 80), prompt: t.prompt, schedule: t.schedule, provider: t.provider,
+      model: t.model, workdir: t.workdir, mode: t.mode, level: t.level, write_roots: t.write_roots,
+      create_only: t.create_only, timeout_min: t.timeout_min, keep_runs: t.keep_runs } });
+    toast("Tarea duplicada");
+    loadTasks();
+  } catch (e) { toast(e.message, 6000); }
 }
 function taskWhenInput() {
   const f = $("#task-form"), kind = f.elements.kind.value, w = $("#task-when-wrap");
   w.innerHTML = "";
-  const label = { daily: "Hora", interval: "Minutos", once: "Fecha y hora" }[kind];
-  const inp = h("input", { name: "when", type: kind === "daily" ? "time" : kind === "once" ? "datetime-local" : "number", required: true });
-  if (kind === "daily") inp.value = "03:00"; if (kind === "interval") { inp.value = 60; inp.min = 5; }
-  w.append(label + " ", inp);
-  if (kind === "daily") {   // días de la semana (todos marcados = cada día)
+  if (kind === "daily") {
+    const inp = h("input", { name: "when", type: "time", required: true, value: "03:00" });
+    w.append("Hora ", inp);
     const days = h("span", { class: "task-days" }, ["L", "M", "X", "J", "V", "S", "D"].map((d, i) =>
       h("label", { class: "day-chip", title: ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"][i] },
         h("input", { type: "checkbox", name: "day", value: i, checked: true }), d)));
     w.append(days);
+  } else if (kind === "interval") {
+    const inp = h("input", { name: "when", type: "number", required: true, min: 5, value: 60 });
+    w.append("Minutos ", inp);
+    w.append(h("label", { class: "check" }, h("input", { type: "checkbox", name: "weekdays" }), " Solo de lunes a viernes"));
+    w.append(h("span", { class: "task-window" }, " Ventana horaria (opcional): ",
+      h("input", { name: "win_from", type: "time" }), " a ", h("input", { name: "win_to", type: "time" })));
+    w.append(h("span", { class: "task-days", id: "interval-days" }));   // días propios: sólo al editar una programación con días
+  } else {
+    w.append("Fecha y hora ", h("input", { name: "when", type: "datetime-local", required: true }));
   }
+  taskPreview();
 }
 taskWhenInput();
 $("#task-form").elements.kind.addEventListener("change", taskWhenInput);
-function syncTaskCreateOnly() {
-  const f = $("#task-form");
-  if (!f) return;
-  const co = !!f.elements.create_only?.checked;
-  const editsInput = f.elements.edits;
-  const editsLabel = editsInput ? editsInput.closest("label") : null;
-  if (co) {
-    if (editsInput) editsInput.checked = false;
-    if (editsLabel) editsLabel.classList.add("hidden");
-  } else if (editsLabel) {
-    editsLabel.classList.remove("hidden");
+
+// --- Vista previa de las próximas ejecuciones (misma regla que el servidor) ------------------
+function nextAtTask(sch, after) {
+  if (sch.kind === "once") return sch.at > after ? sch.at : null;
+  const days = new Set(sch.days && sch.days.length ? sch.days : [0, 1, 2, 3, 4, 5, 6]);
+  if (sch.kind === "daily") {
+    const [hh, mm] = sch.time.split(":").map(Number);
+    for (let add = 0; add <= 7; add++) {
+      const d = new Date(after * 1000);
+      d.setDate(d.getDate() + add);
+      d.setHours(hh, mm, 0, 0);
+      const cand = d.getTime() / 1000;
+      if (cand > after && days.has((d.getDay() + 6) % 7)) return cand;
+    }
+    return null;
+  }
+  let cand = after + sch.minutes * 60;
+  const [fh, fm] = (sch.window?.from || "00:00").split(":").map(Number);
+  const [th, tm] = (sch.window?.to || "24:00").split(":").map(Number);
+  for (let i = 0; i < 20000; i++) {
+    const d = new Date(cand * 1000), hm = d.getHours() * 60 + d.getMinutes();
+    if (days.has((d.getDay() + 6) % 7) && hm >= fh * 60 + fm && hm < th * 60 + tm) return cand;
+    cand += sch.minutes * 60;
+  }
+  return null;
+}
+function taskPreview() {
+  const box = $("#task-preview"), f = $("#task-form");
+  if (!box || !f) return;
+  let sch, times = [];
+  try {
+    sch = taskFormBody(f).schedule;
+    let t = Date.now() / 1000;
+    for (let i = 0; i < 3; i++) {
+      t = nextAtTask(sch, t);
+      if (t == null) break;
+      times.push(t);
+    }
+  } catch { box.textContent = ""; return; }
+  const fmt = (ts) => new Date(ts * 1000).toLocaleString(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const tz = (typeof Intl !== "undefined" && Intl.DateTimeFormat) ? Intl.DateTimeFormat().resolvedOptions().timeZone : "";
+  box.textContent = times.length
+    ? `Próximas ejecuciones: ${times.map(fmt).join(" · ")} (hora del equipo${tz ? " · " + tz : ""})`
+    : `Próximas ejecuciones: — (hora del equipo${tz ? " · " + tz : ""})`;
+}
+
+// --- Plantillas (solo cuando aún no hay tareas) ---------------------------------------------
+const TASK_TEMPLATES = [
+  { name: "Resumen de mi día", kind: "daily", when: "08:00", days: [0, 1, 2, 3, 4], what: "read",
+    prompt: "Usa la herramienta recent_activity para obtener el correo reciente de las últimas 24 horas, las tareas programadas que fallaron o terminaron ayer y los archivos cambiados ayer en mis carpetas de trabajo. Resume en este orden: correo importante (remitente y asunto), tareas de ayer y archivos cambiados. Termina con «Qué haría hoy primero» y una o dos acciones concretas." },
+  { name: "Resumen de mi correo cada mañana", kind: "daily", when: "08:00", what: "read",
+    prompt: "Busca los correos que llegaron desde ayer y hazme un resumen breve por remitente y asunto, marcando lo urgente." },
+  { name: "Informe semanal de una carpeta los lunes", kind: "daily", when: "09:00", days: [0], what: "create",
+    write_roots: "C:\\Users\\tú\\Documents\\Informes",
+    prompt: "Revisa los archivos de la carpeta indicada y crea un informe semanal con los cambios, los pendientes y un resumen ejecutivo." },
+  { name: "Vigilar una web y avisarme si cambia", kind: "interval", when: 60, what: "read",
+    prompt: "Comprueba si ha cambiado la página web que te indico en el encargo; si cambia, resume qué es distinto y avísame en el informe." },
+];
+function renderTaskTemplates(tasks) {
+  const box = $("#task-templates");
+  if (!box) return;
+  if (tasks.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  box.append(h("div", { class: "muted" }, "¿No sabes por dónde empezar? Prueba con un ejemplo (rellena el formulario):"));
+  for (const tpl of TASK_TEMPLATES) {
+    box.append(h("button", { class: "ghost small", type: "button", onclick: () => applyTaskTemplate(tpl) }, tpl.name));
   }
 }
-const _taskCreateOnlyEl = document.querySelector("#task-form [name=create_only]");
-if (_taskCreateOnlyEl) _taskCreateOnlyEl.addEventListener("change", syncTaskCreateOnly);
-const _taskEditsEl = document.querySelector("#task-form [name=edits]");
-if (_taskEditsEl) _taskEditsEl.addEventListener("change", () => {
-  // Marcar una opción desmarca la otra: «solo crear» y «puede editar» se excluyen.
+function applyTaskTemplate(tpl) {
   const f = $("#task-form");
-  if (_taskEditsEl.checked && f?.elements.create_only) {
-    f.elements.create_only.checked = false;
-    syncTaskCreateOnly();
+  f.elements.name.value = tpl.name;
+  f.elements.prompt.value = tpl.prompt;
+  f.elements.kind.value = tpl.kind;
+  taskWhenInput();
+  f.elements.when.value = tpl.when;
+  if (tpl.kind === "daily" && tpl.days) {
+    f.querySelectorAll("input[name=day]").forEach((x) => { x.checked = tpl.days.includes(+x.value); });
   }
-});
-syncTaskCreateOnly();
+  f.elements.what.value = tpl.what;
+  if (tpl.write_roots) f.elements.write_roots.value = tpl.write_roots;
+  syncLevelNote(); taskPreview();
+  f.scrollIntoView({ behavior: "smooth", block: "start" });
+  toast("Ejemplo cargado: revisa el encargo y crea la tarea");
+}
+function syncLevelNote() {
+  const f = $("#task-form"), note = $("#task-level-note");
+  if (!f || !note) return;
+  if (S.editTaskId && S.taskEdit0 && !S.taskEdit0.level) {
+    note.textContent = "Esta tarea hereda los permisos del chat (no tiene nivel propio).";
+    return;
+  }
+  note.textContent = ({
+    read: "Solo lectura: no modifica nada.",
+    create: "Solo crea archivos nuevos: no modifica, sobrescribe ni borra, y no ejecuta comandos.",
+    edit: "Edita archivos de tus carpetas permitidas; los comandos siguen tus permisos del chat.",
+    editcmd: "Edita y ejecuta comandos (lo peligroso se sigue bloqueando).",
+  })[f.elements.what.value] || "";
+}
 
 // Formulario de tareas: sirve para crear y para editar (S.editTaskId = id de la tarea que se edita)
+// «Qué puede hacer» → los campos actuales: level (permisos), create_only (solo crear) y mode/can_edit (editar).
+const WHATS = {
+  read:    { mode: "plan",  create_only: false, level: "manual" },
+  create:  { mode: "edits", create_only: true,  level: "semi" },
+  edit:    { mode: "edits", create_only: false, level: "semi" },
+  editcmd: { mode: "edits", create_only: false, level: "auto" },
+};
+function whatOfTask(t) {
+  if (t.create_only) return "create";
+  if (t.mode !== "edits") return "read";
+  return t.level === "auto" ? "editcmd" : "edit";
+}
 function taskFormBody(f) {
   const kind = f.elements.kind.value, when = f.elements.when.value;
   const days = [...f.querySelectorAll("input[name=day]:checked")].map((x) => +x.value);
-  const schedule = kind === "daily" ? { kind, time: when, days: days.length === 7 ? undefined : days } : kind === "interval" ? { kind, minutes: +when } : { kind, at: new Date(when).getTime() / 1000 };
+  let schedule;
+  if (kind === "daily") {
+    schedule = { kind, time: when, days: days.length === 7 ? undefined : days };
+  } else if (kind === "interval") {
+    schedule = { kind, minutes: +when };
+    const custom = f.querySelector("#interval-days input");   // días propios (al editar una programación con días)
+    if (f.elements.weekdays && f.elements.weekdays.checked) schedule.days = [0, 1, 2, 3, 4];
+    else if (custom) schedule.days = days.length === 7 ? undefined : days;
+    const wf = f.elements.win_from && f.elements.win_from.value, wt = f.elements.win_to && f.elements.win_to.value;
+    if (wf && wt) schedule.window = { from: wf, to: wt };
+  } else {
+    schedule = { kind, at: new Date(when).getTime() / 1000 };
+  }
   const modelChoice = f.elements.model.value;
   let provider, model;
   if (modelChoice) {
@@ -94,21 +296,33 @@ function taskFormBody(f) {
     ({ provider, model } = currentModel());
   }
   const writeRoots = f.elements.write_roots.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const create_only = !!f.elements.create_only.checked;
-  return { name: f.elements.name.value, prompt: f.elements.prompt.value, schedule, provider, model,
-    workdir: f.elements.workdir.value.trim() || null, mode: (f.elements.edits.checked || create_only) ? "edits" : "plan",
-    level: f.elements.level.value, write_roots: writeRoots.length ? writeRoots : null, create_only, kind, days };
+  const what = f.elements.what.value;
+  const body = { name: f.elements.name.value, prompt: f.elements.prompt.value, schedule, provider, model,
+    workdir: f.elements.workdir.value.trim() || null, write_roots: writeRoots.length ? writeRoots : null,
+    timeout_min: +f.elements.timeout_min.value || 30, keep_runs: +f.elements.keep_runs.value || 20,
+    kind, days: kind === "daily" ? days : (schedule.days || []) };
+  if (S.editTaskId && what === S.taskWhat0 && S.taskEdit0) {
+    // no se tocó «Qué puede hacer»: se conserva lo que ya tenía (una tarea sin level sigue sin fijarlo)
+    body.mode = S.taskEdit0.mode;
+    body.create_only = !!S.taskEdit0.create_only;
+    if (S.taskEdit0.level) body.level = S.taskEdit0.level;
+  } else {
+    Object.assign(body, WHATS[what]);
+  }
+  return body;
 }
 function resetTaskForm() {
   const f = $("#task-form");
-  S.editTaskId = null;
-  f.reset(); taskWhenInput(); renderTaskModelSelect(); syncTaskCreateOnly();
+  S.editTaskId = null; S.taskWhat0 = null; S.taskEdit0 = null;
+  f.reset(); taskWhenInput(); renderTaskModelSelect(); syncLevelNote();
   f.querySelector("button.primary").textContent = "Crear tarea";
   f.querySelector("#task-cancel-edit")?.remove();
 }
 function startEditTask(t) {
   const f = $("#task-form");
   S.editTaskId = t.id;
+  S.taskWhat0 = whatOfTask(t);
+  S.taskEdit0 = { mode: t.mode, create_only: !!t.create_only, level: t.level || null };
   f.elements.name.value = t.name;
   f.elements.prompt.value = t.prompt || "";
   f.elements.kind.value = t.schedule.kind;
@@ -119,6 +333,20 @@ function startEditTask(t) {
     f.querySelectorAll("input[name=day]").forEach((x) => { x.checked = days.includes(+x.value); });
   } else if (t.schedule.kind === "interval") {
     f.elements.when.value = t.schedule.minutes;
+    const days = t.schedule.days, isLV = Array.isArray(days) && days.length === 5 && days.every((d, i) => d === i);
+    if (f.elements.weekdays) f.elements.weekdays.checked = isLV;   // sólo «Solo de lunes a viernes» si es exactamente L-V
+    const box = f.querySelector("#interval-days");
+    if (box) {
+      box.innerHTML = "";
+      if (Array.isArray(days) && days.length && !isLV) {
+        // días reales, distintos de L-V: se muestran tal cual y se conservan al guardar
+        box.append(" Días: ", ...["L", "M", "X", "J", "V", "S", "D"].map((d, i) =>
+          h("label", { class: "day-chip", title: ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"][i] },
+            h("input", { type: "checkbox", name: "day", value: i, checked: days.includes(i) }), d)));
+      }
+    }
+    if (f.elements.win_from) f.elements.win_from.value = (t.schedule.window || {}).from || "";
+    if (f.elements.win_to) f.elements.win_to.value = (t.schedule.window || {}).to || "";
   } else {
     const d = new Date(t.schedule.at * 1000), pad = (n) => String(n).padStart(2, "0");
     f.elements.when.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -135,23 +363,27 @@ function startEditTask(t) {
   }
   f.elements.model.value = wanted;
   f.elements.write_roots.value = (t.write_roots || []).join("\n");
-  f.elements.create_only.checked = !!t.create_only;
-  f.elements.edits.checked = t.mode === "edits" && !t.create_only;
-  f.elements.level.value = t.level || "semi";
-  syncTaskCreateOnly();
+  f.elements.what.value = S.taskWhat0;
+  f.elements.timeout_min.value = t.timeout_min || 30;
+  f.elements.keep_runs.value = t.keep_runs || 20;
+  syncLevelNote();
   f.querySelector("button.primary").textContent = "Guardar cambios";
   if (!f.querySelector("#task-cancel-edit")) {
     f.querySelector("button.primary").after(h("button", { type: "button", id: "task-cancel-edit", class: "ghost", onclick: resetTaskForm }, "Cancelar edición"));
   }
   f.scrollIntoView({ behavior: "smooth", block: "start" });
+  taskPreview();
   toast(`Editando «${t.name}»`);
 }
 $("#task-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const b = taskFormBody(f);
-  if (b.kind === "daily" && !b.days.length) { toast("Marca al menos un día"); return; }
-  if (f.elements.edits.checked && f.elements.create_only.checked) { toast("No puedes marcar «Puede editar» y «Solo crear» a la vez"); return; }
+  const customDays = f.querySelector("#interval-days input");   // intervalo con días propios (edición)
+  if ((b.kind === "daily" || (b.kind === "interval" && customDays)) && !b.days.length) {
+    toast("Elige al menos un día");   // no se guarda sin días marcados
+    return;
+  }
   const { kind, days, ...body } = b;
   try {
     if (S.editTaskId) {
@@ -164,17 +396,27 @@ $("#task-form").addEventListener("submit", async (e) => {
     resetTaskForm(); loadTasks();
   } catch (er) { toast(er.message, 6000); }
 });
-// Aviso cuando una tarea termina (sondeo suave mientras la página está abierta)
+$("#task-form").addEventListener("input", taskPreview);
+$("#task-form").addEventListener("change", () => { syncLevelNote(); taskPreview(); });
+syncLevelNote(); taskPreview();
+// Aviso cuando una tarea termina o falla (sondeo suave; la notificación del sistema salta si estás en otra app)
 setInterval(async () => {
-  if (document.hidden) return;
   try {
-    const { tasks } = await api("/api/tasks");
+    const { tasks, unseen_failures } = await api("/api/tasks");
     S.taskSeen = S.taskSeen || {};
     for (const t of tasks) {
-      if (S.taskSeen[t.id] !== undefined && t.last_run && t.last_run !== S.taskSeen[t.id]) toast(`🕒 «${t.name}»: ${t.last_status}`, 8000);
+      if (S.taskSeen[t.id] !== undefined && t.last_run && t.last_run !== S.taskSeen[t.id]) {
+        const last = (t.runs || [])[0] || {};
+        const bad = RUN_BAD.includes(last.status);
+        if (!document.hidden) toast(`Tarea «${t.name}»: ${t.last_status}`, 8000, bad ? "error" : "ok");
+        if (document.hidden && typeof systemNotify === "function") {
+          systemNotify(bad ? `Tarea «${t.name}» falló` : `Tarea «${t.name}» terminó`, t.last_status || "");
+        }
+      }
       S.taskSeen[t.id] = t.last_run;
     }
     if (S.view === "tasks") loadTasks();
+    else updateTaskBadge(unseen_failures || 0);
   } catch { /* sin sesión o sin red */ }
 }, 30000);
 
@@ -182,13 +424,14 @@ setInterval(async () => {
 const TEAM = { data: null, sel: null, dirty: false, cur: "general", all: null };
 const TEAM_TEMPLATES = [
   ["Investigador", "Busca información en la web y en los archivos, contrasta fuentes y resume lo importante con enlaces.", "read"],
-  ["Programador", "Escribe y revisa código: propone el cambio exacto y explica cómo probarlo.", "none"],
-  ["Correo privado", "Busca y resume correos del usuario. Usa el modelo local para que el correo no salga del equipo.", "read"],
+  ["Programador", "Escribe y revisa código: lee el proyecto, propone el cambio exacto y explica cómo probarlo.", "read"],
+  ["Correo privado", "Busca y resume correos del usuario. Usa el modelo local para que el correo no salga de tu ordenador.", "mail"],
   ["Revisor", "Revisa críticamente el trabajo que le pasen: errores, riesgos, cosas que faltan. Breve y concreto.", "none"],
   ["Redactor", "Redacta textos claros y bien escritos (correos, informes, resúmenes) con el tono que se le pida.", "none"],
 ];
 const modelLabel = (v) => { if (!v) return "sin modelo"; const [p, m] = v.split("::"); return p === "local" ? "Modelo local" : m; };
 const modelKind = (v) => (v || "").startsWith("local::") ? "cpu" : "globe";
+const teamProblem = (v) => (TEAM.all?.model_problems || {})[v] || null;   // «ese modelo ya no está disponible»
 async function loadTeam() {
   if (TEAM.data && TEAM.dirty) { drawTeam(); return; }      // hay cambios sin guardar: no se pisan
   const ticket = TEAM.ticket = (TEAM.ticket || 0) + 1;
@@ -199,13 +442,13 @@ async function loadTeam() {
   selectTeam(TEAM.cur, true);
 }
 // Equipo que se está editando: el general (el de siempre, con interruptor) o uno guardado (se asigna a proyectos)
-function selectTeam(id, force = false) {
-  if (!force && TEAM.dirty && !confirm("Hay cambios sin guardar en este equipo. ¿Descartarlos?")) { drawTeamBar(); return; }
+async function selectTeam(id, force = false) {
+  if (!force && TEAM.dirty && !(await uiConfirm("Hay cambios sin guardar en este equipo. ¿Descartarlos?", { aceptar: "Descartar" }))) { drawTeamBar(); return; }
   const all = TEAM.all, g = all.general;
   TEAM.cur = id;
   if (id === "general") TEAM.data = JSON.parse(JSON.stringify(g));
   else if (id === "new") TEAM.data = { id: Math.random().toString(36).slice(2, 10), name: "", members: [], enabled: true, show_claude: g.show_claude, isNew: true };
-  else { const t = all.saved.find((x) => x.id === id); TEAM.data = { ...JSON.parse(JSON.stringify(t)), enabled: true, show_claude: g.show_claude }; }
+  else { const t = all.saved.find((x) => x.id === id); TEAM.data = { ...JSON.parse(JSON.stringify(t)), enabled: true, show_claude: t.show_claude !== false }; }
   TEAM.sel = null; TEAM.dirty = id === "new";
   $("#team-enabled").checked = TEAM.data.enabled;
   $(".team-switch").classList.toggle("hidden", id !== "general");
@@ -239,14 +482,14 @@ function drawTeamBar() {
       oninput: (e) => { t.name = e.target.value; TEAM.dirty = true; } }));
   }
   bar.append(...[
-    h("button", { class: "ghost small", title: "Guardar estos miembros como un equipo nuevo con nombre", onclick: () => {
+    h("button", { class: "ghost small", title: "Guardar estos miembros como un equipo nuevo con nombre", onclick: async () => {
       const copy = JSON.parse(JSON.stringify(TEAM.data.members)).map((m) => ({ ...m, id: Math.random().toString(36).slice(2, 10) }));
-      selectTeam("new"); if (TEAM.cur !== "new") return;
+      await selectTeam("new"); if (TEAM.cur !== "new") return;
       TEAM.data.members = copy; TEAM.data.name = ""; drawTeamBar(); drawTeam(); $(".team-name")?.focus();
     } }, ico("copy"), TEAM.cur === "general" ? "Guardar como equipo…" : "Duplicar"),
-    h("button", { class: "ghost small", onclick: () => { selectTeam("new"); if (TEAM.cur === "new") { drawTeamBar(); drawTeam(); $(".team-name")?.focus(); } } }, ico("plus"), "Nuevo equipo"),
+    h("button", { class: "ghost small", onclick: async () => { await selectTeam("new"); if (TEAM.cur === "new") { drawTeamBar(); drawTeam(); $(".team-name")?.focus(); } } }, ico("plus"), "Nuevo equipo"),
     TEAM.cur !== "general" && TEAM.cur !== "new" ? h("button", { class: "ghost small danger", onclick: async () => {
-      if (!confirm(`¿Borrar el equipo «${t.name}»? Los proyectos que lo usan pasarán al equipo general.`)) return;
+      if (!(await uiConfirm(`¿Borrar el equipo «${t.name}»? Los proyectos que lo usan pasarán al equipo general.`, { aceptar: "Borrar", peligro: true }))) return;
       try { TEAM.all = await api(`/api/teams/${TEAM.cur}`, { method: "DELETE" }); TEAM.dirty = false; selectTeam("general", true); toast("Equipo borrado", 2500); }
       catch (e) { toast(e.message, 6000); }
     } }, ico("trash"), "Borrar") : null, info].filter(Boolean));
@@ -255,14 +498,19 @@ function addMember(name, role, tools) {
   let n = name, i = 2;
   while (TEAM.data.members.some((m) => m.name.toLowerCase() === n.toLowerCase())) n = `${name} ${i++}`;
   const local = MS.catalog.find((m) => m.pid === "local");
-  const def = name === "Correo privado" && local ? local.value : (MS.catalog.find((m) => m.pid !== "local") || local || {}).value || "";
-  const m = { id: Math.random().toString(36).slice(2, 10), name: n, role, model: def, tools };
+  // Por defecto, el modelo del director (el del chat) o el primer favorito: no el primero del catálogo, que puede ser caro.
+  const { provider, model } = (typeof currentModel === "function" ? currentModel() : {});
+  const director = provider && provider !== "auto" ? `${provider}::${model}` : "";
+  const def = name === "Correo privado" && local ? local.value
+    : director || (MS.favs || [])[0] || (local || {}).value || (MS.catalog[0] || {}).value || "";
+  const m = { id: Math.random().toString(36).slice(2, 10), name: n, role, model: def, tools, timeout_min: 5 };
   TEAM.data.members.push(m); TEAM.sel = m.id; TEAM.dirty = true;
   if (!TEAM.data.enabled) { TEAM.data.enabled = true; $("#team-enabled").checked = true; }
   drawTeam();
 }
 function teamNode(kind, title, sub, extra, opts = {}) {
-  return h("button", { class: "tnode " + kind + (opts.selected ? " sel" : "") + (opts.dim ? " dim" : ""), onclick: opts.onclick, style: opts.style || "" },
+  return h("button", { class: "tnode " + kind + (opts.selected ? " sel" : "") + (opts.dim ? " dim" : "") + (opts.bad ? " bad" : ""),
+    onclick: opts.onclick, style: opts.style || "", title: opts.title || null },
     h("span", { class: "tnode-ico" }, ico(opts.icon || "spark")), h("span", { class: "tnode-t" }, title),
     sub ? h("span", { class: "tnode-s" }, sub) : null, extra ? h("span", { class: "tnode-x" }, extra) : null);
 }
@@ -288,22 +536,25 @@ function drawTeam(withEditor = true) {
   c.style.setProperty("--tnode-w", NW + "px");
   if (t.show_claude) {
     line(cx, yClaude + 70, cx, yDir, true);
-    c.append(teamNode("ext", "Claude Code", "director externo (MCP)", "puede delegar en G3G3AI", { icon: "terminal", style: `left:${cx - NW / 2}px;top:${yClaude}px`,
+    c.append(teamNode("ext", "Claude Code", "director externo (MCP)", "puede delegar en G3", { icon: "terminal", style: `left:${cx - NW / 2}px;top:${yClaude}px`,
       selected: TEAM.sel === "claude", onclick: () => { TEAM.sel = "claude"; drawTeam(); } }));
   }
-  c.append(teamNode("dir", "G3G3AI", "director · el modelo del chat", t.enabled ? `${members.length} miembro(s)` + (t.name ? ` · ${t.name}` : "") : "equipo desactivado",
+  c.append(teamNode("dir", "G3", "director · el modelo del chat", t.enabled ? `${members.length} miembro(s)` + (t.name ? ` · ${t.name}` : "") : "equipo desactivado",
     { icon: "spark", dim: !t.enabled, style: `left:${cx - NW / 2}px;top:${yDir}px`, selected: TEAM.sel === "dir", onclick: () => { TEAM.sel = "dir"; drawTeam(); } }));
   rows.forEach((row, r) => {
     const gap = W / (row.length + 1), y = yMem + r * 150;
     row.forEach((m, i) => {
-      const x = gap * (i + 1);
+      const x = gap * (i + 1), bad = teamProblem(m.model);
       line(cx, yDir + 78, x, y, false);
-      c.append(teamNode("mem", m.name, modelLabel(m.model), (m.role || "sin papel").slice(0, 70) + ((m.role || "").length > 70 ? "…" : ""),
-        { icon: modelKind(m.model), dim: !t.enabled, style: `left:${x - NW / 2}px;top:${y}px`, selected: TEAM.sel === m.id,
+      c.append(teamNode("mem", m.name, modelLabel(m.model), bad ? bad : (m.role || "sin papel").slice(0, 70) + ((m.role || "").length > 70 ? "…" : ""),
+        { icon: modelKind(m.model), dim: !t.enabled, bad: !!bad, title: bad || null,
+          style: `left:${x - NW / 2}px;top:${y}px`, selected: TEAM.sel === m.id,
           onclick: () => { TEAM.sel = m.id; drawTeam(); } }));
     });
   });
-  if (!members.length) c.append(h("p", { class: "muted team-empty", style: `top:${yMem + 20}px` }, "Aún no hay miembros: añade uno con los botones de arriba."));
+  if (!members.length) c.append(h("div", { class: "empty-box team-empty", style: `top:${yMem + 20}px` }, ico("users", "empty-ico"),
+    h("p", {}, "Aún no hay miembros: añade uno con los botones de arriba y el director le delegará su trabajo."),
+    h("button", { class: "primary small", onclick: () => addMember("Nuevo miembro", "", "none") }, ico("plus"), "Añadir miembro")));
   c.prepend(svg);
   if (withEditor) drawTeamEditor();
 }
@@ -315,14 +566,14 @@ function drawTeamEditor() {
   const close = h("button", { class: "icon-btn", "aria-label": "Cerrar", onclick: () => { TEAM.sel = null; drawTeam(); } }, ico("x"));
   if (TEAM.sel === "claude") {
     const cmd = `claude mcp add --transport http g3g3ai http://127.0.0.1:${S.settings?.port || 8800}/mcp`;
-    ed.append(h("div", { class: "dialog-head" }, h("b", {}, "Claude Code dirige a G3G3AI"), close),
-      h("p", { class: "muted" }, "Al revés: Claude Code puede usar G3G3AI como subagente (para tu modelo local, otros proveedores, tus archivos o tu correo). Ejecuta una vez:"),
+    ed.append(h("div", { class: "dialog-head" }, h("b", {}, "Claude Code dirige a G3"), close),
+      h("p", { class: "muted" }, "Al revés: Claude Code puede usar G3 como subagente (para tu modelo local, otros proveedores, tus archivos o tu correo). Ejecuta una vez:"),
       h("code", { class: "access-url" }, cmd), h("button", { class: "ghost small", onclick: () => copyText(cmd, "Orden copiada") }, ico("copy"), "Copiar"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: t.show_claude, onchange: (e) => { t.show_claude = e.target.checked; TEAM.dirty = true; TEAM.sel = null; drawTeam(); } }), " Mostrar en el esquema"));
     return;
   }
   if (TEAM.sel === "dir") {
-    ed.append(h("div", { class: "dialog-head" }, h("b", {}, "G3G3AI (director)"), close),
+    ed.append(h("div", { class: "dialog-head" }, h("b", {}, "G3 (director)"), close),
       h("p", { class: "muted" }, "El director es el modelo que elijas en el chat. Cuando el equipo está activo, conoce a sus miembros y les delega lo que encaje con su papel (puede encargar varias tareas a la vez), revisa lo que le devuelven y te responde."),
       h("p", { class: "muted" }, "Consejo: un director potente (Claude, GPT, DeepSeek…) reparte mejor; los miembros pueden ser modelos más baratos o el local."));
     return;
@@ -340,20 +591,35 @@ function drawTeamEditor() {
     h("label", {}, "Nombre", h("input", { value: m.name, oninput: set("name") })),
     h("label", {}, "Papel (qué hace y cuándo delegarle)", h("textarea", { rows: 4, oninput: set("role") }, m.role || "")),
     h("label", {}, "Modelo", sel),
-    h("label", {}, "Puede…", (() => { const t2 = selectEl("", m.tools, [["none", "Solo responder (sin herramientas)"], ["read", "Leer archivos, web y correo (sin modificar nada)"]]); t2.onchange = (e) => { m.tools = e.target.value; TEAM.dirty = true; }; return t2; })()),
+    teamProblem(m.model) ? h("p", { class: "team-model-warn" }, teamProblem(m.model)
+      + ". Elige otro modelo: si no, al delegarle se usará el del director y se avisará en el informe.") : null,
+    h("label", {}, "Puede…", (() => { const t2 = selectEl("", m.tools, [["none", "Solo responder (sin herramientas)"],
+      ["read", "Leer archivos, web y correo (sin modificar nada)"],
+      ["mail", "Correo privado: leer correo, archivos y web (nunca enviar)"]]);
+      t2.onchange = (e) => { m.tools = e.target.value; TEAM.dirty = true; }; return t2; })()),
+    h("label", {}, "Tiempo máximo (minutos)", (() => {
+      // Select (y no un campo numérico): el editor tiene un único input, el del nombre.
+      const t3 = selectEl("", String(m.timeout_min || 5), Array.from({ length: 30 }, (_, i) => [String(i + 1), String(i + 1)]));
+      t3.onchange = (e) => { m.timeout_min = parseInt(e.target.value, 10) || 5; TEAM.dirty = true; };
+      return t3;
+    })()),
     h("div", { class: "row" }, h("button", { class: "danger small", onclick: () => { t.members = t.members.filter((x) => x !== m); TEAM.sel = null; TEAM.dirty = true; drawTeam(); } }, ico("trash"), "Quitar del equipo")));
 }
 let teamTimer = 0;
 function drawTeamSoon() { clearTimeout(teamTimer); teamTimer = setTimeout(() => drawTeam(false), 200); }  // sólo el esquema: el editor conserva el foco
 $("#team-enabled").addEventListener("change", (e) => { if (TEAM.data) { TEAM.data.enabled = e.target.checked; TEAM.dirty = true; drawTeam(); } });
 $("#team-save").addEventListener("click", async () => {
+  const bad = TEAM.data.members.filter((m) => teamProblem(m.model));
+  if (bad.length && !(await uiConfirm("Estos miembros tienen un modelo que ya no está disponible:\n\n"
+    + bad.map((m) => `• ${m.name}: ${m.model.split("::").pop()} (${teamProblem(m.model)})`).join("\n")
+    + "\n\nSi guardas así, al delegarles se usará el modelo del director y se avisará en el informe. ¿Guardar igual?", { aceptar: "Guardar igual" }))) return;
   try {
     if (TEAM.cur === "general") {
       await api("/api/team", { method: "PUT", body: TEAM.data });
       TEAM.all = await api("/api/teams");
     } else {
       if (!(TEAM.data.name || "").trim()) { toast("Ponle un nombre al equipo"); $(".team-name")?.focus(); return; }
-      TEAM.all = await api(`/api/teams/${TEAM.data.id}`, { method: "PUT", body: { name: TEAM.data.name, members: TEAM.data.members } });
+      TEAM.all = await api(`/api/teams/${TEAM.data.id}`, { method: "PUT", body: { name: TEAM.data.name, members: TEAM.data.members, show_claude: TEAM.data.show_claude } });
       TEAM.cur = TEAM.data.id;
     }
     TEAM.dirty = false; selectTeam(TEAM.cur, true); toast("Equipo guardado", 2500);
@@ -366,10 +632,26 @@ const DIAG_ICON = { ok: "check", warn: "alert", error: "x", info: "info", skip: 
 function diagAction(a) {
   if (!a) return null;
   if (a.startsWith("copy:")) return h("button", { class: "ghost small", onclick: () => copyText(a.slice(5), "Orden copiada") }, ico("copy"), "Copiar orden");
-  const go = { providers: ["settings", "providers"], agent: ["settings", "agent"], mail: ["settings", "mail"], general: ["settings", "general"], models: ["models"] }[a];
+  const go = { providers: ["settings", "models"], agent: ["settings", "perms"], mail: ["settings", "data"], general: ["settings", "general"], models: ["models"] }[a];
   if (!go) return null;
   return h("button", { class: "ghost small", onclick: () => { $$("dialog[open]").forEach((d) => d.close()); setView(go[0]); if (go[1]) setTimeout(() => showSettingsTab(go[1]), 300); } },
     { providers: "Abrir proveedores", agent: "Abrir permisos", mail: "Abrir correo", general: "Abrir ajustes", models: "Abrir modelos" }[a]);
+}
+// Ajustes de un clic del modelo local (menos contexto, menos capas en la gráfica, probar Vulkan).
+function tuneButton(a, box) {
+  return h("button", { class: "ghost small", onclick: async (ev) => {
+    const b = ev.target; b.disabled = true;
+    try {
+      const path = S.status?.llama?.model_path;
+      if (a.id === "vulkan") { toast("Probando procesador y gráfica con una generación corta…", 6000); const r = await api("/api/llama/vulkan-test", { method: "POST" }); toast(r.message, 9000); }
+      else if (path) {
+        await api("/api/llama/load", { method: "POST", body: { path, ...(a.ctx ? { ctx: a.ctx } : {}), ...(a.gpu_layers != null ? { gpu_layers: a.gpu_layers } : {}) } });
+        toast("Recargando el modelo con el ajuste…");
+      }
+      await refreshStatus();
+    } catch (e) { toast(e.message, 8000); }
+    b.disabled = false;
+  } }, a.label);
 }
 async function renderDiagnostics(box) {
   box.innerHTML = "";
@@ -383,10 +665,37 @@ async function renderDiagnostics(box) {
   const list = h("div", { class: "diag-list" });
   for (const c of d.checks) list.append(h("div", { class: "diag " + c.status },
     h("span", { class: "diag-ico" }, ico(DIAG_ICON[c.status] || "info")),
-    h("div", { class: "grow" }, h("b", {}, c.title), h("div", { class: "muted" }, c.detail), c.fix ? h("div", { class: "diag-fix" }, c.fix) : null),
+    h("div", { class: "grow" }, h("b", {}, c.title), h("div", { class: "muted" }, c.detail), c.fix ? h("div", { class: "diag-fix" }, c.fix) : null,
+      c.tuning?.length ? h("div", { class: "row wrap" }, c.tuning.map((a) => tuneButton(a, box))) : null,
+      c.backups?.length ? h("div", { class: "diag-fix" }, h("b", {}, "Copias automáticas: "),
+        c.backups.map((b) => h("div", { class: "row" },
+          h("span", { class: "muted" }, `${b.name.replace("g3g3ai.db.bak-", "")} · ${fmtSize(b.size)} · ${new Date(b.when * 1000).toLocaleString()}`),
+          h("button", { class: "ghost small", onclick: async () => {
+            if (!(await uiConfirm("¿Restaurar esta copia de la base de datos?\n\nAntes se guarda otra copia de la actual. Al terminar hay que reiniciar G3.", { aceptar: "Restaurar copia", peligro: true }))) return;
+            try {
+              const r = await api("/api/diagnostics/restore-db", { method: "POST", body: { name: b.name } });
+              toast(r.detail || "Copia restaurada", 8000);
+              if (await uiConfirm("Copia restaurada. G3 debe reiniciarse para usarla.\n\n¿Apagar el servidor ahora?", { aceptar: "Apagar para reiniciar" })) {
+                await api("/api/shutdown", { method: "POST" }).then(() => toast("Apagando… G3 se reiniciará al abrirlo de nuevo.")).catch((e) => toast(e.message));
+              }
+            } catch (e) { toast(e.message, 7000); }
+          } }, "Restaurar esta copia")))) : null),
     diagAction(c.action)));
   box.append(list);
   return d;
+}
+async function downloadDiagnostics(btn = null) {
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Generando…"; }
+  try {
+    const r = await fetch("/api/diagnostics/export");
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const a = h("a", { href: URL.createObjectURL(await r.blob()),
+      download: `g3g3ai-diagnostico-${new Date().toISOString().slice(0, 10)}.zip` });
+    document.body.append(a); a.click(); a.remove();
+    toast("Diagnóstico descargado. No incluye contraseñas ni claves.");
+  } catch (e) { toast("No se pudo generar el diagnóstico: " + e.message, 6000); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
 }
 async function openDiagnostics() {
   let dlg = $("#diag-dialog");
@@ -394,12 +703,15 @@ async function openDiagnostics() {
   dlg.innerHTML = "";
   const box = h("div");
   dlg.append(h("div", { class: "dialog-head" }, h("b", {}, "Comprobar todo"),
-    h("span", {}, h("button", { class: "ghost small", onclick: () => renderDiagnostics(box) }, ico("retry"), "Repetir"),
+    h("span", {}, h("button", { class: "ghost small", onclick: (ev) => downloadDiagnostics(ev.currentTarget) },
+      ico("download"), "Exportar diagnóstico"),
+      h("button", { class: "ghost small", onclick: () => renderDiagnostics(box) }, ico("retry"), "Repetir"),
       h("button", { class: "icon-btn", "aria-label": "Cerrar", onclick: () => dlg.close() }, ico("x")))), box);
   dlg.showModal();
   renderDiagnostics(box);
 }
 $("#open-diag").addEventListener("click", openDiagnostics);
+$("#config-diag")?.addEventListener("click", openDiagnostics);   // pestaña «Comprobar todo» de Configuración
 
 // --- Asistente de primer arranque --------------------------------------------------------------
 async function openWizard() {
@@ -415,21 +727,21 @@ async function openWizard() {
     const dots = h("div", { class: "wiz-dots" }, steps.map((_, i) => h("span", { class: i === step ? "on" : i < step ? "done" : "" })));
     const back = h("button", { class: "ghost", onclick: () => { step = Math.max(0, step - 1); draw(); } }, "Atrás");
     const next = h("button", { class: "primary", onclick: () => { if (step === steps.length - 1) finish(); else { step++; draw(); } } }, step === steps.length - 1 ? "Empezar" : "Siguiente");
-    dlg.append(h("div", { class: "dialog-head" }, h("b", {}, "Configurar G3G3AI"), h("button", { class: "ghost small", onclick: finish }, "Saltar")), dots, body,
+    dlg.append(h("div", { class: "dialog-head" }, h("b", {}, "Configurar G3"), h("button", { class: "ghost small", onclick: finish }, "Saltar")), dots, body,
       h("div", { class: "row end wiz-nav" }, step ? back : null, next));
     const kind = steps[step];
     if (kind === "ai") {
       ob = await api("/api/onboarding");
       body.append(h("h2", {}, "¿Con qué IA quieres trabajar?"),
-        h("p", { class: "muted" }, "Puedes usar las dos: un modelo en tu equipo (privado y gratis, pero más lento) y un proveedor en la nube (rápido y potente)."),
+        h("p", { class: "muted" }, "Puedes usar las dos: un modelo en tu ordenador (privado y gratis, pero más lento) y un proveedor en la nube (rápido y potente)."),
         h("div", { class: "wiz-cards" },
           h("div", { class: "wiz-card" + (ob.has_provider ? " done" : "") }, h("b", {}, ico("globe"), " En la nube"),
             h("p", { class: "muted" }, "OpenCode Go, OpenRouter, DeepSeek, Claude, Gemini… Solo necesitas una clave."),
             ob.has_provider ? h("p", { class: "ok" }, ico("check"), " Ya tienes un proveedor configurado") : null,
             h("button", { class: ob.has_provider ? "ghost small" : "primary small", onclick: async () => { await providerDialog(); $("#provider-dialog").addEventListener("close", () => draw(), { once: true }); } },
               ob.has_provider ? "Añadir otro" : "Elegir proveedor")),
-          h("div", { class: "wiz-card" + (ob.has_local ? " done" : "") }, h("b", {}, ico("cpu"), " En este equipo"),
-            h("p", { class: "muted" }, ob.recommendation ? `Para tu equipo (${ob.recommendation.ram_gb} GB de RAM, ${/^ninguna$/i.test(ob.recommendation.gpu) ? "sin gráfica dedicada" : ob.recommendation.gpu}) encaja un modelo ${ob.recommendation.tier}.` : "Descarga un modelo y se ejecuta sin internet."),
+          h("div", { class: "wiz-card" + (ob.has_local ? " done" : "") }, h("b", {}, ico("cpu"), " En este ordenador"),
+            h("p", { class: "muted" }, ob.recommendation ? `Para tu ordenador (${ob.recommendation.ram_gb} GB de RAM, ${/^ninguna$/i.test(ob.recommendation.gpu) ? "sin gráfica dedicada" : ob.recommendation.gpu}) encaja un modelo ${ob.recommendation.tier}.` : "Descarga un modelo y se ejecuta sin internet."),
             ob.has_local ? h("p", { class: "ok" }, ico("check"), " Modelo local cargado") : null,
             h("button", { class: "ghost small", onclick: () => { dlg.close(); setView("models"); toast("Descarga y carga un modelo; luego vuelve a Ajustes → Asistente inicial", 6000); } }, "Ir a Modelos"))));
     } else if (kind === "folder") {
@@ -444,7 +756,7 @@ async function openWizard() {
         ob.write_roots.length ? h("p", { class: "muted small" }, "Ya puede trabajar en: " + ob.write_roots.join(", ")) : null);
     } else if (kind === "mail") {
       body.append(h("h2", {}, "¿Quieres que busque en tu correo?"));
-      if (!ob.thunderbird) body.append(h("p", { class: "muted" }, "No he encontrado Thunderbird en este equipo. Si usas otro programa, puedes indicar la carpeta del correo más tarde en Ajustes → Correo e integraciones."));
+      if (!ob.thunderbird) body.append(h("p", { class: "muted" }, "No he encontrado Thunderbird en este ordenador. Si usas otro programa, puedes indicar la carpeta del correo más tarde en Ajustes → Correo e integraciones."));
       else {
         const sw = h("input", { type: "checkbox", checked: ob.mail_enabled, onchange: async (e) => {
           await api("/api/settings", { method: "PUT", body: { ...(await api("/api/settings")), mail_enabled: e.target.checked } }).catch((er) => toast(er.message));
@@ -466,20 +778,60 @@ async function openWizard() {
 $("#open-wizard").addEventListener("click", openWizard);
 
 // --- Medidor de contexto y /compact ----------------------------------------------------------
+// Indicador discreto (anillo pequeño): el detalle está al pasar el ratón (title) o al pulsarlo.
+function ctxRingSvg(pct) {
+  const r = 7, c = 2 * Math.PI * r, on = (c * Math.min(100, pct)) / 100;
+  return `<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">`
+    + `<circle cx="10" cy="10" r="${r}" fill="none" stroke="currentColor" stroke-opacity=".22" stroke-width="2.6"></circle>`
+    + `<circle cx="10" cy="10" r="${r}" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" `
+    + `stroke-dasharray="${on.toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 10 10)"></circle></svg>`;
+}
 async function refreshContext() {
   const m = $("#ctx-meter");
   if (!S.convId || !S.conv?.messages?.length) { m.classList.add("hidden"); return; }
   try {
-    const { provider } = currentModel();
-    const c = await api(`/api/conversations/${S.convId}/context?` + qs({ provider }));
+    const { provider, model } = currentModel();
+    const c = await api(`/api/conversations/${S.convId}/context?` + qs({ provider, model,
+      agent: $("#tools-toggle")?.checked ? 1 : 0, mode: $("#mode-select")?.value || "normal" }));
     const pct = Math.min(100, Math.round(100 * c.used / Math.max(1, c.budget)));
     const k = (n) => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : n;
-    m.textContent = `${pct}% · ${k(c.used)}/${k(c.budget)}`;
-    m.title = `Contexto usado (estimado): ${c.used} de ${c.budget} tokens` + (c.summarized ? ". Ya se resumió una parte antigua." : ". Al llenarse, lo antiguo se resume solo; /compact lo resume ahora.");
+    S.ctxInfo = { pct, used: c.used, budget: c.budget, summarized: c.summarized };
+    m.innerHTML = ctxRingSvg(pct);
+    const tip = `Contexto usado (estimado): ${pct} % · ${c.used} de ${c.budget} tokens`
+      + (c.summarized ? ". Ya se resumió una parte antigua." : ". Al llenarse, lo antiguo se resume solo; /compact lo resume ahora.");
+    m.title = tip;
+    m.setAttribute("aria-label", tip);
     m.classList.toggle("warn", pct >= 70 && pct < 90); m.classList.toggle("full", pct >= 90);
     m.classList.remove("hidden");
   } catch { m.classList.add("hidden"); }
 }
+// Detalle del anillo: contexto, velocidad de la última respuesta y resumen (/compact).
+function openContextPanel() {
+  $("#ctx-pop")?.remove();
+  const info = S.ctxInfo; if (!info) return;
+  const msgs = S.conv?.messages || [];
+  const last = [...msgs].reverse().find((x) => x.role === "assistant" && x.meta?.stats?.tokens_per_second);
+  const k = (n) => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : n;
+  const pop = h("div", { id: "ctx-pop", class: "usage-pop", role: "dialog", "aria-label": "Contexto y velocidad" },
+    h("div", { class: "dialog-head" }, h("b", {}, "Contexto y velocidad"),
+      h("button", { class: "icon-btn", title: "Cerrar", "aria-label": "Cerrar", onclick: () => pop.remove() }, ico("x"))),
+    h("div", { class: "meter" },
+      h("div", { class: "meter-head" }, h("span", {}, "Contexto usado (estimado)"), h("b", {}, info.pct + " %")),
+      h("div", { class: "meter-bar", "data-level": info.pct >= 90 ? "full" : info.pct >= 70 ? "high" : "ok" },
+        h("span", { style: `width:${info.pct}%` })),
+      h("small", { class: "muted" }, `${k(info.used)} de ${k(info.budget)} tokens`
+        + (info.summarized ? " · ya se resumió una parte antigua" : " · al llenarse, lo antiguo se resume solo"))),
+    last ? h("div", { class: "meter-head" }, h("span", {}, "Velocidad de la última respuesta"),
+      h("b", {}, last.meta.stats.tokens_per_second.toFixed(1) + " tok/s")) : null,
+    h("div", { class: "row end" }, h("button", { class: "ghost small", onclick: () => { pop.remove(); compactNow(); } }, "Resumir ahora (/compact)")));
+  $(".composer").append(pop); fitPicker(pop);
+  const close = (ev) => { if (!pop.contains(ev.target) && ev.target !== $("#ctx-meter")) { pop.remove(); document.removeEventListener("pointerup", close, true); } };
+  setTimeout(() => document.addEventListener("pointerup", close, true), 0);
+}
+$("#ctx-meter").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if ($("#ctx-pop")) $("#ctx-pop").remove(); else openContextPanel();
+});
 async function compactNow() {
   if (!S.convId) { toast("No hay conversación que resumir"); return; }
   toast("Resumiendo…", 4000);
@@ -494,10 +846,16 @@ async function compactNow() {
 // --- Conectores: GitHub, servidores MCP (catálogo, remotos) y plugins -----------------------------------
 async function loadConnectors(refresh = false) {
   drawGithub();
+  drawBrowserExt();
+  const mine0 = $("#conn-mine"), cat0 = $("#conn-catalog");
+  if (mine0 && !mine0.children.length) mine0.replaceChildren(skeleton(3));
+  if (cat0 && !cat0.children.length) cat0.replaceChildren(skeleton(3));
   let d;
-  try { d = await api("/api/connectors" + (refresh ? "?refresh=true" : "")); } catch (e) { toast(e.message); return; }
+  try { d = await api("/api/connectors" + (refresh ? "?refresh=true" : "")); } catch (e) { toast(e.message); $("#conn-mine")?.replaceChildren(); $("#conn-catalog")?.replaceChildren(); return; }
   const mine = $("#conn-mine"); mine.innerHTML = "";
-  if (!d.mine.length && !d.plugin_servers.length) mine.append(h("p", { class: "muted" }, "Aún no tienes conectores. Añade uno del catálogo de abajo."));
+  if (!d.mine.length && !d.plugin_servers.length) mine.append(h("div", { class: "empty-box" }, ico("plug", "empty-ico"),
+    h("p", {}, "Aún no tienes conectores. Añade uno del catálogo y la IA usará sus herramientas (siempre pidiendo permiso la primera vez)."),
+    h("button", { class: "primary small", onclick: () => $("#conn-catalog")?.scrollIntoView({ behavior: "smooth", block: "start" }) }, ico("plus"), "Ver el catálogo")));
   for (const c of d.mine) {
     const state = !c.enabled ? ["off", "Apagado"] : c.ok ? ["ok", `Conectado · ${c.tools} herramienta${c.tools === 1 ? "" : "s"}`] : c.error ? ["err", c.error] : ["idle", "Se conecta al usarlo (o pulsa «Comprobar todos»)"];
     mine.append(h("div", { class: "conn-row" },
@@ -507,7 +865,7 @@ async function loadConnectors(refresh = false) {
       h("label", { class: "check", title: c.enabled ? "Apagar" : "Encender" }, h("input", { type: "checkbox", class: "switch", checked: c.enabled,
         onchange: async (e) => { try { await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: "PATCH", body: { enabled: e.target.checked } }); loadConnectors(); } catch (er) { toast(er.message); } } })),
       h("button", { class: "icon-btn", title: "Quitar", "aria-label": `Quitar ${c.name}`, onclick: async () => {
-        if (!confirm(`¿Quitar el conector «${c.name}»?`)) return;
+        if (!(await uiConfirm(`¿Quitar el conector «${c.name}»?`, { aceptar: "Quitar", peligro: true }))) return;
         await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: "DELETE" }); loadConnectors();
       } }, ico("trash"))));
   }
@@ -532,7 +890,10 @@ function connectorDialog(it) {
     h("h3", {}, `Conectar ${it.name}`), h("p", { class: "muted" }, it.desc),
     ...it.fields.map((f) => h("label", {}, f.label, inputs[f.key] = h("input", { type: f.type === "password" ? "password" : "text", autocomplete: "off",
       placeholder: it.uses_github_token && f.key === "token" ? "Vacío = usar el token de GitHub de arriba" : "" }), h("small", { class: "muted" }, f.help))),
-    h("p", { class: "muted small" }, "La IA te pedirá permiso antes de usar sus herramientas (puedes marcar «permitir siempre aquí»)."),
+    h("p", { class: "muted small" }, "Por defecto, «Automático»: la IA usa sus herramientas sin preguntar. Siempre preguntan, "
+      + "también en «Automático» y en «Control total»: rutas protegidas, la configuración de G3 (bloqueada) y las "
+      + "acciones sensibles del navegador (enviar, comprar, pagar, borrar…). Si prefieres que pregunte, pon «Preguntar» "
+      + "en Ajustes → Permisos (aquí puedes marcar «permitir siempre aquí» para una conversación)."),
     h("div", { class: "row end" },
       h("button", { class: "ghost", onclick: () => dlg.close() }, "Cancelar"),
       h("button", { class: "primary", onclick: async (e) => {
@@ -548,6 +909,16 @@ function connectorDialog(it) {
   dlg.addEventListener("close", () => dlg.remove());
   document.body.append(dlg); dlg.showModal();
   inputs[it.fields[0]?.key]?.focus();
+}
+async function drawBrowserExt() {
+  const box = $("#conn-browser-ext"); if (!box) return;
+  let s = {}; try { s = await api("/api/browser/status"); } catch (e) { toast(e.message); return; }
+  const path = $("#ext-path"); if (path) path.textContent = s.extension_dir || "";
+  const btn = $("#ext-open-folder");
+  if (btn) btn.onclick = async () => {
+    try { await api("/api/browser/extension/open", { method: "POST" }); }
+    catch (e) { toast(e.message, 6000); }
+  };
 }
 async function drawGithub() {
   const box = $("#conn-github"); box.innerHTML = "";
@@ -565,8 +936,8 @@ async function drawGithub() {
   if (s.connected && s.from_env) box.append(h("p", { class: "muted small" }, "El token viene de la variable de entorno GITHUB_TOKEN/GH_TOKEN."));
   box.append(h("div", { class: "row" }, tok,
     h("button", { class: "primary small", onclick: () => tok.value.trim() && save(tok.value.trim()) }, s.connected ? "Cambiar token" : "Conectar"),
-    s.connected && !s.from_env ? h("button", { class: "ghost small", onclick: () => confirm("¿Desconectar GitHub?") && save("") }, "Desconectar") : null,
-    h("a", { class: "ghost small btn-link", href: "https://github.com/settings/personal-access-tokens/new", target: "_blank", rel: "noopener" }, "Crear un token ↗")));
+    s.connected && !s.from_env ? h("button", { class: "ghost small", onclick: async () => { if (await uiConfirm("¿Desconectar GitHub?", { aceptar: "Desconectar" })) save(""); } }, "Desconectar") : null,
+    h("a", { class: "ghost small btn-link", href: "https://github.com/settings/personal-access-tokens/new", target: "_blank", rel: "noopener" }, "Crear un token ", ico("external"))));
   box.append(h("p", { class: "muted small" }, "Al crear el token elige los repositorios y da permiso de lectura y escritura a «Contents», «Issues» y «Pull requests» (y lectura de «Actions»)."));
 }
 async function loadPlugins() {
@@ -590,7 +961,7 @@ function drawPlugins(list) {
       h("label", { class: "check", title: p.enabled ? "Apagar" : "Encender" }, h("input", { type: "checkbox", class: "switch", checked: p.enabled,
         onchange: async (e) => { const r = await api(`/api/plugins/${encodeURIComponent(p.id)}`, { method: "PATCH", body: { enabled: e.target.checked } }); drawPlugins(r.plugins); loadPluginCommands(); } })),
       h("button", { class: "icon-btn", title: "Desinstalar", "aria-label": `Desinstalar ${p.name}`, onclick: async () => {
-        if (!confirm(`¿Desinstalar «${p.name}»?`)) return;
+        if (!(await uiConfirm(`¿Desinstalar «${p.name}»?`, { aceptar: "Desinstalar", peligro: true }))) return;
         const r = await api(`/api/plugins/${encodeURIComponent(p.id)}`, { method: "DELETE" }); drawPlugins(r.plugins); loadPluginCommands();
       } }, ico("trash"))));
   }

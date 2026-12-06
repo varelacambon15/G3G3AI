@@ -17,13 +17,87 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/130.0 Safari/537.36 G3G3AI")
+      "Chrome/130.0 Safari/537.36 G3")
 MAX_BYTES = 3_000_000
 TEXT_LIMIT = 25_000
 
 
 class WebError(Exception):
     pass
+
+
+# --- Cuándo hace falta buscar --------------------------------------------------------
+# El modo automático no busca siempre: sólo si el usuario lo pide o la pregunta depende de datos actuales.
+_WEB_INTENT = re.compile(
+    r"\b(?:b[uú]sc(?:a|ar|ame|arlo|arla|arme|o|as|ando|ado)|"
+    r"search(?: for)?|look up|google(?:a|ar|é)?|internet|en la web|online|"
+    r"noticias?|news|hoy|ahora|actual(?:es|mente)?|reciente(?:s)?|[uú]ltim[oa]s?|latest|"
+    r"precios?|cu[aá]nto (?:cuesta|vale|sale|cuestan|valen)|price|cost|"
+    r"versi(?:o|ó)n(?:es)?|version|"
+    r"resultados?|marcador|score|"
+    r"el tiempo|tiempo que hace|weather|temperatura|forecast|"
+    r"qui[eé]n gan[oó]|qu[eé] pas[oó]|cu[aá]ndo (?:es|fue|juega|sale|empieza)|"
+    r"año actual|este año|this year|"
+    r"20(?:2[6-9]|[3-9]\d))\b",
+    re.I)
+_URL = re.compile(r"https?://[^\s<>'\")\]]+", re.I)
+
+
+def wants_search(text: str) -> bool:
+    """¿El mensaje pide buscar o depende de información actual? (heurística en español e inglés)."""
+    text = str(text or "")
+    return bool(_URL.search(text) or _WEB_INTENT.search(text))
+
+
+# Para la búsqueda PREVIA automática (modelos locales) se pide una intención clara: «hoy», «actual», «resultados»
+# o «versión» solos aparecen en muchas peticiones sobre documentos («resume los resultados del informe») y harían
+# buscar en internet sin motivo. Para ofrecer la herramienta basta wants_search(); para buscar sin que el modelo
+# lo decida, hace falta esto.
+_WEB_EXPLICIT = re.compile(
+    r"\b(?:b[uú]sc(?:a|ar|ame|arlo|arla|o)\b.{0,40}\b(?:internet|en la web|online|google|en la red)|"
+    r"search(?: the web| online| for)|look up|google(?:a|ar|é)?|en internet|en la web|"
+    r"noticias?|news|el tiempo (?:en|de|para|hoy|mañana)|tiempo que hace|qu[eé] tiempo hace|weather|forecast|"
+    r"cu[aá]nto (?:cuesta|vale|cuestan|valen)|precio (?:de|del|actual)|"
+    r"qui[eé]n gan[oó]|[uú]ltima versi[oó]n|latest version)",
+    re.I)
+
+
+def wants_presearch(text: str) -> bool:
+    """¿Buscar YA, antes de que responda el modelo local? Solo con una URL o una petición clara de datos de fuera."""
+    text = str(text or "")
+    if _URL.search(text) or _WEB_EXPLICIT.search(text):
+        return True
+    # «busca X» a secas también cuenta, salvo que sea en archivos, carpetas, correo o documentos del usuario.
+    m = _BUSCA.search(text)
+    return bool(m) and not _LOCAL_PLACE.search(text[m.end():m.end() + 60])
+
+
+_BUSCA = re.compile(r"\b(?:b[uú]sc(?:a|ar|ame|o)|search for|look for)\b", re.I)
+_LOCAL_PLACE = re.compile(r"\b(?:carpetas?|archivos?|ficheros?|correos?|e-?mails?|mail|documentos?|proyecto|disco|"
+                          r"escritorio|descargas|pc|ordenador|equipo|c[oó]digo|repo|excel|pdf|word|hoja|tabla|"
+                          r"conversaci[oó]n|chat|memoria|notas?|folder|files?|inbox)\b", re.I)
+
+
+def first_url(text: str) -> str | None:
+    """Primera URL del mensaje (para abrirla directamente con fetch_url), sin puntuación final."""
+    m = _URL.search(str(text or ""))
+    return m.group(0).rstrip(".,;:!?") if m else None
+
+
+def available(cfg) -> bool:
+    """¿Hay un buscador utilizable? DuckDuckGo no necesita clave; Brave y Tavily sí."""
+    provider = str(cfg.get("web_provider") or "duckduckgo").strip().lower()
+    if provider in ("brave", "tavily"):
+        return bool(str(cfg.get("web_api_key") or "").strip())
+    return True
+
+
+def tools_enabled(cfg, forced: bool | None = None) -> bool:
+    """¿Se ofrecen web_search/fetch_url? `forced=True` los activa (clientes antiguos, MCP, tareas);
+    `None` aplica el ajuste automático; `False` los desactiva aunque el modo sea automático."""
+    if forced is not None:
+        return bool(forced)
+    return str(cfg.get("web_mode") or "auto") != "off" and available(cfg)
 
 
 # --- Búsqueda -----------------------------------------------------------------------

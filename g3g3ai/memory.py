@@ -117,6 +117,8 @@ SAVE_GUIDE = (
     "Puedes recordar cosas entre conversaciones con memory_save. Guarda sólo información duradera y útil: "
     "preferencias, datos personales que el usuario comparta para que los recuerdes, sus proyectos, equipos y "
     "forma de trabajar, o lo que te pida recordar expresamente. No guardes contraseñas, claves ni datos "
-    "sensibles de terceros, ni detalles de un solo uso. Si un recuerdo queda obsoleto, actualízalo "
+    "sensibles de terceros, ni detalles de un solo uso. Escribe cada recuerdo como una frase corta y directa, "
+    "en segunda persona y tuteando al usuario («Tu Steam Deck está en el salón», «Prefieres las respuestas breves»), "
+    "nunca en tercera persona ni con «usted». Si un recuerdo queda obsoleto, actualízalo "
     "(replaces_id) o bórralo con memory_delete. Cuando el usuario diga «olvida…», bórralo."
 )

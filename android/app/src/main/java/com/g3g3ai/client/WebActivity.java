@@ -43,7 +43,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Muestra la interfaz web de G3G3AI con soporte de cámara, archivos, descargas, voz y reconexión
+ * Muestra la interfaz web de G3 con soporte de cámara, archivos, descargas, voz y reconexión
  * automática (prueba las direcciones del equipo en orden: LAN y Tailscale).
  */
 public class WebActivity extends Activity {
@@ -488,7 +488,7 @@ public class WebActivity extends Activity {
         b[at + 1] = (byte) (v >> 8);
     }
 
-    // --- «Compartir con G3G3AI»: entrega lo compartido a la página cuando ya está cargada -------------
+    // --- «Compartir con G3»: entrega lo compartido a la página cuando ya está cargada -------------
     private void deliverShare() {
         new Thread(() -> {
             final String payload = ShareActivity.loadPending(this);   // entrega única; limpia la caché si caducó
@@ -515,9 +515,9 @@ public class WebActivity extends Activity {
         if (images) {
             try {
                 ContentValues cv = new ContentValues();
-                cv.put(MediaStore.Images.Media.DISPLAY_NAME, "G3G3AI_" + System.currentTimeMillis() + ".jpg");
+                cv.put(MediaStore.Images.Media.DISPLAY_NAME, "G3_" + System.currentTimeMillis() + ".jpg");
                 cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-                if (Build.VERSION.SDK_INT >= 29) cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/G3G3AI");
+                if (Build.VERSION.SDK_INT >= 29) cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/G3");
                 cameraUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
                 Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
                 cam.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);

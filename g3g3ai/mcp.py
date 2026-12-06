@@ -224,7 +224,7 @@ class MCPHttpServer:
     async def _post(self, obj: dict, timeout: float = CALL_TIMEOUT):
         import httpx
         h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-             "MCP-Protocol-Version": PROTOCOL, "User-Agent": f"G3G3AI/{__version__}", **self.headers}
+             "MCP-Protocol-Version": PROTOCOL, "User-Agent": f"G3/{__version__}", **self.headers}
         if self.session:
             h["Mcp-Session-Id"] = self.session
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=timeout), follow_redirects=True) as c:

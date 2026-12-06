@@ -49,9 +49,13 @@ def context(project: dict, files, budget_chars: int) -> str:
             included.append(f"### {Path(path).name}\nRuta: `{path}`\n```\n{text}\n```")
             left -= len(text) + 200
         else:
-            skipped.append(f"- `{path}` ({len(text):,} caracteres; no cabe entero: léelo con tus herramientas si lo necesitas)")
+            skipped.append(f"- `{path}` ({len(text):,} caracteres; no cabe entero: usa project_search para "
+                           f"buscar los fragmentos que necesites, o read_file si prefieres leerlo completo)")
     if included:
         out += ["", "## Documentos del proyecto", *included]
     if skipped:
         out += ["", "## Otros documentos del proyecto", *skipped]
+    if skipped:
+        out += ["", "Cuando la respuesta salga de un documento grande, búscalo con `project_search` y cita el "
+                    "archivo y la página con el formato «(archivo, pág. N)». No inventes datos que no hayas encontrado."]
     return "\n".join(out)

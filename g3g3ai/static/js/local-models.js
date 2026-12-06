@@ -1,4 +1,4 @@
-// G3G3AI · Modelos locales, Ollama, buscador de Hugging Face y explorador de archivos.
+// G3 · Modelos locales, Ollama, buscador de Hugging Face y explorador de archivos.
 // Parte 6/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Modelos -----------------------------------------------------------------------------
 function fitBadge(size) {
@@ -12,21 +12,29 @@ function fitBadge(size) {
 function renderLlamaStatus() {
   const l = S.status.llama, box = $("#llama-status"); box.innerHTML = "";
   const mem = S.status.memory;
+  const prog = l.progress;
   box.append(h("div", { class: "row" },
     h("span", { class: "grow" }, h("b", {}, { ready: "Listo", loading: "Cargando…", error: "Error", stopped: "Ningún modelo cargado" }[l.state]),
-      l.state === "stopped" ? h("span", { class: "sub muted" }, " — se carga solo cuando escribes en el chat") : null,
-      l.model ? ` — ${l.model}` : "", l.params?.ctx ? h("span", { class: "sub muted" }, ` (ctx ${l.params.ctx}, ${l.params.threads} hilos)`) : null),
+      l.state === "stopped" ? h("span", { class: "sub muted" }, " — se carga solo al escribir" + (S.status.last_model?.path ? ` (${baseName(S.status.last_model.path)}${S.status.last_model.size ? " · " + fmtSize(S.status.last_model.size) : ""})` : "")) : null,
+      l.model ? ` — ${l.model}` : "", l.params?.ctx ? h("span", { class: "sub muted", title: l.params.ctx_reason || "Contexto del modelo" },
+        ` (${l.params.ctx_reason || `ctx ${l.params.ctx} tokens`} · ${l.params.threads} hilos)`) : null),
     l.state === "ready" ? h("button", { class: "ghost", title: "Comprueba si el modelo sabe usar herramientas y a qué velocidad va", onclick: async (ev) => {
-      const b = ev.target; b.disabled = true; b.textContent = "Probando…";
+      const b = ev.currentTarget; b.disabled = true; b.textContent = "Probando…";
       try {
         const r = await api("/api/llama/selftest", { method: "POST" });
-        const icon = { ok: "✅", text: "⚠", none: "❌", error: "❌" }[r.verdict];
-        alert(`${icon} ${r.message}\n\nTiempo: ${r.seconds} s` + (r.tokens_per_second ? ` · ${r.tokens_per_second.toFixed(1)} tok/s` : "")
+        const icon = { ok: "Todo correcto", text: "Aviso", none: "Sin herramientas", error: "Error" }[r.verdict];
+        await uiAlert(`${icon}: ${r.message}\n\nTiempo: ${r.seconds} s` + (r.tokens_per_second ? ` · ${r.tokens_per_second.toFixed(1)} tok/s` : "")
           + `\nPerfil: ${r.profile} · ${r.tools_sent} herramientas · contexto ${r.context}`);
-      } catch (e) { alert("❌ " + e.message); }
-      b.disabled = false; b.textContent = "🧪 Probar con el agente";
-    } }, "🧪 Probar con el agente") : null,
+      } catch (e) { await uiAlert("No se pudo probar: " + e.message); }
+      b.disabled = false; b.replaceChildren(ico("flask"), " Probar con el agente");
+    } }, ico("flask"), " Probar con el agente") : null,
     l.state === "ready" || l.state === "loading" ? h("button", { class: "ghost", title: "Cierra el modelo y libera la memoria que ocupa (no lo borra del disco)", onclick: async () => { await api("/api/llama/unload", { method: "POST" }); refreshStatus(); refreshModels(); loadProviders(); } }, "Liberar memoria") : null));
+  if (l.state === "loading") {
+    const pct = prog?.pct || 3;
+    box.append(h("div", { class: "progress", title: prog?.text || "Cargando el modelo…" }, h("div", { style: `width:${pct}%` })));
+    box.append(h("p", { class: "muted small-text" }, (prog?.text || "Cargando el modelo…") + ` · ${pct} %`));
+  }
+  if (l.notice) box.append(h("p", { class: "muted" }, l.notice));
   if (l.error) box.append(h("pre", { class: "logs error" }, l.error));
   if (!l.binary) box.append(engineBox());
   if (mem?.total) box.append(h("p", { class: "muted" }, `RAM disponible: ${fmtSize(mem.available)} de ${fmtSize(mem.total)}`));
@@ -35,22 +43,38 @@ function renderLlamaStatus() {
 let hwShown = false;
 async function renderHardware(refresh = false) {
   const box = $("#hw-box"); if (!box || (hwShown && !refresh)) return;
-  let d;
+  let d, locals = [];
   try { d = await api("/api/hardware" + (refresh ? "?refresh=true" : "")); } catch (e) { box.textContent = e.message; return; }
+  try { locals = await api("/api/models/local"); } catch { locals = []; }
   hwShown = true;
   const r = d.recommendation, sm = r.summary;
+  // Si ya hay un modelo de la misma familia y tamaño, se ofrece el descargado en vez de proponer otro.
+  const famSize = (name) => {
+    const n = String(name || "").toLowerCase();
+    const size = n.match(/(\d+(?:\.\d+)?)\s*b(?=[-_ .]|$)/), fam = n.match(/^[a-z]+/);
+    return size && fam ? fam[0] + size[1] : null;
+  };
+  const downloaded = locals.filter((m) => !m.mmproj && !isNonChatModel(m.name) && !isImageModel(m.name));
+  const sameAsDownloaded = (pk) => {
+    const k = famSize(String(pk.repo || "").split("/").pop() || pk.name);
+    return k ? downloaded.find((m) => famSize(m.name) === k) : null;
+  };
   const where = { gpu: "entero en la gráfica (rápido)", cpu: "en el procesador", mixto: "repartido entre gráfica y procesador" }[r.main.where];
   box.innerHTML = "";
-  box.append(h("p", { class: "muted" }, `Tu equipo: ${sm.ram_gb} GB de RAM · ` + (sm.vram_gb ? `gráfica ${sm.gpu} (${sm.vram_gb} GB)` : "sin gráfica dedicada")
+  box.append(h("p", { class: "muted" }, `Tu ordenador: ${sm.ram_gb} GB de RAM · ` + (sm.vram_gb ? `gráfica ${sm.gpu} (${sm.vram_gb} GB)` : "sin gráfica dedicada")
     + ` → modelos de hasta ${r.main.tier}.`));
   // Modelos concretos, con un clic: descargar (si hace falta) y cargar
   const list = h("div", { class: "picks" });
   (r.picks || []).forEach((pk, i) => {
+    if (!pk.path) {
+      const eq = sameAsDownloaded(pk);
+      if (eq) { pk.path = eq.path; pk.name = eq.name.replace(/\.gguf$/i, ""); pk.why = "Ya lo tienes descargado: " + eq.name; }
+    }
     const btn = h("button", { class: i === 0 ? "primary small" : "ghost small" }, pk.path ? "Usar" : "Descargar y usar");
     btn.onclick = () => quickModel(pk, btn);
     list.append(h("div", { class: "pick" + (i === 0 ? " best" : "") },
       h("div", { class: "pick-info" }, h("b", {}, pk.name, i === 0 ? h("span", { class: "badge ok" }, "Recomendado") : null),
-        h("span", { class: "muted" }, pk.why), h("small", { class: "muted" }, pk.path ? "✔ Descargado" : `~${pk.gb} GB`)),
+        h("span", { class: "muted" }, pk.why), h("small", { class: "muted" }, pk.path ? "Descargado" : `~${pk.gb} GB`)),
       btn));
   });
   box.append(list);
@@ -61,15 +85,15 @@ async function renderHardware(refresh = false) {
   box.append(h("details", { class: "tech" }, h("summary", {}, "Detalles técnicos"),
     h("p", { class: "muted" }, `${sm.cpu} · ${sm.cores} núcleos · ${sm.ram_gb} GB de RAM · gráfica: ${sm.gpu}` + (sm.vram_gb ? ` (${sm.vram_gb} GB)` : "")),
     h("p", {}, "Tamaño ideal: ", h("b", {}, r.main.tier), ` en ${r.quant}, ${where}. Motor: `, h("b", {}, r.engine === "vulkan" ? "Vulkan (gráfica)" : "CPU"), "."),
-    h("p", { class: "muted" }, `Ajustes sugeridos: contexto ${st.llama_ctx} · hilos ${st.llama_threads} · capas GPU ${st.llama_gpu_layers}` + (st.llama_extra_args ? ` · ${st.llama_extra_args}` : "")),
-    r.images ? h("p", { class: "muted" }, "🎨 " + r.images) : null,
+    h("p", { class: "muted" }, `Ajustes sugeridos: contexto ${st.llama_ctx ? st.llama_ctx : "automático (metadatos del modelo)"} · hilos ${st.llama_threads} · capas GPU ${st.llama_gpu_layers}` + (st.llama_extra_args ? ` · ${st.llama_extra_args}` : "")),
+    r.images ? h("p", { class: "muted" }, ico("image"), " " + r.images) : null,
     h("div", { class: "row" },
       h("button", { class: "ghost small", onclick: async () => {
         await api("/api/hardware/apply", { method: "POST" }); S.settings = null;
         $("#p-ctx").value = st.llama_ctx; $("#p-threads").value = st.llama_threads; $("#p-ngl").value = st.llama_gpu_layers;
-        toast("Ajustes aplicados ✔ (se usan al cargar el próximo modelo)");
+        toast("Ajustes aplicados (se usan al cargar el próximo modelo)");
       } }, "Aplicar ajustes sugeridos"),
-      r.main.searches.map((q) => searchBtn(q, "🔎 " + q)),
+      r.main.searches.map((q) => searchBtn(q, [ico("search"), " " + q])),
       h("button", { class: "ghost small", onclick: () => renderHardware(true) }, "Volver a analizar"))));
 }
 // «Descargar y usar»: descarga el archivo adecuado (con su visión si la tiene), lo carga y lleva al chat
@@ -81,17 +105,31 @@ async function quickModel(pk, btn) {
     S.ms = null; await loadProviders(); refreshStatus(); refreshModels();
     const sel = $("#model-select"); if ([...sel.options].some((o) => o.value === "local::local")) { sel.value = "local::local"; sel.dispatchEvent(new Event("change")); }
     toast(`${pk.name} se está cargando. Ya puedes escribir en el chat.`, 5000);
-    btn.textContent = "✔ En uso"; renderHardware(true);
+    btn.textContent = "En uso"; renderHardware(true);
   };
   try {
     if (pk.path) return await load(pk.path);
     btn.textContent = "Preparando…";
     const d = await api("/api/models/quick", { method: "POST", body: { repo: pk.repo, vision: pk.vision } });
     if (!d.id) return await load(d.dest);
+    let misses = 0;
     const tick = setInterval(async () => {
-      const x = (await api("/api/hub/downloads")).find((y) => y.id === d.id);
-      if (!x) return;
-      if (x.status === "downloading") btn.textContent = `Descargando ${x.total ? Math.round(100 * x.done / x.total) : 0} %`;
+      let x;
+      try { x = (await api("/api/hub/downloads")).find((y) => y.id === d.id); }
+      catch { x = undefined; }
+      if (!x) {
+        if (++misses >= 20) {  // la tarea desapareció (reinicio o cancelación): no dejar el botón bloqueado
+          clearInterval(tick);
+          btn.disabled = false; btn.textContent = label;
+          toast("La descarga se interrumpió; vuelve a pulsar para continuarla.", 7000);
+        }
+        return;
+      }
+      misses = 0;
+      if (x.status === "downloading" || x.status === "retrying") {
+        btn.textContent = `Descargando ${x.total ? Math.round(100 * x.done / x.total) : 0} %`;
+        if (x.status === "retrying") btn.textContent += " (reintentando)";
+      }
       if (["done", "error", "cancelled"].includes(x.status)) {
         clearInterval(tick);
         if (x.status === "done") await load(d.dest);
@@ -111,9 +149,9 @@ async function renderOllama() {
   const post = (url, body) => api(url, { method: "POST", body: body || {} });
   box.append(h("p", { class: "muted" }, "Motor alternativo a llama.cpp: descarga modelos por su nombre (p.ej. qwen3:8b) y usa la gráfica automáticamente. Cómodo en el PC."));
   if (!d.installed) {
-    box.append(h("p", {}, "Ollama no está instalado en este equipo."));
+    box.append(h("p", {}, "Ollama no está instalado en este ordenador."));
     if (d.can_install) box.append(h("button", { class: "primary small", disabled: job.status === "running",
-      onclick: async () => { await post("/api/ollama/install"); renderOllama(); } }, "⬇ Instalar Ollama"));
+      onclick: async () => { await post("/api/ollama/install"); renderOllama(); } }, ico("download"), " Instalar Ollama"));
     else if (d.linux_command) box.append(h("p", {}, "En Linux se instala desde una terminal (pide la contraseña de administrador):", h("code", { class: "access-url" }, d.linux_command)));
   } else if (!d.running) {
     box.append(h("p", {}, "Ollama está instalado pero no está en marcha."),
@@ -122,7 +160,7 @@ async function renderOllama() {
       } }, "▶ Iniciar Ollama"));
   } else {
     box.append(h("div", { class: "row" },
-      h("span", { class: "grow" }, h("b", {}, "✔ Ollama en marcha"), h("span", { class: "muted" }, ` · versión ${d.version || "?"} · ${d.url}`)),
+      h("span", { class: "grow" }, h("b", {}, ico("check"), " Ollama en marcha"), h("span", { class: "muted" }, ` · versión ${d.version || "?"} · ${d.url}`)),
       h("label", { class: "toggle", title: "Muestra los modelos de Ollama en el selector del chat" },
         h("input", { type: "checkbox", checked: d.provider_enabled, onchange: async (e) => {
           await post("/api/ollama/enable", { enabled: e.target.checked }); S.models = {}; await loadProviders();
@@ -134,36 +172,41 @@ async function renderOllama() {
       h("div", { class: "name" }, m.name, h("div", { class: "sub" }, [m.params, m.quant, fmtSize(m.size)].filter(Boolean).join(" · "))),
       fitBadge(m.size),
       h("button", { class: "ghost small", title: "Borrar", onclick: async () => {
-        if (!confirm(`¿Borrar ${m.name} de Ollama?`)) return;
+        if (!(await uiConfirm(`¿Borrar ${m.name} de Ollama?`, { aceptar: "Borrar", peligro: true }))) return;
         await api("/api/ollama/models?" + qs({ name: m.name }), { method: "DELETE" }).catch((e) => toast(e.message)); renderOllama();
-      } }, "🗑")));
+      } }, ico("trash"))));
     box.append(ul);
     const inp = h("input", { class: "grow", placeholder: "Nombre del modelo, p.ej. qwen3:8b" });
     const pull = async (name) => { if (!name) return; await post("/api/ollama/pull", { name }); toast("Descargando " + name + "…"); renderOllama(); };
     box.append(h("form", { class: "row", onsubmit: (e) => { e.preventDefault(); pull(inp.value.trim()); } },
       inp, h("button", { class: "primary small", disabled: job.status === "running" }, "Descargar")));
-    box.append(h("div", { class: "suggestions" }, `Recomendados para este equipo (${d.tier}): `,
+    box.append(h("div", { class: "suggestions" }, `Recomendados para este ordenador (${d.tier}): `,
       d.suggestions.models.map((n) => h("button", { class: "link", onclick: () => pull(n) }, n)),
       " · con visión: ", h("button", { class: "link", onclick: () => pull(d.suggestions.vision) }, d.suggestions.vision),
       " · ", h("a", { href: "https://ollama.com/library", target: "_blank", rel: "noopener" }, "ver todos")));
   }
   if (job.status !== "idle") {
     const pct = job.total ? Math.round(100 * job.completed / job.total) : null;
-    box.append(h("p", {}, job.status === "running" ? `⏳ ${job.what}…` + (pct != null ? ` ${pct}%` : "")
-      : job.status === "done" ? `✔ ${job.what}: hecho` : `✕ ${job.what}: ${job.error}`));
+    box.append(h("p", {}, job.status === "running" ? `${job.what}…` + (pct != null ? ` ${pct}%` : "")
+      : job.status === "done" ? `${job.what}: hecho`
+      : job.status === "cancelled" ? `${job.what}: cancelado` : `No se pudo: ${job.what}: ${job.error}`));
     if (pct != null && job.status === "running") box.append(h("div", { class: "progress" }, h("div", { style: `width:${pct}%` })));
+    if (job.status === "running") box.append(h("div", { class: "row" }, h("button", { class: "ghost small", onclick: async () => {
+      await post("/api/ollama/cancel").catch((e) => toast(e.message)); renderOllama();
+    } }, "Cancelar")));
     if (job.log.length) box.append(h("details", { open: job.status === "error" }, h("summary", {}, "Registro"), h("pre", { class: "logs" }, job.log.join("\n"))));
   }
   clearTimeout(ollamaTimer);
-  if (job.status === "running" && S.view === "models") ollamaTimer = setTimeout(renderOllama, 1500);
+  // Sondeo adaptativo: 5 s mientras hay un trabajo en curso; sin trabajo no se consulta solo.
+  if (job.status === "running" && S.view === "models") ollamaTimer = setTimeout(renderOllama, 5000);
 }
 async function renderImageEngine() {
   const box = $("#image-engine"); box.innerHTML = "";
   const st = await api("/api/images/status");
   box.append(h("p", {}, "Proveedor actual: ", h("b", {}, st.provider || "desactivado"),
     st.provider && st.provider !== "local" ? ` (${st.model || "sin modelo"})` : ""));
-  box.append(h("p", { class: "muted" }, "Para generar en local: instala el motor, descarga un modelo de imagen GGUF (p.ej. «sd-turbo») y pulsa 🎨 en él. Por API se configura en Ajustes."));
-  if (st.sd_binary) box.append(h("p", {}, "✔ stable-diffusion.cpp instalado", h("span", { class: "sub muted" }, " " + st.sd_binary)));
+  box.append(h("p", { class: "muted" }, "Para generar en local: instala el motor, descarga un modelo de imagen GGUF (p.ej. «sd-turbo») y pulsa «Para imágenes» en él. Por API se configura en Ajustes."));
+  if (st.sd_binary) box.append(h("p", {}, ico("check"), " stable-diffusion.cpp instalado", h("span", { class: "sub muted" }, " " + st.sd_binary)));
   else box.append(engineBox("sd"));
   box.append(h("p", { class: "muted" }, "Imágenes guardadas en ", h("code", {}, st.dir)));
 }
@@ -189,11 +232,11 @@ async function installEngine(a, kind = "llama") {
   const t = setInterval(async () => {
     const st = await api("/api/engine/status?kind=" + kind);
     const pill = $("#status-pill");
-    if (st.status === "downloading") pill.textContent = `⬇ motor ${st.total ? Math.round(100 * st.done / st.total) : 0}%`;
-    if (st.status === "extracting") pill.textContent = "⬇ motor: descomprimiendo";
+    if (st.status === "downloading") pill.textContent = `motor ${st.total ? Math.round(100 * st.done / st.total) : 0}%`;
+    if (st.status === "extracting") pill.textContent = "motor: descomprimiendo";
     if (st.status === "done" || st.status === "error") {
       clearInterval(t);
-      toast(st.status === "done" ? "Motor instalado ✔" : "Error: " + st.error, 6000);
+      toast(st.status === "done" ? "Motor instalado" : "Error: " + st.error, 6000);
       refreshModels();
     }
   }, 1000);
@@ -205,27 +248,50 @@ async function refreshModels() {
     $("#p-ctx").value = S.settings.llama_ctx; $("#p-threads").value = S.settings.llama_threads || "";
     $("#p-ngl").value = S.settings.llama_gpu_layers;
   }
-  const models = await api("/api/models/local"), ul = $("#local-models"); ul.innerHTML = "";
+  const ul = $("#local-models"); ul.replaceChildren(skeleton(3));   // esqueleto mientras carga la lista
+  const models = await api("/api/models/local"); ul.innerHTML = "";
   if (!models.length) ul.append(h("li", { class: "muted" }, "Aún no hay modelos. Busca y descarga uno abajo."));
   const loaded = S.status.llama.model_path;
-  for (const m of models) {
-    ul.append(h("li", {},
+  // Voz, embeddings y proyectores no son de chat: no se ofrecen con «Cargar». Las imágenes, aparte.
+  const kindOf = (m) => m.mmproj ? "proyector" : isImageModel(m.name) ? "imagen" : isNonChatModel(m.name) ? "otro" : "chat";
+  const otherBadge = (kind, name) => kind === "proyector" ? "proyector visión"
+    : kind === "imagen" ? "modelo de imagen"
+    : isEmbeddingModel(name) ? "embeddings"
+    : /(^|[-_./:])(asr|whisper|tts|vad|voice|parakeet|sensevoice)([-_./:]|$)/i.test(String(name)) ? "voz"
+    : "no es de chat";
+  const drawModel = (m) => {
+    const kind = kindOf(m);
+    const chat = kind === "chat" && !m.partial, image = kind === "imagen";
+    return h("li", {},
       h("div", { class: "name" }, m.name, h("div", { class: "sub" }, [m.repo, m.quant, fmtSize(m.size)].filter(Boolean).join(" · "))),
-      m.mmproj ? h("span", { class: "badge" }, "proyector visión") : fitBadge(m.size),
-      m.vision ? h("span", { class: "badge ok", title: "Tiene proyector de visión: podrá ver imágenes" }, "👁 visión") : null,
-      m.mmproj ? null : (loaded === m.path
+      m.partial ? h("span", { class: "badge warn", title: "La descarga se interrumpió; puedes continuarla" }, "a medias") : chat ? fitBadge(m.size) : h("span", { class: "badge" }, otherBadge(kind, m.name)),
+      m.vision ? h("span", { class: "badge ok", title: "Tiene proyector de visión: podrá ver imágenes" }, ico("eye"), " visión") : null,
+      m.partial ? h("button", { class: "primary small", onclick: async (ev) => {
+        ev.target.disabled = true;
+        try {
+          await api("/api/hub/download", { method: "POST", body: { repo: m.repo, files: [m.name] } });
+          toast("Continuando la descarga de " + m.name); refreshModels(); refreshDownloads();
+        } catch (e) { toast(e.message, 7000); ev.target.disabled = false; }
+      } }, "Continuar") : chat ? (loaded === m.path
         ? h("span", { class: "badge ok" }, "cargado")
-        : h("button", { class: "primary small", onclick: () => loadModel(m.path) }, "Cargar")),
-      m.mmproj ? null : h("button", { class: "ghost small", title: "Usar este modelo para generar imágenes en local (stable-diffusion.cpp)",
+        : h("button", { class: "primary small", onclick: () => loadModel(m.path) }, "Cargar")) : null,
+      image ? h("button", { class: "ghost small", title: "Usar este modelo para generar imágenes en local (stable-diffusion.cpp)",
         onclick: async () => {
           const st = await api("/api/settings");
           await api("/api/settings", { method: "PUT", body: { ...st, sd_model: m.path, image_provider: "local" } });
-          S.settings = null; toast("🎨 " + m.name + " se usará para generar imágenes"); refreshModels();
-        } }, S.settings?.sd_model === m.path ? "🎨 ✔" : "🎨"),
+          S.settings = null; toast(m.name + " se usará para generar imágenes"); refreshModels();
+        } }, S.settings?.sd_model === m.path ? [ico("image"), " ", ico("check")] : ico("image")) : null,
       h("button", { class: "ghost small", title: "Borrar del disco", onclick: async () => {
-        if (!confirm(`¿Borrar ${m.name} (${fmtSize(m.size)}) del disco?`)) return;
+        if (!(await uiConfirm(`¿Borrar ${m.name} (${fmtSize(m.size)}) del disco?`, { aceptar: "Borrar", peligro: true }))) return;
         await api("/api/models/local?" + qs({ path: m.path }), { method: "DELETE" }); refreshModels();
-      } }, "🗑")));
+      } }, ico("trash")));
+  };
+  const chatModels = models.filter((m) => kindOf(m) === "chat");
+  const otherModels = models.filter((m) => kindOf(m) !== "chat");
+  chatModels.forEach((m) => ul.append(drawModel(m)));
+  if (otherModels.length) {
+    ul.append(h("li", { class: "muted small list-head" }, "Otros archivos (no son modelos de chat)"));
+    otherModels.forEach((m) => ul.append(drawModel(m)));
   }
   renderImageEngine();
   renderHardware();
@@ -244,7 +310,7 @@ async function loadModel(path) {
     const st = S.status.llama.state;
     if (st !== "loading") {
       clearInterval(t);
-      if (st === "ready") { toast("Modelo listo ✔"); store.set("model", "local::local"); loadProviders(); }
+      if (st === "ready") { toast("Modelo listo"); store.set("model", "local::local"); loadProviders(); }
       if (S.view === "models") refreshModels();
     }
   }, 1500);
@@ -271,7 +337,7 @@ function fitInfo(gb) {
   if (!gb || !HUB.budget) return null;
   if (gb <= HUB.budget * 0.75) return h("span", { class: "badge ok", title: `~${gb} GB de ${HUB.budget} GB disponibles` }, "cabe bien");
   if (gb <= HUB.budget) return h("span", { class: "badge warn", title: `~${gb} GB de ${HUB.budget} GB disponibles` }, "justo");
-  return h("span", { class: "badge bad", title: `~${gb} GB; este equipo tiene ~${HUB.budget} GB disponibles` }, "no cabe");
+  return h("span", { class: "badge bad", title: `~${gb} GB; este ordenador tiene ~${HUB.budget} GB disponibles` }, "no cabe");
 }
 const sizeBucket = (r) => !r.params ? "" : r.params <= 2 ? "xs" : r.params <= 4.5 ? "s" : r.params <= 9.5 ? "m" : r.params <= 15 ? "l" : "xl";
 const CAP_BADGE = { vision: "visión", code: "código", reasoning: "razonamiento", image: "imágenes" };
@@ -289,7 +355,7 @@ $$(".hub-explore [data-q]").forEach((b) => b.addEventListener("click", () => {
 
 async function hubSearch(q) {
   if (!q) { $("#hub-q").focus(); return; }
-  const ul = $("#hub-results"); ul.innerHTML = ""; ul.append(h("li", { class: "muted" }, "Buscando en Hugging Face…"));
+  const ul = $("#hub-results"); ul.innerHTML = ""; ul.append(h("li", {}, skeleton(4)));
   $("#hub-count").textContent = "";
   await hubBudget();
   try {
@@ -311,7 +377,7 @@ function renderHub() {
   if (order === "big") list = [...list].sort((a, b) => (b.params ?? -1) - (a.params ?? -1));
   if (order === "recent") list = [...list].sort((a, b) => new Date(b.updated || 0) - new Date(a.updated || 0));
   $("#hub-count").textContent = HUB.results.length
-    ? `${list.length} de ${HUB.results.length} resultados` + (HUB.budget ? ` · memoria disponible en este equipo: ~${HUB.budget} GB` : "") : "";
+    ? `${list.length} de ${HUB.results.length} resultados` + (HUB.budget ? ` · memoria disponible en este ordenador: ~${HUB.budget} GB` : "") : "";
   if (!list.length) {
     ul.append(h("li", { class: "muted" }, HUB.results.length ? "Ningún resultado con estos filtros." : "Sin resultados. Prueba con otro nombre (p.ej. «qwen», «gemma», «llama»)."));
     return;
@@ -324,15 +390,15 @@ function renderHub() {
         h("div", { class: "hub-title" }, h("b", {}, r.name), h("span", { class: "muted" }, " · " + r.author)),
         h("div", { class: "hub-badges" },
           sizeLabel ? h("span", { class: "badge" }, sizeLabel) : null,
-          r.moe ? h("span", { class: "badge", title: "Mezcla de expertos: rápido para su tamaño" }, "⚡ MoE") : null,
+          r.moe ? h("span", { class: "badge", title: "Mezcla de expertos: rápido para su tamaño" }, ico("bolt"), " MoE") : null,
           r.caps.map((c) => h("span", { class: "badge" }, CAP_BADGE[c] || c)),
           r.est_gb ? h("span", { class: "badge", title: "Tamaño aproximado en Q4_K_M" }, `~${r.est_gb} GB`) : null,
           fitInfo(r.est_gb),
-          r.downloaded ? h("span", { class: "badge ok" }, "✔ descargado") : null),
-        h("div", { class: "sub" }, `⬇ ${fmtNum(r.downloads)} · ♥ ${fmtNum(r.likes)}` + (r.updated ? ` · actualizado ${ago(r.updated)}` : ""))),
+          r.downloaded ? h("span", { class: "badge ok" }, ico("check"), " descargado") : null),
+        h("div", { class: "sub" }, `${fmtNum(r.downloads)} descargas · ${fmtNum(r.likes)} favoritos` + (r.updated ? ` · actualizado ${ago(r.updated)}` : ""))),
       h("div", { class: "hub-actions" },
         h("button", { class: "ghost small", onclick: (e) => toggleRepo(r, files, e.target) }, "Ver archivos"),
-        h("a", { class: "ghost small btn-like", href: r.url, target: "_blank", rel: "noopener", title: "Abrir en Hugging Face" }, "↗")),
+        h("a", { class: "ghost small btn-like", href: r.url, target: "_blank", rel: "noopener", title: "Abrir en Hugging Face", "aria-label": "Abrir en Hugging Face" }, ico("external"))),
       files));
   }
   if (list.length > HUB.shown) ul.append(h("li", { class: "hub-more" },
@@ -354,23 +420,28 @@ async function toggleRepo(r, box, btn) {
     const fits = (g) => !budget || g.size <= budget;
     let best = models.find((g) => g.quant === "Q4_K_M" && fits(g));
     if (!best) best = [...models].filter(fits).sort((a, b) => b.level - a.level || b.size - a.size)[0];
-    if (proj) box.append(h("p", { class: "muted" }, "👁 Tiene visión: al descargar un modelo se añade también su proyector (" + proj.name + ")."));
+    if (proj) box.append(h("p", { class: "muted" }, "Tiene visión: al descargar un modelo se añade también su proyector (" + proj.name + ")."));
     if (!models.length) { box.append(h("p", { class: "muted" }, "Este repositorio no tiene archivos GGUF de modelo.")); return; }
     const ul = h("ul", { class: "list files-table" });
     for (const g of models) {
       const gb = Math.round(g.size / 1024 ** 3 * 10) / 10;
       ul.append(h("li", { class: g === best ? "recommended" : "" },
         h("div", { class: "name" },
-          h("b", {}, g.quant || g.name), g === best ? h("span", { class: "badge ok" }, "⭐ recomendado para este equipo") : null,
+          h("b", {}, g.quant || g.name), g === best ? h("span", { class: "badge ok" }, ico("star"), " recomendado para este ordenador") : null,
           h("div", { class: "sub" }, [g.quality, fmtSize(g.size), g.files.length > 1 ? `${g.files.length} partes` : "", g.name].filter(Boolean).join(" · "))),
         fitInfo(gb),
-        g.downloaded ? h("span", { class: "badge ok" }, "✔ descargado")
+        g.downloaded ? h("span", { class: "badge ok" }, ico("check"), " descargado")
           : h("button", { class: g === best ? "primary small" : "ghost small", onclick: async (e) => {
-            e.target.disabled = true;
-            await api("/api/hub/download", { method: "POST", body: { repo, files: g.files } });
-            if (proj && !proj.downloaded) await api("/api/hub/download", { method: "POST", body: { repo, files: proj.files } });
-            toast("Descarga iniciada: " + (g.quant || g.name)); refreshDownloads();
-          } }, "Descargar")));
+            const b = e.target; b.disabled = true;
+            try {
+              await api("/api/hub/download", { method: "POST", body: { repo, files: g.files } });
+              if (proj && !proj.downloaded) await api("/api/hub/download", { method: "POST", body: { repo, files: proj.files } }).catch(() => {});
+              toast("Descarga iniciada: " + (g.quant || g.name)); refreshDownloads();
+            } catch (err) {
+              toast(err.message, 7000);
+              if (!/en curso/i.test(err.message || "")) b.disabled = false;
+            }
+          } }, g.partial ? "Continuar" : "Descargar")));
     }
     box.append(ul);
     box.append(h("p", { class: "muted small-text" }, "Guía: Q4_K_M = equilibrio · Q5/Q6 = más calidad y más memoria · Q8 = casi sin pérdida · Q3/Q2 = cuando no cabe otra cosa."));
@@ -382,19 +453,28 @@ async function refreshDownloads() {
   const list = await api("/api/hub/downloads"), box = $("#downloads"); box.innerHTML = "";
   for (const d of list) {
     const pct = d.total ? (100 * d.done / d.total) : 0;
+    const kindLabel = { voz: "voz · ", "modelo con visión": "visión · " }[d.kind] || "";
+    const stateText = d.status === "downloading" ? `${fmtSize(d.done)} / ${fmtSize(d.total)} · ${fmtSize(d.speed)}/s`
+      : d.status === "retrying" ? `${d.error || "fallo"} — reintentando en ${d.retry_in || 5} s`
+      : { done: "completado", error: "Error: " + d.error, cancelled: "cancelado", pending: "preparando…" }[d.status];
     box.append(h("div", { class: "card" },
-      h("div", { class: "row" }, h("b", { class: "grow" }, baseName(d.dest)),
-        h("span", { class: "sub muted" }, d.status === "downloading" ? `${fmtSize(d.done)} / ${fmtSize(d.total)} · ${fmtSize(d.speed)}/s` : { done: "✔ completado", error: "✕ " + d.error, cancelled: "cancelado", pending: "preparando…" }[d.status]),
-        h("button", { class: "ghost small", onclick: async () => { await api(`/api/hub/downloads/${d.id}`, { method: "DELETE" }); refreshDownloads(); } }, d.status === "downloading" ? "Cancelar" : "Quitar")),
+      h("div", { class: "row" }, h("b", { class: "grow" }, kindLabel + baseName(d.dest)),
+        h("span", { class: "sub muted" }, stateText),
+        h("button", { class: "ghost small", onclick: async () => { await api(`/api/hub/downloads/${d.id}`, { method: "DELETE" }); refreshDownloads(); } }, d.status === "downloading" || d.status === "retrying" ? "Cancelar" : "Quitar")),
+      d.status === "error" ? h("div", { class: "row" }, h("button", { class: "ghost small", onclick: async (ev) => {
+        ev.target.disabled = true;
+        try { await api("/api/hub/download", { method: "POST", body: { repo: d.repo, files: d.files } }); toast("Reintentando…"); refreshDownloads(); }
+        catch (e) { toast(e.message); ev.target.disabled = false; }
+      } }, "Reintentar")) : null,
       h("div", { class: "progress" }, h("div", { style: `width:${pct.toFixed(1)}%` }))));
   }
-  const active = list.some((d) => d.status === "downloading" || d.status === "pending");
+  const active = list.some((d) => ["downloading", "pending", "retrying"].includes(d.status));
   clearTimeout(dlTimer);
   if (active && S.view === "models") dlTimer = setTimeout(refreshDownloads, 1500);
   const fresh = list.filter((d) => d.status === "done" && !seenDone.has(d.id));
   if (fresh.length) {
     fresh.forEach((d) => seenDone.add(d.id));
-    toast("Descarga completada ✔"); refreshModels();
+    toast("Descarga completada"); refreshModels();
   }
 }
 
@@ -409,13 +489,32 @@ async function loadFiles(path) {
 }
 function renderFileList(entries) {
   const ul = $("#files-list"); ul.innerHTML = "";
-  if (!entries.length) ul.append(h("li", { class: "muted" }, "Carpeta vacía"));
+  if (!entries.length) ul.append(h("li", {}, h("div", { class: "empty-box" }, ico("folder", "empty-ico"),
+    h("p", {}, "Esta carpeta está vacía."),
+    h("label", { class: "primary small btn-like" }, "Subir archivos aquí", h("input", { type: "file", multiple: true, hidden: true,
+      onchange: async (e) => { await uploadFiles(e.target.files, S.filesPath); e.target.value = ""; loadFiles(S.filesPath); } })))));
   for (const e of entries) {
+    const actions = e.ai_write ? [
+      h("button", { class: "icon-btn", title: "Renombrar", onclick: async (ev) => {
+        ev.stopPropagation();
+        const n = await uiPrompt("Renombrar", { valor: e.name || baseName(e.path), ayuda: "Sólo cambia el nombre, no la carpeta." });
+        if (!n || !n.trim() || n.trim() === e.name) return;
+        try { await api("/api/files/rename", { method: "POST", body: { path: e.path, name: n.trim() } }); loadFiles(S.filesPath); }
+        catch (err) { toast(err.message, 6000); }
+      } }, ico("pencil")),
+      h("button", { class: "icon-btn", title: "Borrar (a la papelera)", "aria-label": "Borrar (a la papelera)", onclick: async (ev) => {
+        ev.stopPropagation();
+        if (!(await uiConfirm(`¿Borrar «${e.name || baseName(e.path)}»?\n\nSe mueve a la papelera «G3G3AI-papelera» de la misma carpeta, desde donde puedes recuperarlo.`, { aceptar: "Borrar", peligro: true }))) return;
+        try {
+          const r = await api("/api/files/delete", { method: "POST", body: { path: e.path } });
+          toast(r.detail || "Movido a la papelera", 5000); loadFiles(S.filesPath);
+        } catch (err) { toast(err.message, 6000); }
+      } }, ico("trash"))] : [];
     ul.append(h("li", { onclick: () => (e.is_dir ? loadFiles(e.path) : previewFile(e.path)) },
-      h("span", { class: "name" }, (e.is_dir ? "📁 " : "📄 ") + (e.name || e.path)),
-      e.is_dir && e.ai_write ? h("span", { class: "badge ok", title: "La IA puede modificar esta carpeta" }, "IA ✎") : null,
+      h("span", { class: "name" }, ico(e.is_dir ? "folder" : "file"), " " + (e.name || e.path)),
+      e.is_dir && e.ai_write ? h("span", { class: "badge ok", title: "La IA puede modificar esta carpeta" }, "IA ", ico("pencil")) : null,
       e.is_dir ? null : h("span", { class: "sub" }, fmtSize(e.size)),
-      e.mtime ? h("span", { class: "sub" }, new Date(e.mtime * 1000).toLocaleDateString()) : null));
+      e.mtime ? h("span", { class: "sub" }, new Date(e.mtime * 1000).toLocaleDateString()) : null, ...actions));
   }
 }
 $("#files-go").addEventListener("click", () => loadFiles($("#files-path").value));
@@ -426,14 +525,16 @@ $("#files-upload").addEventListener("change", async (e) => {
   if (res.length) toast(`${res.length} archivo(s) subido(s)`); loadFiles(S.filesPath);
 });
 $("#files-mkdir").addEventListener("click", async () => {
-  const n = prompt("Nombre de la nueva carpeta"); if (!n) return;
-  await api("/api/files/mkdir", { method: "POST", body: { path: joinPath(S.filesPath, n) } }).catch((e) => toast(e.message));
+  const n = await uiPrompt("Nueva carpeta", { placeholder: "Nombre de la carpeta" }); if (!n?.trim()) return;
+  await api("/api/files/mkdir", { method: "POST", body: { path: joinPath(S.filesPath, n.trim()) } }).catch((e) => toast(e.message));
   loadFiles(S.filesPath);
 });
 $("#files-search-form").addEventListener("submit", async (e) => {
   e.preventDefault(); const q = $("#files-search").value.trim(); if (!q) return loadFiles(S.filesPath);
   const res = await api("/api/files/search?" + qs({ q, path: S.filesPath }));
-  renderFileList(res.map((r) => ({ ...r, name: r.path })));
+  const items = Array.isArray(res) ? res : res.results || [];   // con plazo: puede venir recortada
+  if (!Array.isArray(res) && res.truncated) toast(`Búsqueda incompleta: se cortó por ${res.reason}. Afina la consulta.`, 6000);
+  renderFileList(items.map((r) => ({ ...r, name: r.path })));
 });
 const IMG = /\.(png|jpe?g|gif|webp|svg|bmp)$/i, VID = /\.(mp4|webm|mov|mkv)$/i, AUD = /\.(mp3|ogg|wav|flac|m4a)$/i;
 async function previewFile(path) {

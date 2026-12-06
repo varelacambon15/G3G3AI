@@ -1,0 +1,388 @@
+{
+  "$comentario": "Extras de la edición completa de G3: fuente común del instalador (packaging/g3-setup.iss), del zip portátil y de fetch_extras.py. Cada extra descarga desde la fuente oficial y verifica SHA-256 cuando la suma no está vacía; si una descarga falla, se sigue con el resto y se avisa (la app puede descargarlo luego). Los tamaños son orientativos y se muestran en el instalador. Mantener en sintonía con g3-setup.iss.",
+  "version": 1,
+  "extras": [
+    {
+      "id": "llama-cpu",
+      "nombre": "Motor llama.cpp (CPU)",
+      "descripcion": "Motor local para modelos GGUF, compilado para CPU x64.",
+      "tamano_mb": 30,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/llama-cpu",
+      "licencia": "MIT",
+      "repositorio": "ggml-org/llama.cpp",
+      "patron": "bin-win-cpu-x64\\.zip$",
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "llama-vulkan",
+      "nombre": "Motor llama.cpp (Vulkan)",
+      "descripcion": "El mismo motor con aceleración por GPU (Vulkan): para tarjetas AMD, Intel y NVIDIA.",
+      "tamano_mb": 35,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/llama-vulkan",
+      "licencia": "MIT",
+      "repositorio": "ggml-org/llama.cpp",
+      "patron": "bin-win-vulkan-x64\\.zip$",
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "whisper",
+      "nombre": "whisper.cpp + modelo small",
+      "descripcion": "Dictado y transcripción local (whisper-bin-x64 más el modelo ggml-small-q5_1.bin).",
+      "tamano_mb": 260,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/whisper",
+      "licencia": "MIT",
+      "repositorio": "ggml-org/whisper.cpp",
+      "patron": "^whisper-bin-x64\\.zip$",
+      "descargas": [
+        {
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+          "nombre": "ggml-small-q5_1.bin",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "piper",
+      "nombre": "Piper + voz en español (davefx)",
+      "descripcion": "Voz local para leer las respuestas en voz alta. Voz es_ES-davefx-medium con licencia MIT (permite redistribuir).",
+      "tamano_mb": 180,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/piper",
+      "licencia": "MIT",
+      "descargas": [
+        {
+          "url": "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
+          "nombre": "piper_windows_amd64.zip",
+          "sha256": ""
+        },
+        {
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx?download=true",
+          "nombre": "es_ES-davefx-medium.onnx",
+          "sha256": ""
+        },
+        {
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json?download=true",
+          "nombre": "es_ES-davefx-medium.onnx.json",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "ffmpeg",
+      "nombre": "FFmpeg",
+      "descripcion": "Audio y vídeo: imprescindible para dictado, imágenes y vídeos locales.",
+      "tamano_mb": 90,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/ffmpeg",
+      "licencia": "GPL-3.0",
+      "descargas": [
+        {
+          "url": "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip",
+          "nombre": "ffmpeg-7.1.1-essentials_build.zip",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "node",
+      "nombre": "Node.js LTS (portátil)",
+      "descripcion": "Entorno de ejecución de JavaScript, para herramientas y proyectos web.",
+      "tamano_mb": 60,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/node",
+      "licencia": "MIT",
+      "descargas": [
+        {
+          "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip",
+          "nombre": "node-v22.14.0-win-x64.zip",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "chromium",
+      "nombre": "Chromium (Playwright)",
+      "descripcion": "Navegador para automatizar páginas web (el agente puede usarlo para buscar y leer).",
+      "tamano_mb": 160,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/chromium",
+      "licencia": "Chromium (BSD-style) y otras",
+      "descargas": [
+        {
+          "url": "https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1148/chromium-win64.zip",
+          "nombre": "chromium-win64.zip",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "embeddings",
+      "nombre": "Modelo de embeddings (nomic-embed-text)",
+      "descripcion": "Busca en tus documentos por significado, todo local. Licencia Apache-2.0.",
+      "tamano_mb": 90,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/embeddings",
+      "licencia": "Apache-2.0",
+      "descargas": [
+        {
+          "url": "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf?download=true",
+          "nombre": "nomic-embed-text-v1.5.Q4_K_M.gguf",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "sd",
+      "nombre": "stable-diffusion.cpp",
+      "descripcion": "Generación de imágenes local.",
+      "tamano_mb": 25,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/sd",
+      "licencia": "Apache-2.0",
+      "repositorio": "leejet/stable-diffusion.cpp",
+      "patron": "bin-win-(cpu|avx2)-x64\\.zip$",
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "python",
+      "nombre": "Python portátil",
+      "descripcion": "Para que el agente ejecute scripts sin depender de un Python instalado.",
+      "tamano_mb": 60,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/python",
+      "licencia": "PSF",
+      "repositorio": "astral-sh/python-build-standalone",
+      "patron": "cpython-3\\.12\\.\\d+\\+\\d+-x86_64-pc-windows-msvc-install_only\\.tar\\.gz$",
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "git",
+      "nombre": "Git portátil",
+      "descripcion": "Control de versiones sin instalación (MinGit).",
+      "tamano_mb": 40,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/git",
+      "licencia": "GPL-2.0",
+      "repositorio": "git-for-windows/git",
+      "patron": "^MinGit-[\\d.]+-64-bit\\.zip$",
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "gemma",
+      "nombre": "Gemma 4 E2B (modelo local)",
+      "descripcion": "Modelo ligero para probar y tareas básicas (~3,1 GB + visión). Si lo desmarcas, G3 abrirá el recomendador de modelos en el primer arranque.",
+      "tamano_mb": 4100,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "modelos",
+      "licencia": "Gemma (ai.google.dev/gemma/docs/gemma_4_license) · cuantización Apache-2.0 (unsloth)",
+      "descargas": [
+        {
+          "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf?download=true",
+          "nombre": "gemma-4-E2B-it-Q4_K_M.gguf",
+          "sha256": "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8"
+        },
+        {
+          "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mmproj-F16.gguf?download=true",
+          "nombre": "mmproj-F16.gguf",
+          "sha256": "140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa"
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "tesseract",
+      "nombre": "Tesseract OCR + español",
+      "descripcion": "Reconocimiento de texto en imágenes y PDF escaneados.",
+      "tamano_mb": 75,
+      "por_defecto": false,
+      "en_portable": false,
+      "destino": "G3G3AI-extras/tesseract",
+      "licencia": "Apache-2.0",
+      "descargas": [
+        {
+          "url": "https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe",
+          "nombre": "tesseract-ocr-w64-setup-5.4.0.20240606.exe",
+          "sha256": ""
+        },
+        {
+          "url": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/spa.traineddata",
+          "nombre": "spa.traineddata",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "pandoc",
+      "nombre": "Pandoc",
+      "descripcion": "Conversión entre formatos de documento (Word, Markdown, HTML…).",
+      "tamano_mb": 40,
+      "por_defecto": false,
+      "en_portable": false,
+      "destino": "G3G3AI-extras/pandoc",
+      "licencia": "GPL-2.0+",
+      "descargas": [
+        {
+          "url": "https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-windows-x86_64.zip",
+          "nombre": "pandoc-3.6.4-windows-x86_64.zip",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "uv",
+      "nombre": "uv",
+      "descripcion": "Gestor de paquetes y entornos de Python, muy rápido.",
+      "tamano_mb": 35,
+      "por_defecto": false,
+      "en_portable": false,
+      "destino": "G3G3AI-extras/uv",
+      "licencia": "MIT / Apache-2.0",
+      "descargas": [
+        {
+          "url": "https://github.com/astral-sh/uv/releases/download/0.6.14/uv-x86_64-pc-windows-msvc.zip",
+          "nombre": "uv-x86_64-pc-windows-msvc.zip",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "kokoro",
+      "nombre": "Kokoro (voz mejorada)",
+      "descripcion": "Síntesis de voz local de calidad (82M). Licencia Apache-2.0.",
+      "tamano_mb": 400,
+      "por_defecto": false,
+      "en_portable": false,
+      "destino": "G3G3AI-extras/kokoro",
+      "licencia": "Apache-2.0",
+      "descargas": [
+        {
+          "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+          "nombre": "kokoro-v1.0.onnx",
+          "sha256": ""
+        },
+        {
+          "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+          "nombre": "voices-v1.0.bin",
+          "sha256": ""
+        }
+      ],
+      "plataformas": [
+        "windows"
+      ]
+    },
+    {
+      "id": "llama-cpu-linux",
+      "nombre": "Motor llama.cpp (CPU, Linux)",
+      "descripcion": "Motor local para modelos GGUF en Linux x64 (bin-ubuntu).",
+      "tamano_mb": 30,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/llama-cpu",
+      "licencia": "MIT",
+      "plataformas": [
+        "linux"
+      ],
+      "repositorio": "ggml-org/llama.cpp",
+      "patron": "bin-ubuntu-x64\\.(zip|tar\\.gz)$"
+    },
+    {
+      "id": "llama-vulkan-linux",
+      "nombre": "Motor llama.cpp (Vulkan, Linux)",
+      "descripcion": "El mismo motor con aceleración por GPU (Vulkan) en Linux.",
+      "tamano_mb": 35,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/llama-vulkan",
+      "licencia": "MIT",
+      "plataformas": [
+        "linux"
+      ],
+      "repositorio": "ggml-org/llama.cpp",
+      "patron": "bin-ubuntu-vulkan-x64\\.(zip|tar\\.gz)$"
+    },
+    {
+      "id": "sd-linux",
+      "nombre": "stable-diffusion.cpp (Linux)",
+      "descripcion": "Generación de imágenes local en Linux x64.",
+      "tamano_mb": 25,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/sd",
+      "licencia": "Apache-2.0",
+      "plataformas": [
+        "linux"
+      ],
+      "repositorio": "leejet/stable-diffusion.cpp",
+      "patron": "bin-Linux-[\\w.-]*x86_64\\.zip$"
+    },
+    {
+      "id": "python-linux",
+      "nombre": "Python portátil (Linux)",
+      "descripcion": "Python autónomo para que el agente ejecute scripts en Linux.",
+      "tamano_mb": 60,
+      "por_defecto": true,
+      "en_portable": true,
+      "destino": "G3G3AI-extras/python",
+      "licencia": "PSF",
+      "plataformas": [
+        "linux"
+      ],
+      "repositorio": "astral-sh/python-build-standalone",
+      "patron": "cpython-3\\.12\\.\\d+\\+\\d+-x86_64-unknown-linux-gnu-install_only\\.tar\\.gz$"
+    }
+  ]
+}

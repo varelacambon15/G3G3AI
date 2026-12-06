@@ -1,7 +1,7 @@
 """Herramientas de programación para que la IA pueda crear programas (.exe en Windows).
 
 - detect(): qué hay instalado (Python, Git, Node.js, .NET, compiladores...).
-- Entorno de compilación propio: un entorno virtual de Python en la carpeta de datos de G3G3AI con
+- Entorno de compilación propio: un entorno virtual de Python en la carpeta de datos de G3 con
   PyInstaller (no toca el Python del sistema). En Windows, si falta Python, se instala con winget.
 - build(): compila un script de Python a un ejecutable de un solo archivo.
 """
@@ -52,7 +52,7 @@ def _version(cmd: list[str]) -> str | None:
 
 
 def system_python() -> list[str] | None:
-    """Comando del Python del sistema (no el empaquetado dentro de G3G3AI.exe)."""
+    """Comando del Python del sistema (no el empaquetado dentro de G3.exe)."""
     cands = [["py", "-3"], ["python"], ["python3"]] if WIN else [["python3"], ["python"]]
     for c in cands:
         exe = shutil.which(c[0])
@@ -109,7 +109,7 @@ def detect(cfg=None, refresh: bool = False) -> dict:
 def summary(cfg=None) -> str:
     d = detect(cfg)
     names = {"python": "Python", "git": "Git", "node": "Node.js", "dotnet": ".NET SDK", "gcc": "GCC",
-             "cl": "MSVC (cl)", "cargo": "Rust (cargo)", "pyinstaller": "PyInstaller (entorno de G3G3AI)"}
+             "cl": "MSVC (cl)", "cargo": "Rust (cargo)", "pyinstaller": "PyInstaller (entorno de G3)"}
     have = [f"{names[k]} {v}" for k, v in d.items() if k in names and v]
     return ", ".join(have) or "ninguna"
 
@@ -159,7 +159,7 @@ class DevEnvInstaller:
                                             "--accept-source-agreements", "--disable-interactivity"])
                 if code != 0:
                     raise RuntimeError(f"winget terminó con código {code}")
-                self._log("Instalado. Puede que haga falta reiniciar G3G3AI para que se detecte.")
+                self._log("Instalado. Puede que haga falta reiniciar G3 para que se detecte.")
             else:
                 raise RuntimeError(f"Herramienta desconocida: {what}")
             self.state["status"] = "done"

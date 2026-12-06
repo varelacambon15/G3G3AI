@@ -35,8 +35,6 @@ SUMMARY_PROMPT = ("Resume la conversación siguiente para poder continuarla sin 
 
 # --- Memoria de trabajo del agente --------------------------------------------------------------
 ACTIVITY_PER_MESSAGE = 2500   # caracteres máximos de registro por respuesta
-ACTIVITY_TOTAL = 12000        # caracteres máximos de registro en todo el historial
-ACTIVITY_MESSAGES = 8         # sólo las últimas respuestas llevan registro
 _SKIP_TOOLS = {"todo_write", "memory_save", "memory_delete"}
 _KEYS = ("path", "script", "command", "pattern", "query", "url", "game", "prompt")
 
@@ -233,13 +231,11 @@ class HistoryBuilder:
             else:
                 history.append({"role": "user", "content": parts})
 
-        # Memoria de trabajo: registro de las herramientas usadas en las últimas respuestas
-        budget_chars = ACTIVITY_TOTAL
-        for idx in sorted(notes, reverse=True)[:ACTIVITY_MESSAGES]:
-            note = notes[idx][:budget_chars]
-            budget_chars -= len(note)
-            if budget_chars <= 0:
-                break
+        # Memoria de trabajo: registro de las herramientas usadas en cada respuesta. La nota de cada mensaje
+        # depende SÓLO de su metadata (recortada a ACTIVITY_PER_MESSAGE): si se recortara según cuántas notas
+        # más nuevas hay, los mensajes antiguos cambiarían entre turno y turno y la caché de prefijo del
+        # modelo local se perdería (el crecimiento total lo controla el resumen automático más abajo).
+        for idx, note in notes.items():
             history[idx]["content"] = (history[idx]["content"] or "") + note
 
         # Resumen automático si no cabe
@@ -249,10 +245,13 @@ class HistoryBuilder:
                         {"role": "assistant", "content": "Entendido, continúo a partir de ese resumen."}]
                        if conv.get("summary") else [])
         keep_n = 2 if force else KEEP_RECENT  # /compact: se resume todo salvo el último intercambio
+        # Al compactar se baja de golpe (al 45 % en local, al 60 % en las APIs): si se bajara sólo un poco,
+        # habría que volver a resumir en cada turno y cada resumen reescribe el principio del prompt.
+        target = 0.45 if pid == "local" else 0.6
         if (force or estimate_tokens(sys_msg + summary_msg + history) > budget) and len(history) > keep_n:
             yield {"type": "status", "text": "🗜 Resumiendo la parte antigua de la conversación…"}
             kept = history[-keep_n:]
-            while len(kept) > 2 and estimate_tokens(sys_msg + kept) > budget * 0.6:
+            while len(kept) > 2 and estimate_tokens(sys_msg + kept) > budget * target:
                 kept = kept[2:]
             old = history[:len(history) - len(kept)]
             transcript = "\n\n".join(
@@ -280,20 +279,38 @@ class HistoryBuilder:
             yield {"type": "compacted", "messages": len(old)}
         yield {"type": "_history", "messages": summary_msg + history}
 
-    def usage(self, conv: dict, pid: str, max_tokens: int, system: str = "") -> dict:
-        """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir.
-        Es lo mismo que mira `build` para decidir si resume: prompt de sistema real + historial, contra el
-        presupuesto. Antes se sumaba `max_tokens` al presupuesto y se usaba un overhead fijo de 1800: el
-        indicador decía «21 %» justo en el turno en que se resumía, y con un modelo local pequeño mentía."""
+    def usage(self, conv: dict, pid: str, max_tokens: int, system: str = "", ctx=None) -> dict:
+        """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir +
+        las definiciones de herramientas que se enviarán (pueden ser miles de tokens: antes no se contaban y el
+        medidor decía «2.100» cuando la petición real gastaba 17.000). Es lo mismo que mira `build` para decidir
+        si resume: prompt de sistema real + historial, contra el presupuesto. Antes se sumaba `max_tokens` al
+        presupuesto y se usaba un overhead fijo de 1800: el indicador decía «21 %» justo en el turno en que se
+        resumía, y con un modelo local pequeño mentía."""
         upto = conv.get("summary_upto") or 0
         msgs = [{"role": m["role"], "content": m["content"] or ""} for m in conv["messages"]
                 if m["id"] > upto and m["role"] in ("user", "assistant")]
         if conv.get("summary"):
             msgs.append({"role": "user", "content": conv["summary"]})
         sys_msg = [{"role": "system", "content": system}] if system else []
-        used = max(estimate_tokens(sys_msg + msgs), estimate_tokens(msgs) + SYSTEM_OVERHEAD)
+        tools_tokens = self.tools_tokens(pid, ctx)
+        used = max(estimate_tokens(sys_msg + msgs), estimate_tokens(msgs) + SYSTEM_OVERHEAD) + tools_tokens
         return {"used": int(used), "budget": int(self.budget(pid, max_tokens)),
                 "summarized": bool(conv.get("summary"))}
+
+    def tools_tokens(self, pid: str, ctx) -> int:
+        """Tokens de las definiciones de herramientas que se enviarían con este contexto (0 si no hay)."""
+        if ctx is None:
+            return 0
+        anthropic = False
+        try:
+            anthropic = (self.provider_for(pid) or {}).get("type") == "anthropic"
+        except Exception:  # noqa: BLE001  proveedor desconocido: se estima con el formato OpenAI
+            pass
+        try:
+            specs = ctx.anthropic_specs() if anthropic else ctx.openai_specs()
+        except Exception:  # noqa: BLE001
+            return 0
+        return int(len(json.dumps(specs, ensure_ascii=False)) / CHARS_PER_TOKEN)
 
     def local_ctx(self) -> int:
         return int((self.llama.params or {}).get("ctx") or self.cfg["llama_ctx"] or 8192)

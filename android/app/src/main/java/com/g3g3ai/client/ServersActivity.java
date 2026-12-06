@@ -24,7 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-/** Pantalla inicial: tus PCs con G3G3AI (con su estado), búsqueda en la red, emparejamiento por código o QR y chat directo. */
+/** Pantalla inicial: tus PCs con G3 (con su estado), búsqueda en la red, emparejamiento por código o QR y chat directo. */
 public class ServersActivity extends Activity {
     private static final int BG = Color.parseColor("#FAF9F5");
     private static final int DARK = Color.parseColor("#1F1E1D");
@@ -39,7 +39,7 @@ public class ServersActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setTitle("G3G3AI");
+        setTitle("G3");
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         LinearLayout root = new LinearLayout(this);
@@ -48,7 +48,7 @@ public class ServersActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
         scroll.addView(root);
 
-        TextView title = text("G3G3AI", 26, DARK, true);
+        TextView title = text("G3", 26, DARK, true);
         root.addView(title);
         TextView intro = text("Maneja el chat de tu PC desde el móvil, o habla directamente con tus APIs.", 14, MUTED, false);
         intro.setPadding(0, dp(2), 0, dp(14));
@@ -187,7 +187,7 @@ public class ServersActivity extends Activity {
                         msg = "● En línea";
                         color = GREEN;
                     } else {
-                        msg = "● Responde, pero no parece G3G3AI";
+                        msg = "● Responde, pero no parece G3";
                         color = ACCENT;
                     }
                 } catch (Exception e) {
@@ -247,7 +247,7 @@ public class ServersActivity extends Activity {
         if (found.isEmpty()) {
             new AlertDialog.Builder(this)
                     .setTitle("No encontré ningún equipo")
-                    .setMessage("Comprueba que G3G3AI está abierto en el PC y que el móvil está en la misma Wi-Fi. "
+                    .setMessage("Comprueba que G3 está abierto en el PC y que el móvil está en la misma Wi-Fi. "
                             + "También puedes escanear con la cámara el QR de Ajustes → Acceso del PC, o añadir el equipo a mano.")
                     .setPositiveButton("Añadir a mano", (d, w) -> edit(-1))
                     .setNegativeButton("Cerrar", null)
@@ -481,8 +481,8 @@ public class ServersActivity extends Activity {
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         if (item.getItemId() == 1) {
-            new AlertDialog.Builder(this).setTitle("G3G3AI")
-                    .setMessage("Cliente de G3G3AI. La IA se ejecuta en tu PC (o en el proveedor que elijas en el chat directo); "
+            new AlertDialog.Builder(this).setTitle("G3")
+                    .setMessage("Cliente de G3. La IA se ejecuta en tu PC (o en el proveedor que elijas en el chat directo); "
                             + "esta app se conecta a ellos.")
                     .setPositiveButton("OK", null).show();
             return true;

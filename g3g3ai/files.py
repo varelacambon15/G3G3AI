@@ -3,7 +3,7 @@
 Tres listas en Ajustes:
   file_roots     carpetas visibles (interfaz e IA pueden leer; tú puedes subir archivos)
   write_roots    carpetas que la IA puede modificar (y únicas escribibles para sus comandos aislados)
-  blocked_paths  rutas protegidas: nadie las ve desde G3G3AI. Una entrada sin barra es un patrón de
+  blocked_paths  rutas protegidas: nadie las ve desde G3. Una entrada sin barra es un patrón de
                  nombre de archivo (p.ej. ".env", "*.pem").
 """
 from __future__ import annotations
@@ -19,6 +19,9 @@ TEXT_LIMIT = 200_000  # caracteres máximos leídos de un archivo de texto
 GREP_DEADLINE = 60        # segundos de búsqueda
 GREP_MAX_FILES = 100_000  # archivos revisados como máximo
 GREP_MAX_TEXT = 10_000_000  # bytes por archivo de texto (los documentos van aparte)
+
+# Mismo plazo para search_files (búsqueda por nombre): se corta y se avisa, como en grep_files.
+SEARCH_DEADLINE = 60      # segundos de búsqueda
 
 
 DOC_SEARCH_EXT = {".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".docx", ".docm", ".dotx", ".pptx", ".pptm", ".pdf",
@@ -178,7 +181,7 @@ class Files:
         return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
     def hard_blocked(self) -> list[Path]:
-        """Rutas que se deniegan SIEMPRE, también con «Control total»: la configuración de G3G3AI y su base de
+        """Rutas que se deniegan SIEMPRE, también con «Control total»: la configuración de G3 y su base de
         datos (guardan la contraseña y las claves API; la IA ya tiene app_settings para ver los ajustes)."""
         from .config import CONFIG_DIR, DATA_DIR
         return [CONFIG_DIR, DATA_DIR / "g3g3ai.db"]
@@ -188,12 +191,12 @@ class Files:
 
     def protected_refs(self, command: str) -> list[str]:
         """Rutas o patrones protegidos que menciona un comando (también la configuración y la base de datos de
-        G3G3AI, que se deniegan siempre). Es heurístico: sólo ve lo que se nombra en la línea de comandos."""
+        G3, que se deniegan siempre). Es heurístico: sólo ve lo que se nombra en la línea de comandos."""
         paths, patterns = self._blocked()
         return self._scan_refs(command, paths + self.hard_blocked(), patterns)
 
     def hard_refs(self, command: str) -> list[str]:
-        """Rutas que un comando menciona de la configuración o la base de datos de G3G3AI (se deniegan siempre)."""
+        """Rutas que un comando menciona de la configuración o la base de datos de G3 (se deniegan siempre)."""
         return self._scan_refs(command, self.hard_blocked(), [])
 
     def _scan_refs(self, command: str, paths: list[Path], patterns: list[str]) -> list[str]:
@@ -244,7 +247,7 @@ class Files:
             p = roots[0] / p
         p = p.resolve()
         if self.is_hard_blocked(p):
-            raise FileAccessError(f"Bloqueado por seguridad: {p} (configuración o base de datos de G3G3AI)")
+            raise FileAccessError(f"Bloqueado por seguridad: {p} (configuración o base de datos de G3)")
         if self.is_blocked(p) and not self.full_control:
             raise FileAccessError(f"Ruta protegida: {p}")
         if not any(is_under(p, r) for r in roots):
@@ -308,22 +311,34 @@ class Files:
         p.write_text(content, "utf-8")
         return {"path": str(p), "bytes": len(content.encode())}
 
-    def search(self, query: str, path: str | None = None, max_results: int = 100) -> list[dict]:
+    def search(self, query: str, path: str | None = None, max_results: int = 100) -> dict:
+        """Busca archivos o carpetas por NOMBRE. Se corta (con `truncated` y `reason`) al llegar a los 60 s
+        o a `max_results`, como en grep_files, y se explica en la respuesta."""
+        import time
         base = self.resolve(path)
         pattern = query if any(c in query for c in "*?[") else f"*{query}*"
-        out = []
+        out: list[dict] = []
+        truncated, reason = False, ""
+        deadline = time.time() + SEARCH_DEADLINE
         for dirpath, dirnames, filenames in os.walk(base):
+            if time.time() > deadline:
+                truncated, reason = True, f"el límite de tiempo ({SEARCH_DEADLINE} s)"
+                break
             dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("node_modules", "__pycache__")
                            and not self.is_blocked(Path(dirpath) / d)]
             for name in dirnames + filenames:
+                if time.time() > deadline:
+                    truncated, reason = True, f"el límite de tiempo ({SEARCH_DEADLINE} s)"
+                    return {"results": out, "truncated": truncated, "reason": reason}
                 if fnmatch.fnmatch(name.lower(), pattern.lower()):
                     full = Path(dirpath) / name
                     if self.is_blocked(full):
                         continue
                     out.append({"path": str(full), "is_dir": full.is_dir()})
                     if len(out) >= max_results:
-                        return out
-        return out
+                        truncated, reason = True, f"el límite de resultados ({max_results})"
+                        return {"results": out, "truncated": truncated, "reason": reason}
+        return {"results": out, "truncated": truncated, "reason": reason}
 
     def grep(self, pattern: str, path: str | None = None, glob: str = "", ignore_case: bool = False,
              max_results: int = 500, context: int = 0) -> dict:
@@ -405,3 +420,25 @@ class Files:
         if not d.is_dir():
             raise FileAccessError(f"No es una carpeta: {d}")
         return self.resolve(str(d / name))
+
+
+class ReadOnlyFiles(Files):
+    """Vista de sólo lectura de unas carpetas concretas (los miembros del equipo heredan así lo que lee el director).
+
+    Lee exactamente esas carpetas (más las reglas de rutas protegidas de siempre) y no puede escribir en ninguna."""
+
+    def __init__(self, cfg, roots):
+        super().__init__(cfg)
+        self._roots = [Path(p).resolve() for p in roots or []]
+
+    @property
+    def roots(self) -> list[Path]:
+        return list(self._roots)
+
+    @property
+    def write_roots(self) -> list[Path]:
+        return []
+
+    @property
+    def game_roots(self) -> list[Path]:
+        return []

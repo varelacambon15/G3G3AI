@@ -1,17 +1,31 @@
-"""Equipo: G3G3AI (el modelo del chat) dirige y delega trabajo en otros modelos con un papel concreto.
+"""Equipo: G3 (el modelo del chat) dirige y delega trabajo en otros modelos con un papel concreto.
 
-Ajuste «team»: {"enabled": bool, "show_claude": bool, "members": [{id, name, role, model, tools}]}
+Ajuste «team»: {"enabled": bool, "show_claude": bool, "members": [{id, name, role, model, tools, timeout_min}]}
 - model: «proveedor::modelo» o «local::local».
-- tools: «none» (solo responde) o «read» (puede leer archivos, buscar en la web y consultar el correo, sin modificar nada).
+- tools: «none» (solo responde), «read» (leer archivos, buscar en la web y consultar el correo, sin modificar nada)
+  o «mail» (como read, pero además puede buscar y leer el correo sin pedir permiso; nunca enviar).
+- timeout_min: minutos máximos que puede tardar el miembro (1-30, 5 por defecto).
 """
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 
 MAX_MEMBERS = 8
-TOOLS = ("none", "read")
+TOOLS = ("none", "read", "mail")
 DEFAULT = {"enabled": False, "show_claude": True, "members": []}
+DEFAULT_TIMEOUT = 5
+MAX_TIMEOUT = 30
+MAX_PATCHES = 20
+
+
+def _timeout(value) -> int:
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT
+    return max(1, min(MAX_TIMEOUT, n))
 
 
 def clean(team) -> dict:
@@ -32,7 +46,8 @@ def clean(team) -> dict:
         seen.add(name.lower())
         out["members"].append({"id": str(m.get("id") or uuid.uuid4().hex[:8])[:16], "name": name,
                                "role": str(m.get("role") or "").strip()[:600], "model": model,
-                               "tools": m.get("tools") if m.get("tools") in TOOLS else "none"})
+                               "tools": m.get("tools") if m.get("tools") in TOOLS else "none",
+                               "timeout_min": _timeout(m.get("timeout_min"))})
     return out
 
 
@@ -48,7 +63,7 @@ def clean_saved(t) -> dict:
         raise ValueError("Ponle un nombre al equipo")
     base = clean({**t, "enabled": True})
     return {"id": re.sub(r"[^a-z0-9]", "", str(t.get("id") or "").lower())[:16] or uuid.uuid4().hex[:10],
-            "name": name, "members": base["members"]}
+            "name": name, "show_claude": base["show_claude"], "members": base["members"]}
 
 
 def for_project(cfg_team: dict | None, saved: list | None, project: dict | None) -> dict | None:
@@ -60,52 +75,67 @@ def for_project(cfg_team: dict | None, saved: list | None, project: dict | None)
     if tid:
         t = next((x for x in saved or [] if x.get("id") == tid), None)
         if t and t.get("members"):
-            return {"enabled": True, "name": t["name"], "members": t["members"]}
+            return {"enabled": True, "name": t["name"], "members": t["members"],
+                    "show_claude": bool(t.get("show_claude", True))}
     g = cfg_team or {}
     return g if g.get("enabled") and g.get("members") else None
 
 
-def resolve_model(text: str, choices: list[str]) -> str | None:
-    """«glm-5.3-flash», «OpenCode Go / glm-5.3-flash», «go::glm-5.3-flash» o «local» → «proveedor::modelo» de choices."""
+def _norm(s: str) -> str:
+    """Texto comparable: sin mayúsculas, sin acentos y sin espacios sobrantes."""
+    t = unicodedata.normalize("NFKD", str(s or ""))
+    return re.sub(r"\s+", " ", "".join(c for c in t if not unicodedata.combining(c))).strip().lower()
+
+
+def resolve_model(text: str, choices: list[str], preferred: list[str] | None = None) -> str | None:
+    """«glm-5.3-flash», «OpenCode Go / glm-5.3-flash», «go::glm-5.3-flash» o «local» → «proveedor::modelo» de choices.
+
+    Si el mismo modelo lo ofrecen varios proveedores, se prefiere uno de `preferred` (el activo con clave, los
+    favoritos o el del director, en ese orden) y, si no, el primero de choices (que ya viene ordenado así)."""
     t = (text or "").strip()
     if not t:
         return None
-    low = t.lower()
+    low = _norm(t)
     if low in ("local", "local::local", "modelo local"):
         return "local::local"
-    by_low = {c.lower(): c for c in choices}
+    by_low = {_norm(c): c for c in choices}
     if low in by_low:
         return by_low[low]
-    tail = low.split("::")[-1].split("/")[-1].strip()
-    same = [c for c in choices if c.lower().split("::", 1)[-1] == tail or c.lower().split("::", 1)[-1].split("/")[-1] == tail]
+    tail = _norm(t).split("::")[-1].split("/")[-1].strip()
+    same = [c for c in choices if _norm(c).split("::", 1)[-1] == tail
+            or _norm(c).split("::", 1)[-1].split("/")[-1] == tail]
     if len(same) >= 1:
-        return same[0]
-    near = [c for c in choices if tail and tail in c.lower()]
+        pref = [p for p in (preferred or []) if p in same]
+        return pref[0] if pref else same[0]
+    near = [c for c in choices if tail and tail in _norm(c)]
     return near[0] if len(near) == 1 else None
 
 
-def proposal(args: dict, choices: list[str]) -> tuple[dict | None, str | None]:
-    """Valida la propuesta de equipo de la IA. (propuesta, error para que la IA la corrija)."""
+def proposal(args: dict, choices: list[str], preferred: list[str] | None = None) -> tuple[dict | None, str | None]:
+    """Valida la propuesta de equipo de la IA. (propuesta, error para que la IA la corrija).
+
+    Los miembros con un modelo que no existe se quitan (y se avisa en `dropped`), en vez de rechazar la propuesta
+    entera: el resto del equipo sigue siendo útil."""
     name = re.sub(r"\s+", " ", str(args.get("name") or "").strip())[:60]
     if not name:
         return None, "Falta el nombre del equipo (name)."
-    members, bad = [], []
+    members, dropped = [], []
     for m in (args.get("members") or [])[:MAX_MEMBERS]:
         if not isinstance(m, dict):
             continue
-        model = resolve_model(str(m.get("model") or ""), choices)
+        model = resolve_model(str(m.get("model") or ""), choices, preferred)
         if not model:
-            bad.append(f"{m.get('name') or '?'} → «{m.get('model')}»")
+            dropped.append(f"{m.get('name') or '?'} → «{m.get('model')}»")
             continue
         members.append({"id": uuid.uuid4().hex[:8], "name": re.sub(r"\s+", " ", str(m.get("name") or "Miembro").strip())[:40],
                         "role": str(m.get("role") or "").strip()[:600], "model": model,
-                        "tools": "read" if str(m.get("tools") or "") in ("read", "lectura", "leer") else "none",
+                        "tools": ("read" if str(m.get("tools") or "") in ("read", "lectura", "leer")
+                                  else "mail" if str(m.get("tools") or "") in ("mail", "correo")
+                                  else "none"),
                         "why": str(m.get("why") or "").strip()[:200]})
-    if bad:
-        return None, ("Estos modelos no están disponibles: " + "; ".join(bad) + ". Usa uno de esta lista (escríbelo tal cual): "
-                      + ", ".join(choices[:80]))
     if not members:
-        return None, "El equipo necesita al menos un miembro (members)."
+        return None, ("Ningún miembro tiene un modelo disponible. Usa uno de esta lista (escríbelo tal cual): "
+                      + ", ".join(choices[:10]))
     seen = set()
     for m in members:                                   # nombres únicos
         base, i = m["name"], 2
@@ -114,28 +144,75 @@ def proposal(args: dict, choices: list[str]) -> tuple[dict | None, str | None]:
             i += 1
         seen.add(m["name"].lower())
     return {"id": uuid.uuid4().hex[:10], "name": name, "purpose": str(args.get("purpose") or "").strip()[:400],
-            "director": str(args.get("director") or "").strip()[:300], "members": members}, None
+            "director": str(args.get("director") or "").strip()[:300], "members": members,
+            "dropped": dropped}, None
 
 
 def find(team: dict, who: str) -> dict | None:
-    w = (who or "").strip().lower()
-    for m in team.get("members", []):
-        if w in (m["id"].lower(), m["name"].lower()):
+    """Miembro por id o nombre. Coincidencia exacta (sin mayúsculas ni acentos) antes que prefijo; una
+    subcadena sólo cuenta si tiene 3 letras o más, para que «a» no case con cualquier miembro."""
+    w = _norm(who)
+    if not w:
+        return None
+    members = team.get("members", [])
+    for m in members:
+        if w in (_norm(m.get("id", "")), _norm(m["name"])):
             return m
-    for m in team.get("members", []):  # aproximado: «el programador» → «Programador»
-        if w and (w in m["name"].lower() or m["name"].lower() in w):
+    bare = re.sub(r"^(el|la|los|las|un|una)\s+", "", w)
+    for m in members:
+        if bare and bare == _norm(m["name"]):
             return m
-    return None
+    if len(w) < 3:
+        return None
+    pref = [m for m in members if _norm(m["name"]).startswith(bare)]
+    if len(pref) == 1:
+        return pref[0]
+    near = [m for m in members if bare in _norm(m["name"]) or _norm(m["name"]) in bare]
+    return near[0] if len(near) == 1 else None
 
 
 def roster(team: dict) -> str:
+    label = {"read": " [puede leer archivos, web y correo]", "mail": " [puede leer archivos, web y el correo]"}.get
     return "\n".join(f"- {m['name']} ({m['model'].split('::', 1)[-1]}): {m['role'] or 'sin papel definido'}"
-                     + (" [puede leer archivos, web y correo]" if m["tools"] == "read" else "")
-                     for m in team.get("members", []))
+                     + label(m["tools"], "") for m in team.get("members", []))
 
 
 def member_prompt(m: dict) -> str:
-    return (f"Eres «{m['name']}», miembro del equipo de G3G3AI. Tu papel: {m['role'] or 'ayudar en lo que se te pida'}.\n"
-            "El director del equipo te encarga una tarea concreta. Hazla bien y devuélvele un informe claro, breve y "
+    tools = {"read": ("Puedes leer archivos, buscar en la web y consultar el correo del usuario, siempre en solo lectura "
+                      "(no modificas nada)."),
+             "mail": ("Puedes buscar y leer el correo del usuario sin pedir permiso, además de leer archivos y la web. "
+                      "Sólo lectura: nunca envías, borras ni modificas correos.")}.get(m.get("tools") or "none", "")
+    return (f"Eres «{m['name']}», miembro del equipo de G3. Tu papel: {m['role'] or 'ayudar en lo que se te pida'}.\n"
+            + (tools + "\n" if tools else "")
+            + "El director del equipo te encarga una tarea concreta. Hazla bien y devuélvele un informe claro, breve y "
             "verificable (datos concretos, rutas, fuentes). Si algo no lo sabes o no lo pudiste comprobar, dilo. "
-            "No hables con el usuario: tu respuesta la lee el director.")
+            "Escribe TODO tu texto en el idioma del usuario (el de la tarea), también las frases que acompañan a las "
+            "herramientas. No hables con el usuario: tu respuesta la lee el director.")
+
+
+# Frase corta para el progreso en vivo de un miembro («leyendo README.md»), que el chat muestra en su tarjeta.
+TOOL_VERBS = {
+    "read_file": "leyendo", "list_dir": "mirando la carpeta", "grep_files": "buscando", "search_files": "buscando",
+    "web_search": "buscando en la web", "fetch_url": "leyendo una página", "mail_search": "buscando en el correo",
+    "mail_read": "leyendo un correo", "compare_dirs": "comparando carpetas", "system_info": "mirando el equipo",
+    "todo_write": "organizando el plan", "github": "consultando GitHub",
+}
+
+
+def tool_phrase(name: str, args_json) -> str:
+    """Texto breve de lo que hace el miembro: «leyendo README.md», «buscando en la web “precio del cobre”»…"""
+    import json
+    verb = TOOL_VERBS.get(name, f"usando {name}")
+    arg = ""
+    try:
+        a = json.loads(args_json) if isinstance(args_json, str) else (args_json or {})
+    except (TypeError, ValueError):
+        a = {}
+    if isinstance(a, dict):
+        for key in ("path", "query", "pattern", "url", "member", "id", "action"):
+            if a.get(key) not in (None, ""):
+                arg = str(a[key]).replace("\\", "/")
+                if key in ("path", "url"):
+                    arg = "/".join(arg.split("/")[-2:])
+                break
+    return (verb + (" " + arg if arg else "")).strip()[:120]

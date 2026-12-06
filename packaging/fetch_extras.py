@@ -1,13 +1,17 @@
-"""Descarga los programas de la «edición completa» en una carpeta G3G3AI-extras (lo usa la integración continua).
+"""Descarga los extras definidos en packaging/extras.json (lo usan la integración continua y el zip portátil).
 
-    python packaging/fetch_extras.py windows dist/G3G3AI-extras
-    python packaging/fetch_extras.py linux   dist/G3G3AI-extras
+    python packaging/fetch_extras.py windows dist/G3/portable
+    python packaging/fetch_extras.py linux   dist/G3/portable
 
-Incluye: llama.cpp (CPU y Vulkan), stable-diffusion.cpp, whisper.cpp (Windows), Python portátil (python-build-standalone) y, en Windows,
-Git portátil (MinGit). Usa la última versión publicada de cada uno. GITHUB_TOKEN, si existe, evita el límite de la API.
+Crea la estructura del programa: la app compilada va aparte; aquí se rellenan «G3G3AI-extras\»
+(motores y programas) y «licencias\» junto a ella. Cada extra descarga desde la fuente oficial
+con la versión fijada en extras.json y verifica su SHA-256 cuando la suma no está vacía;
+si una descarga falla se sigue con el resto y se avisa (la app puede descargarlo más tarde).
+GITHUB_TOKEN, si existe, evita el límite de la API.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -21,33 +25,13 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-# (carpeta destino, repositorio, patrón del archivo) por plataforma
-SOURCES = {
-    "windows": [
-        ("llama-cpu", "ggml-org/llama.cpp", r"bin-win-cpu-x64\.zip$"),
-        ("llama-vulkan", "ggml-org/llama.cpp", r"bin-win-vulkan-x64\.zip$"),
-        ("sd", "leejet/stable-diffusion.cpp", r"bin-win-(cpu|avx2)-x64\.zip$"),
-        ("whisper", "ggml-org/whisper.cpp", r"^whisper-bin-x64\.zip$"),
-        ("python", "astral-sh/python-build-standalone", r"cpython-3\.12\.\d+\+\d+-x86_64-pc-windows-msvc-install_only\.tar\.gz$"),
-        ("git", "git-for-windows/git", r"^MinGit-[\d.]+-64-bit\.zip$"),
-    ],
-    "linux": [
-        ("llama-cpu", "ggml-org/llama.cpp", r"bin-ubuntu-x64\.(zip|tar\.gz)$"),
-        ("llama-vulkan", "ggml-org/llama.cpp", r"bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$"),
-        ("sd", "leejet/stable-diffusion.cpp", r"bin-Linux-[\w.-]*x86_64\.zip$"),
-        ("python", "astral-sh/python-build-standalone", r"cpython-3\.12\.\d+\+\d+-x86_64-unknown-linux-gnu-install_only\.tar\.gz$"),
-    ],
-}
-
-
-def pick(assets: list[dict], pattern: str) -> dict | None:
-    rx = re.compile(pattern, re.I)
-    found = [a for a in assets if rx.search(a["name"])]
-    return sorted(found, key=lambda a: a["name"])[-1] if found else None
+EXTRAS_JSON = Path(__file__).resolve().parent / "extras.json"
+# Extensiones que se sueltan como archivo (modelos y datos) en vez de descomprimirse
+ARCHIVOS_SUELTOS = (".bin", ".gguf", ".onnx", ".json", ".traineddata")
 
 
 def _get(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "G3G3AI-build", "Accept": "application/vnd.github+json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "G3-build", "Accept": "application/vnd.github+json"})
     tok = os.environ.get("GITHUB_TOKEN")
     if tok and "api.github.com" in url:
         req.add_header("Authorization", f"Bearer {tok}")
@@ -61,6 +45,16 @@ def _get(url: str) -> bytes:
                 raise
             print(f"  reintento {attempt + 1} tras: {e}", flush=True)
             time.sleep(5 * (attempt + 1))
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def pick(assets: list[dict], pattern: str) -> dict | None:
+    rx = re.compile(pattern, re.I)
+    found = [a for a in assets if rx.search(a["name"])]
+    return sorted(found, key=lambda a: a["name"])[-1] if found else None
 
 
 def find_asset(repo: str, pattern: str) -> dict | None:
@@ -94,24 +88,65 @@ def extract(data: bytes, name: str, dest: Path) -> None:
         inner.rmdir()
 
 
+def licencia_txt(extra: dict) -> str:
+    url = (f"https://github.com/{extra['repositorio']}" if extra.get("repositorio")
+           else extra["descargas"][0]["url"].split("?")[0].rsplit("/", 1)[0] if extra.get("descargas") else "")
+    return (f"{extra['nombre']}\nLicencia: {extra.get('licencia', 'ver la fuente')}\n"
+            f"Fuente: {url or 'ver extras.json'}\n"
+            "La licencia completa acompaña al programa original o puede consultarse en la fuente.\n")
+
+
+def cargar_extras(plataforma: str) -> list[dict]:
+    """Los extras de extras.json que tocan a esta plataforma."""
+    extras = json.loads(EXTRAS_JSON.read_text(encoding="utf-8"))["extras"]
+    return [e for e in extras if plataforma in e.get("plataformas", ["windows"])]
+
+
 def main(platform_name: str, out: str) -> int:
-    dest = Path(out)
+    extras = cargar_extras(platform_name)
+    dest = Path(out)                              # p. ej. <raíz del programa>\G3G3AI-extras
     dest.mkdir(parents=True, exist_ok=True)
-    failed = []
-    for sub, repo, pattern in SOURCES[platform_name]:
+    raiz = dest.parent                            # raíz del programa (aquí van «modelos» y «licencias»)
+    licencias = raiz / "licencias"
+    licencias.mkdir(parents=True, exist_ok=True)
+    failed, sin_suma = [], []
+    for extra in extras:
+        eid = extra["id"]
+        subdir = raiz / extra["destino"]
         try:
-            a = find_asset(repo, pattern)
-            print(f"· {sub}: {a['name']} ({a['size'] // 1_000_000} MB)", flush=True)
-            extract(_get(a["browser_download_url"]), a["name"], dest / sub)
-        except Exception as e:  # noqa: BLE001  (lo que falle se omite; el resto de la edición sigue valiendo)
-            failed.append(f"{sub}: {e}")
-            print(f"! {sub}: {e}", flush=True)
+            if extra.get("repositorio"):                       # versión «latest» del repositorio
+                a = find_asset(extra["repositorio"], extra["patron"])
+                print(f"· {eid}: {a['name']} ({a['size'] // 1_000_000} MB)", flush=True)
+                extract(_get(a["browser_download_url"]), a["name"], subdir)
+            for d in extra.get("descargas", []):               # archivos con versión y suma fijadas
+                url, name = d["url"], d["nombre"]
+                data = _get(url)
+                esperada = (d.get("sha256") or "").strip().lower()
+                if esperada and _sha256(data) != esperada:
+                    raise RuntimeError(f"la huella SHA-256 de {name} no coincide con extras.json")
+                if not esperada:
+                    sin_suma.append(f"{eid}/{name}")
+                subdir.mkdir(parents=True, exist_ok=True)
+                if name.lower().endswith((".zip", ".tar.gz")):
+                    extract(data, name, subdir)
+                else:
+                    (subdir / name).write_bytes(data)
+                print(f"· {eid}: {name} ({len(data) // 1_000_000} MB)", flush=True)
+            (licencias / f"{eid}.txt").write_text(licencia_txt(extra), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001  (lo que falle se omite; el resto del lote sigue valiendo)
+            failed.append(f"{eid}: {e}")
+            print(f"! {eid}: {e}", flush=True)
+    (licencias / "LEEME.txt").write_text(
+        "Aviso de licencias de los programas descargados que incluye G3 (edición completa).\n"
+        "Cada archivo resume la licencia de cada componente y dónde consultar el texto completo.\n", encoding="utf-8")
+    if sin_suma:
+        print("Sin SHA-256 en extras.json (descarga sin verificación):", ", ".join(sin_suma))
     (dest / "LEEME.txt").write_text(
-        "Programas incluidos en la edición completa de G3G3AI. La app los usa automáticamente;\n"
-        "no hace falta instalarlos. Cada uno conserva su licencia (MIT / PSF / GPL en el caso de Git).\n", encoding="utf-8")
+        "Programas y modelos incluidos en la edición completa de G3. La app los usa automáticamente;\n"
+        "no hace falta instalarlos. Cada uno conserva su licencia (ver la carpeta licencias).\n", encoding="utf-8")
     if failed:
         print("Omitidos:\n  " + "\n  ".join(failed))
-    return 0 if len(failed) < len(SOURCES[platform_name]) else 1
+    return 0 if len(failed) < len(extras) else 1
 
 
 if __name__ == "__main__":

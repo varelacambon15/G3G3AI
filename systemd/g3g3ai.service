@@ -1,5 +1,5 @@
 [Unit]
-Description=G3G3AI - cliente de IA local y API
+Description=G3 - cliente de IA local y API
 After=network-online.target
 Wants=network-online.target
 

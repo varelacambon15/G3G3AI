@@ -1,4 +1,4 @@
-// G3G3AI · Code, conversaciones, mensajes, vista previa, envío, dictado y lectura en voz alta.
+// G3 · Code, conversaciones, mensajes, vista previa, envío, dictado y lectura en voz alta.
 // Parte 4/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Code: proyecto, cambios, terminal y plan -------------------------------------------------
 const codeState = { tab: "changes", open: new Set(), diffs: {} };
@@ -66,7 +66,7 @@ function renderCodeChanges() {
   const files = S.convId && S.code ? (S.changes || []) : [];
   $("#ct-changes").textContent = files.length;
   if (!files.length) { box.append(h("p", { class: "muted" }, "Aún no hay cambios. Los archivos que la IA cree o edite aparecerán aquí con su diff y podrás deshacerlos uno a uno.")); return; }
-  box.append(h("div", { class: "row" }, h("button", { class: "ghost small", onclick: () => $("#undo-btn").click() }, "↩ Deshacer todo")));
+  box.append(h("div", { class: "row" }, h("button", { class: "ghost small", onclick: () => $("#undo-btn").click() }, ico("rewind"), " Deshacer todo")));
   for (const f of files) {
     const open = codeState.open.has(f.path);
     const card = h("div", { class: "cfile" }, h("div", { class: "cfile-head", onclick: async () => {
@@ -75,13 +75,13 @@ function renderCodeChanges() {
         try { codeState.diffs[f.path] = (await api(`/api/conversations/${S.convId}/changes/diff?` + qs({ path: f.path }))).diff; } catch (e) { toast(e.message); }
       }
       renderCodeChanges();
-    } }, h("span", {}, f.created ? "🆕" : "✎"), h("span", { class: "path", title: f.path }, f.path),
+    } }, h("span", { class: "cfile-ico" }, f.created ? ico("plus") : ico("pencil")), h("span", { class: "path", title: f.path }, f.path),
       h("button", { class: "ghost small", title: "Deshacer este archivo", onclick: async (e) => {
         e.stopPropagation();
-        if (!confirm(`${f.created ? "Se borrará" : "Se restaurará"}: ${f.path}`)) return;
+        if (!(await uiConfirm(`${f.created ? "Se borrará" : "Se restaurará"}: ${f.path}`, { aceptar: "Continuar", peligro: true }))) return;
         try { await api(`/api/conversations/${S.convId}/undo_file`, { method: "POST", body: { path: f.path } }); } catch (er) { toast(er.message); }
         refreshChanges();
-      } }, "↩")));
+      } }, ico("rewind"))));
     if (open && codeState.diffs[f.path] !== undefined) card.append(diffPre(codeState.diffs[f.path]));
     box.append(card);
   }
@@ -108,7 +108,7 @@ function renderCodePanel(live) {
   if (live?.tools) take(live.tools);
   const term = $("#ctab-term"); term.innerHTML = "";
   if (!calls.length) term.append(h("p", { class: "muted" }, "Los comandos que ejecute la IA aparecerán aquí."));
-  for (const c of calls.slice(-30)) term.append(h("div", { class: "term-line" }, h("span", { class: "cmd" }, "$ " + c.cmd), "\n", c.out === null ? (live?.liveOut ? live.liveOut.slice(-3000) + "\n⏳ ejecutando…" : "⏳ ejecutando…") : c.out));
+  for (const c of calls.slice(-30)) term.append(h("div", { class: "term-line" }, h("span", { class: "cmd" }, "$ " + c.cmd), "\n", c.out === null ? (live?.liveOut ? live.liveOut.slice(-3000) + "\n" + ico("hourglass").outerHTML + " ejecutando…" : ico("hourglass").outerHTML + " ejecutando…") : c.out));
   const plan = $("#ctab-plan"); plan.innerHTML = "";
   const withTodos = (S.conv?.messages || []).filter((m) => m.role === "assistant" && m.meta?.todos);
   const todos = live?.todos?.length ? live.todos : (withTodos.length ? withTodos[withTodos.length - 1].meta.todos : []);
@@ -125,7 +125,9 @@ const SLASH = {
   "/review": () => "Revisa los cambios que acabas de hacer en esta conversación: relee los archivos modificados, busca errores, casos límite y cosas que falten, y ejecuta los tests si existen. Corrige lo que encuentres.",
   "/test": () => "Ejecuta los tests del proyecto y, si fallan, diagnostica la causa y corrígela.",
   "/export": () => { S.convId ? exportDialog(S.convId) : toast("No hay ninguna conversación abierta"); },
-  "/help": () => { toast("/plan · /clear · /undo · /compact · /export · /init · /review · /test" + (S.pluginCommands.length ? " · " + S.pluginCommands.map((c) => "/" + c.name).join(" · ") : ""), 8000); },
+  "/comparar": () => { openCompareDialog(); },
+  "/plantillas": () => { openPromptsDialog(); },
+  "/help": () => { toast("/plan · /clear · /undo · /compact · /export · /init · /review · /test · /comparar · /plantillas" + (S.pluginCommands.length ? " · " + S.pluginCommands.map((c) => "/" + c.name).join(" · ") : ""), 8000); },
 };
 S.pluginCommands = [];
 function loadPluginCommands() { api("/api/plugins/commands").then((c) => { S.pluginCommands = c || []; }).catch(() => {}); }
@@ -134,7 +136,9 @@ function runSlash(text) {
   const cmd = text.split(/\s+/)[0].toLowerCase();
   const pc = !SLASH[cmd] && S.pluginCommands.find((c) => "/" + c.name.toLowerCase() === cmd || "/" + c.name.split(":").pop().toLowerCase() === cmd);
   if (pc) return pc.prompt.split("$ARGUMENTS").join(text.slice(cmd.length).trim());     // comando de un plugin
-  if (!SLASH[cmd]) return null;
+  if (!SLASH[cmd]) {   // ni comando fijo ni de plugin: ¿es una plantilla de «Mis instrucciones»?
+    return typeof promptFromCommand === "function" ? promptFromCommand(text) : null;
+  }
   const extra = text.slice(cmd.length).trim();
   const r = SLASH[cmd]();
   return typeof r === "string" ? (extra ? r + "\n\n" + extra : r) : "";
@@ -187,7 +191,12 @@ function markIn(root, q) {
   for (const t of nodes) if (words.some((w) => norm(t.nodeValue).includes(w))) t.replaceWith(highlight(t.nodeValue, q));
 }
 function renderSearchResults(ul, q, items) {
-  if (!items.length) { ul.append(h("div", { class: "conv-group" }, "Sin resultados")); return; }
+  if (!items.length) {
+    ul.append(h("div", { class: "empty-box" }, ico("search", "empty-ico"),
+      h("p", {}, `No hay resultados para «${q}» en los mensajes.`),
+      h("button", { class: "ghost small", onclick: () => { $("#conv-search").value = ""; CS.res = null; renderConvList(); } }, "Limpiar la búsqueda")));
+    return;
+  }
   ul.append(h("div", { class: "conv-group" }, `${items.length} ${items.length > 1 ? "conversaciones" : "conversación"}`));
   for (const c of items) {
     ul.append(h("div", { class: "conv-item search-hit" + (c.id === S.convId ? " active" : ""), onclick: () => { setView("chat"); openConversation(c.id, c.message_id, q); } },
@@ -197,8 +206,10 @@ function renderSearchResults(ul, q, items) {
   }
 }
 async function loadConversations() {
+  if (!convCache.length) $("#conv-list").replaceChildren(skeleton(5));   // primera carga: esqueleto
   convCache = await api("/api/conversations");
   renderConvList();
+  if (typeof fillTagFilter === "function") fillTagFilter();
 }
 // Exportar una conversación a Markdown, Word o PDF
 async function exportConversation(id, fmt, tools = false) {
@@ -229,6 +240,42 @@ function exportDialog(id) {
 }
 $("#top-export").addEventListener("click", () => S.convId && exportDialog(S.convId));
 
+// --- Puente «Continuar en Code» ---------------------------------------------------------------
+// En el menú «⋯» de un chat normal: crea una conversación de Code en la carpeta que elijas (con el
+// selector existente), con un resumen breve de lo hablado como primer mensaje de contexto, y la abre.
+function codeSummaryText(conv) {
+  const lines = [];
+  for (const m of (conv.messages || []).slice(-8)) {
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const t = String(m.content || "").replace(/\s+/g, " ").trim();
+    if (!t) continue;
+    lines.push(`${m.role === "user" ? "Tú" : "IA"}: ${t.slice(0, 220)}${t.length > 220 ? "…" : ""}`);
+  }
+  return `Contexto de la conversación «${conv.title}» que continúas aquí:\n\n${lines.join("\n")}`;
+}
+async function continueInCode(c) {
+  if (!c || c.kind === "code") return;
+  if (S.streaming) { toast("Espera a que termine la respuesta antes de continuar en Code", 5000); return; }
+  let conv = c;
+  try { conv = await api(`/api/conversations/${c.id}`); } catch (e) { toast(e.message, 6000); return; }
+  pickFolder("Carpeta del proyecto para Code", async (folder) => {
+    try {
+      const created = await api("/api/conversations", { method: "POST", body: {
+        title: ("Code · " + (baseName(folder) || conv.title)).slice(0, 80),
+        kind: "code", workdir: folder, message: codeSummaryText(conv) } });
+      store.set("code_dir", folder);
+      setView("code", true);
+      await openConversation(created.id);
+      toast(`Sesión de Code creada con el resumen de «${conv.title}»`, 5000);
+    } catch (e) { toast(e.message, 6000); }
+  }, S.workdir || conv.workdir || store.get("code_dir", ""));
+}
+$("#continue-code-btn")?.addEventListener("click", () => {
+  const c = S.conv || convCache.find((x) => x.id === S.convId);
+  if (!c) { toast("Abre una conversación para continuarla en Code"); return; }
+  continueInCode(c);
+});
+
 // Fijar (arriba del todo) y favoritas (estrella; filtro con el botón ☆ junto al buscador)
 let favOnly = store.get("conv_fav_only", false);
 async function markConv(c, fields) {
@@ -245,13 +292,40 @@ $("#conv-favs").addEventListener("click", () => { favOnly = !favOnly; store.set(
 syncFavButton();
 function renderConvList() {
   $("#top-export").classList.toggle("hidden", !S.convId);
+  const ccBtn = $("#continue-code-btn");
+  if (ccBtn) ccBtn.classList.toggle("hidden", !S.convId || S.conv?.kind === "code");
   const ul = $("#conv-list"), q = $("#conv-search").value.trim().toLowerCase();
   const frag = document.createDocumentFragment();
   let group = null;
   if (q && CS.res && CS.res.q.toLowerCase() === q) { ul.innerHTML = ""; renderSearchResults(ul, CS.res.q, CS.res.items.filter((c) => convSpace(c) === space())); return; }
-  const list = convCache.filter((c) => convSpace(c) === space() && (!q || norm(c.title).includes(norm(q))) && (!favOnly || c.favorite));
+  const list = convCache.filter((c) => convSpace(c) === space() && (!q || norm(c.title).includes(norm(q)))
+    && (!favOnly || c.favorite) && !PENDING_DELETE.has(c.id)
+    && (typeof convVisible !== "function" || convVisible(c)));
+  if (typeof fillTagFilter === "function") fillTagFilter();
   const pinned = list.filter((c) => c.pinned).sort((a, b) => b.pinned - a.pinned);
-  if (!list.length) frag.append(h("div", { class: "conv-group" }, q ? "Sin resultados" : favOnly ? "Aún no hay favoritas: pulsa ☆ en una conversación" : S.code ? "Aún no hay sesiones de Code: elige una carpeta y pide lo que quieras" : "Aún no hay conversaciones"));
+  if (!list.length) {
+    const clearSearch = () => { $("#conv-search").value = ""; CS.res = null; renderConvList(); };
+    const box = q
+      ? h("div", { class: "empty-box" }, ico("search", "empty-ico"),
+          h("p", {}, `No hay conversaciones que coincidan con «${q}».`),
+          h("button", { class: "ghost small", onclick: clearSearch }, "Limpiar la búsqueda"))
+      : ARCHIVED_VIEW
+      ? h("div", { class: "empty-box" }, ico("folder", "empty-ico"),
+          h("p", {}, "No hay conversaciones archivadas."),
+          h("button", { class: "ghost small", onclick: toggleArchivedView }, "Volver a las conversaciones"))
+      : favOnly
+      ? h("div", { class: "empty-box" }, ico("star", "empty-ico"),
+          h("p", {}, "Aún no hay favoritas: pulsa la estrella de una conversación."),
+          h("button", { class: "ghost small", onclick: () => { favOnly = false; store.set("conv_fav_only", false); syncFavButton(); renderConvList(); } }, "Mostrar todas"))
+      : S.code
+      ? h("div", { class: "empty-box" }, ico("code", "empty-ico"),
+          h("p", {}, "Aún no hay sesiones de Code: elige una carpeta y pide lo que quieras."),
+          h("button", { class: "ghost small", onclick: () => { setView("code", true); newChat(); } }, "Nueva sesión de Code"))
+      : h("div", { class: "empty-box" }, ico("chat", "empty-ico"),
+          h("p", {}, "Aún no hay conversaciones."),
+          h("button", { class: "ghost small", onclick: () => { setView("chat", true); newChat(); } }, "Nueva conversación"));
+    frag.append(box);
+  }
   if (pinned.length) frag.append(h("div", { class: "conv-group" }, "Fijadas"), ...pinned.map(convItem));
   for (const c of list) {
     if (c.pinned) continue;
@@ -262,10 +336,13 @@ function renderConvList() {
   ul.replaceChildren(frag);
 }
 function convItem(c) {
-  return h("div", { class: "conv-item" + (c.id === S.convId ? " active" : "") + (c.pinned ? " pinned" : ""), "data-id": c.id, onclick: () => { setView("chat"); openConversation(c.id); } },
+  return h("div", { class: "conv-item" + (c.id === S.convId ? " active" : "") + (c.pinned ? " pinned" : "") + (c.archived ? " archived" : ""), "data-id": c.id, onclick: () => { setView("chat"); openConversation(c.id); } },
       c.favorite ? h("span", { class: "conv-star", title: "Favorita" }, ico("star")) : null,
-      h("span", { class: "t", title: c.title + (c.workdir ? `\n${c.workdir}` : "") }, c.title,
+      h("span", { class: "t", title: c.title + (c.workdir ? `\n${c.workdir}` : "") },
+        c.title.startsWith("🕒") ? h("span", { class: "conv-clock", title: "Conversación de una tarea programada" }, ico("clock")) : null,
+        c.title.replace(/^🕒\s*/, ""),
         c.kind === "code" && c.workdir ? h("small", { class: "conv-dir" }, baseName(c.workdir)) : null),
+      (c.tags || []).length ? h("span", { class: "conv-tags" }, c.tags.slice(0, 2).map((t) => h("span", { class: "conv-tag" }, t))) : null,
       h("span", { class: "acts" },
         h("button", { title: c.pinned ? "Desfijar" : "Fijar arriba", "aria-label": c.pinned ? "Desfijar" : "Fijar arriba", class: c.pinned ? "on" : "",
           onclick: (e) => { e.stopPropagation(); markConv(c, { pinned: !c.pinned }); } }, ico("pin")),
@@ -273,23 +350,63 @@ function convItem(c) {
           onclick: (e) => { e.stopPropagation(); markConv(c, { favorite: !c.favorite }); } }, ico("star")),
         h("button", { title: "Más acciones", "aria-label": "Más acciones", class: "conv-more", onclick: (e) => { e.stopPropagation(); convMenu(c, e.currentTarget); } }, "⋯")));
 }
+// Borrado con «Deshacer»: se oculta al momento y se borra de verdad a los 5 s (o al cerrar la pestaña).
+const PENDING_DELETE = new Map();   // cid -> {timer}
+function clearQueue(cid) {
+  if (!cid) return;
+  store.remove(queueKey(cid));
+  S.queue = S.queue.filter((q) => qConv(q) !== cid);
+  saveQueue(); renderQueue();
+}
+function deleteConversationNow(cid) {
+  const p = PENDING_DELETE.get(cid); if (!p) return;
+  clearTimeout(p.timer); PENDING_DELETE.delete(cid);
+  clearQueue(cid);
+  api(`/api/conversations/${encodeURIComponent(cid)}`, { method: "DELETE" })
+    .catch((e) => { toast(e.message, 5000); loadConversations(); });
+}
+function undoDeleteConversation(cid) {
+  const p = PENDING_DELETE.get(cid); if (!p) return;
+  clearTimeout(p.timer); PENDING_DELETE.delete(cid);
+  loadConversations();
+  toast("Conversación restaurada", 2500);
+}
+function toastUndo(msg, cid, ms = 5000) {
+  const el = h("div", { class: "toast-undo" }, h("span", { class: "grow" }, msg),
+    h("button", { class: "ghost small", onclick: () => { el.remove(); undoDeleteConversation(cid); } }, "Deshacer"));
+  $("#toast").append(el);
+  setTimeout(() => el.remove(), ms);
+}
+function deleteConversation(c) {
+  const busy = S.streaming && (S.streaming.cid === c.id || (!S.streaming.cid && S.convId === c.id));
+  PENDING_DELETE.set(c.id, { timer: setTimeout(() => deleteConversationNow(c.id), 5000) });
+  convCache = convCache.filter((x) => x.id !== c.id);
+  if (S.convId === c.id) { newChat(); S.conv = null; }
+  renderConvList();
+  toastUndo(busy ? "Conversación borrada (se detuvo su respuesta)" : "Conversación borrada", c.id);
+}
 // Menú ⋯ de una conversación: renombrar, mover, exportar, borrar
 function convMenu(c, anchor) {
   document.querySelector(".conv-menu")?.remove();
   const item = (icon, label, fn, cls = "") => h("button", { class: cls, onclick: (e) => { e.stopPropagation(); menu.remove(); fn(); } }, icon, label);
   const menu = h("div", { class: "conv-menu", role: "menu" },
     item(ico("pencil"), "Renombrar", async () => {
-      const t = prompt("Nuevo título", c.title);
-      if (t) { await api(`/api/conversations/${c.id}`, { method: "PATCH", body: { title: t } }); loadConversations(); if (S.convId === c.id) $("#top-title").textContent = t; }
+      const t = await uiPrompt("Renombrar conversación", { valor: c.title });
+      if (t?.trim()) { await api(`/api/conversations/${c.id}`, { method: "PATCH", body: { title: t.trim() } }); loadConversations(); if (S.convId === c.id) $("#top-title").textContent = t.trim(); }
     }),
     item(ico("pin"), c.pinned ? "Desfijar" : "Fijar arriba", () => markConv(c, { pinned: !c.pinned })),
     item(ico("star"), c.favorite ? "Quitar de favoritas" : "Marcar como favorita", () => markConv(c, { favorite: !c.favorite })),
     item(ico("project"), "Mover a un proyecto", () => moveToProject(c)),
     item(ico("download"), "Exportar", () => exportDialog(c.id)),
+    c.kind !== "code" ? item(ico("code"), "Continuar en Code", () => continueInCode(c)) : null,
+    item(ico("folder"), c.archived ? "Desarchivar" : "Archivar", () => archiveConv(c, !c.archived)),
     item(ico("trash"), "Borrar", async () => {
-      if (!confirm("¿Borrar esta conversación?")) return;
-      await api(`/api/conversations/${c.id}`, { method: "DELETE" });
-      if (S.convId === c.id) newChat(); else loadConversations();
+      const busy = S.streaming && (S.streaming.cid === c.id || (!S.streaming.cid && S.convId === c.id));
+      const msg = busy
+        ? "Hay una respuesta en curso en esta conversación: se detendrá y se perderá lo generado. ¿Borrar la conversación?"
+        : "¿Borrar esta conversación?";
+      if (!(await uiConfirm(msg, { aceptar: "Borrar", peligro: true }))) return;
+      deleteConversation(c);
     }, "danger"));
   document.body.append(menu);
   const r = anchor.getBoundingClientRect();
@@ -301,17 +418,26 @@ function convMenu(c, anchor) {
 }
 async function openConversation(id, focusMsg, q) {
   const seq = S.openSeq = (S.openSeq || 0) + 1;
-  const conv = await api(`/api/conversations/${id}`);
+  if (S.conv?.kind === "temp" && S.convId !== id) discardTemp(S.convId);   // lo temporal no sobrevive a salir de él
+  else if (S.temp && S.convId && S.convId !== id) discardTemp(S.convId);
+  S.temp = false;
+  if (!(S.streaming && S.live?.conv === id)) $("#messages").replaceChildren(skeleton(4, { tall: true }));   // esqueleto al abrir
+  saveDraft();                                          // lo escrito pasa al borrador de su conversación
+  const win = /^\d+$/.test(String(focusMsg || "")) ? `?limit=40&before=${Number(focusMsg) + 21}` : "?limit=40";
+  const conv = await api(`/api/conversations/${id}${win}`);   // ventana: los últimos ~40 (o en torno al mensaje buscado)
   if (seq !== S.openSeq) return;                         // se pidió abrir otra entretanto: gana la última
   S.conv = conv;
   if ((S.view === "chat" || S.view === "code") && convSpace(conv) !== S.view) setView(convSpace(conv), true);  // es del otro apartado
   S.convId = id; S.system = undefined; store.set(convKey(convSpace(conv)), id);
+  loadDraft(id);                                        // y entra el borrador de la conversación abierta
   if (S.conv.provider) {
     const v = `${S.conv.provider}::${S.conv.model}`;  // las conversaciones en Auto no cambian el selector
     if ([...$("#model-select").options].some((o) => o.value === v)) { $("#model-select").value = v; updateFavButton(); }
   }
+  if (typeof syncProfileSelect === "function") syncProfileSelect(S.conv.profile);
   S.workdir = undefined;
   S.projectId = S.conv.project_id || null;
+  renderTempBanner();
   if (focusMsg) { const k = S.conv.messages.findIndex((m) => String(m.id) === String(focusMsg)); if (k >= 0) S.focusIndex = k; }
   renderMessages(); renderConvList(); refreshChanges(); refreshContext(); renderProjectChip(); loadQueue(id);
   if (conv.running && !S.streaming) {
@@ -328,69 +454,135 @@ async function openConversation(id, focusMsg, q) {
   closeSide();
 }
 function newChat() {
+  if (S.conv?.kind === "temp" || S.temp) discardTemp(S.convId);   // al salir, el chat temporal se borra
+  S.temp = false;
   if (S.code) queueMicrotask(() => { S.workdir = store.get("code_dir", "") || undefined; renderCodePanel(); });
   if (S.live) S.live.isNew = false;
+  saveDraft();
   S.openSeq = (S.openSeq || 0) + 1;                     // una apertura pendiente ya no debe pisar la nueva
   S.convId = null; S.conv = null; S.system = undefined; S.projectId = null; store.set(convKey(), null); renderProjectChip();
-  renderMessages(); loadConversations(); closeSide(); $("#top-title").textContent = ""; loadQueue();
+  loadDraft(null);
+  if (typeof syncProfileSelect === "function") syncProfileSelect(null);
+  renderMessages(); refreshChanges(); loadConversations(); closeSide(); $("#top-title").textContent = ""; loadQueue();
+  renderTempBanner();
   if (!isMobile()) $("#input").focus();
 }
+// Chat temporal: no se lista, no se busca, no se sincroniza, no va a la memoria y se borra al salir.
+function startTempChat() {
+  setView("chat", true);
+  newChat();
+  S.temp = true;
+  renderTempBanner();
+  if (typeof renderActiveTools === "function") renderActiveTools();   // el chip «Chat temporal» aparece al momento
+  $("#top-title").textContent = "Chat temporal";
+  toast("Chat temporal: no se guarda en el historial, la memoria ni la sincronización", 5000);
+  if (!isMobile()) $("#input").focus();
+}
+const PENDING_TEMP = new Set();   // temporales que se borrarán en cuanto acabe su generación
+function discardTemp(cid) {
+  if (!cid) return;
+  // Si aún se está generando en esa conversación, se borra al terminar: el servidor sigue escribiendo en ella.
+  if (S.streaming && (S.streaming.cid === cid || (!S.streaming.cid && S.convId === cid))) {
+    PENDING_TEMP.add(cid);
+    return;
+  }
+  PENDING_TEMP.delete(cid);
+  clearQueue(cid);
+  fetch(`/api/conversations/${encodeURIComponent(cid)}`, { method: "DELETE", keepalive: true }).catch(() => {});
+}
+function renderTempBanner() {
+  $("#temp-banner")?.remove();
+  const on = !!S.temp || S.conv?.kind === "temp";
+  document.body.classList.toggle("temp-chat", on);
+  if (!on) return;
+  $(".composer-wrap").prepend(h("div", { id: "temp-banner", class: "temp-banner", role: "status" },
+    ico("lock"), h("span", { class: "grow" }, "Chat temporal: no se guarda en el historial, la memoria ni la sincronización. Se borra al salir."),
+    h("button", { class: "ghost small", onclick: () => { setView(S.code ? "code" : "chat", true); newChat(); } }, "Salir")));
+}
+window.addEventListener("pagehide", () => {
+  if (S.temp || S.conv?.kind === "temp") discardTemp(S.convId);
+  for (const cid of PENDING_DELETE.keys()) {   // los borrados aplazados no se pierden al cerrar
+    clearQueue(cid);
+    fetch(`/api/conversations/${encodeURIComponent(cid)}`, { method: "DELETE", keepalive: true }).catch(() => {});
+  }
+});
 $("#new-chat").addEventListener("click", () => { setView(S.code ? "code" : "chat", true); newChat(); });
 
 // --- Mensajes -----------------------------------------------------------------------
 function renderMessages() {
   const box = $("#messages"); box.innerHTML = "";
-  const msgs = S.conv?.messages || [];
+  let msgs = S.conv?.messages || [];
   if (!msgs.length) {
-    const hr = new Date().getHours();
-    const hello = hr < 6 ? "Buenas noches" : hr < 13 ? "Buenos días" : hr < 21 ? "Buenas tardes" : "Buenas noches";
+    // 4 sugerencias pulsables, una por lo que la app sabe hacer: archivos, web, tareas y código.
     const ideas = [
-      ["doc", "Resumir un documento", "Resume el documento que te adjunto en 5 puntos clave.", "attach"],
-      ["globe", "Buscar en la web", "Busca las últimas novedades sobre ", "web", () => !S.settings || !!S.settings.web_provider],
-      ["folder", "Revisar una carpeta", "Revisa la carpeta … y dime qué contiene y qué falta.", "agent"],
-      ["mail", "Buscar en mi correo", "Busca en mi correo el último mensaje de ", "agent", () => S.settings?.mail_enabled !== false],
-    ].filter(([, , , , when]) => !when || when());   // sólo lo que de verdad está configurado
+      ["doc", "Trabajar con archivos", "Resume el documento que te adjunto en 5 puntos clave.", "attach"],
+      ["globe", "Buscar en la web", "Busca las últimas novedades sobre ", "web"],
+      ["clock", "Automatizar una tarea", "Crea una tarea programada que cada mañana ", "agent"],
+      ["code", "Escribir código", "Escribe un script en Python que ", "agent"],
+    ];
     $("#view-chat").classList.add("is-empty");
     box.append(h("div", { class: "empty-state" },
-      h("h1", { class: "greeting" }, ico("spark", "logo"), hello)));
+      h("h1", { class: "greeting" }, h("img", { class: "greeting-logo", src: "/static/icon.svg", alt: "" }), "G3")));
+    if (typeof renderDailyCard === "function") renderDailyCard(box);
     $("#welcome-ideas")?.remove();
     $(".composer-wrap").append(h("div", { id: "welcome-ideas", class: "suggest" }, ideas.map(([icon, label, text, mode]) => h("button", { onclick: () => {
         input.value = text; input.focus(); input.dispatchEvent(new Event("input"));
-        if (mode === "web") { $("#web-toggle").checked = true; $("#web-toggle").dispatchEvent(new Event("change")); }
         if (mode === "agent") { $("#tools-toggle").checked = true; $("#tools-toggle").dispatchEvent(new Event("change")); }
         if (mode === "attach") $("#attach-btn").click();
       } }, ico(icon), label))));
     return;
   }
   $("#view-chat").classList.remove("is-empty"); $("#welcome-ideas")?.remove();
-  // Conversaciones largas: primero los últimos mensajes (lo que se ve) y los anteriores al subir
-  const FIRST = 40, want = S.focusIndex ?? msgs.length, from = Math.max(0, Math.min(msgs.length - FIRST, want - 5));
+  // Conversaciones largas: primero los últimos mensajes (lo que se ve) y los anteriores al subir.
+  // El servidor puede haber enviado ya una ventana (?limit): «Ver anteriores» pide los suyos.
+  const FIRST = 40, off = S.conv?.offset || 0, want = S.focusIndex ?? msgs.length, from = Math.max(0, Math.min(msgs.length - FIRST, want - 5));
   S.focusIndex = undefined;
-  if (from > 0) {
-    const more = h("button", { class: "ghost small load-older" }, `Ver ${from} mensaje${from > 1 ? "s" : ""} anteriores`);
-    let upto = from;
-    const older = () => {
-      if (!upto || !more.isConnected) return;
-      const start = Math.max(0, upto - FIRST), prevH = box.scrollHeight, prevTop = box.scrollTop, frag = document.createDocumentFragment();
-      msgs.slice(start, upto).forEach((m, k) => frag.append(messageEl(m, start + k)));
-      more.after(frag); upto = start;
+  const olderLeft = () => (S.conv?.has_more ? S.conv.offset : from);
+  if (from > 0 || S.conv?.has_more) {
+    const more = h("button", { class: "ghost small load-older" }, `Ver ${olderLeft()} mensaje${olderLeft() > 1 ? "s" : ""} anteriores`);
+    let upto = from, busy = false;
+    const older = async () => {
+      if (busy || !more.isConnected) return;
+      busy = true;
+      const prevH = box.scrollHeight, prevTop = box.scrollTop, frag = document.createDocumentFragment();
+      if (S.conv?.has_more) {                       // quedan mensajes en el servidor: pedirlos
+        try {
+          const part = await api(`/api/conversations/${S.convId}?limit=${FIRST}&before=${msgs[0].id}`);
+          S.conv.messages = [...(part.messages || []), ...S.conv.messages];
+          S.conv.offset = part.offset || 0; S.conv.total = part.total || S.conv.messages.length;
+          S.conv.has_more = !!part.has_more;
+          msgs = S.conv.messages;
+          part.messages.forEach((m, k) => frag.append(messageEl(m, S.conv.offset + k)));
+        } catch { busy = false; return; }
+        upto = 0;
+      } else {                                      // conversación completa en memoria: pintar del caché
+        const start = Math.max(0, upto - FIRST);
+        msgs.slice(start, upto).forEach((m, k) => frag.append(messageEl(m, off + start + k)));
+        upto = start;
+      }
+      more.after(frag);
       box.scrollTop = prevTop + (box.scrollHeight - prevH);          // la vista no salta
-      if (!upto) more.remove(); else more.textContent = `Ver ${upto} mensaje${upto > 1 ? "s" : ""} anteriores`;
+      const left = olderLeft();
+      if (!left && !S.conv?.has_more) more.remove(); else more.textContent = `Ver ${left} mensaje${left > 1 ? "s" : ""} anteriores`;
+      busy = false;
     };
     more.onclick = older;
     box.append(more);
     const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting) && box.scrollTop > 0) older(); }, { root: box });
     io.observe(more);
   }
-  msgs.slice(from).forEach((m, k) => box.append(messageEl(m, from + k)));
+  msgs.slice(from).forEach((m, k) => box.append(messageEl(m, off + from + k)));
   const lastMsg = msgs[msgs.length - 1], part = lastMsg?.meta?.streaming;
   if (part?.text && Date.now() / 1000 - (part.ts || 0) < 600) {
-    const b = h("div", { class: "bubble cursor streaming-partial", "data-streaming": "1" }, md(part.text),
-      h("small", { class: "muted" }, " · en curso…"));
+    const b = mdBubble(part.text);
+    b.className = "bubble cursor streaming-partial";
+    b.dataset.streaming = "1";
+    b.append(h("small", { class: "muted" }, " · en curso…"));
     box.append(h("div", { class: "msg assistant" }, b));
   }
   if (S.live && S.streaming && S.live.conv && S.live.conv === S.convId) box.append(S.live.el);
-  box.scrollTop = box.scrollHeight;
+  // Scroll suave al último mensaje (al abrir conversación); instantáneo si el usuario prefiere menos movimiento
+  box.scrollTo({ top: box.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 }
 function diffBlock(path, diff) {
   const pre = h("pre", { class: "diff" }, h("div", { class: "diff-file" }, path));
@@ -401,8 +593,22 @@ function diffBlock(path, diff) {
   return pre;
 }
 const TOOL_ARG_KEYS = ["path", "script", "command", "pattern", "query", "url", "game", "prompt"];
-function toolRow(name, argsJson, result) {
+// Navegador: la tarjeta muestra la acción en lenguaje claro («Abrió gmail.com», «Pulsó “Siguiente”») y la captura si la hay.
+function browserRow(a, result, shot) {
+  const failed = result != null && /^(Error|Bloqueado|El usuario ha denegado|Denegado)/.test(result);
+  const running = result == null;
+  const lines = String(result || "").split("\n");
+  const first = running ? `Navegador · ${a.action || ""}${a.url ? " " + a.url : a.ref ? " " + a.ref : ""}` : lines.shift();
+  return h("details", { class: "tool" + (failed ? " failed" : "") + (running ? " running" : "") },
+    h("summary", {}, ico("globe"), h("span", { class: "tool-verb" }, first),
+      running ? h("span", { class: "spinner" }) : failed ? h("span", { class: "tool-err" }, "error") : null),
+    shot ? h("img", { class: "tool-shot", src: fileUrl(shot), alt: "captura del navegador", loading: "lazy",
+      style: "max-width:340px;border-radius:8px;margin:6px 0;display:block" }) : null,
+    !running && lines.length ? h("pre", {}, lines.join("\n")) : null);
+}
+function toolRow(name, argsJson, result, shot) {
   let a = {}; try { a = JSON.parse(argsJson || "{}"); } catch { /* */ }
+  if (name === "browser") return browserRow(a, result, shot);
   const key = TOOL_ARG_KEYS.find((k) => a[k]);
   let arg = key ? String(a[key]).replace(/\s+/g, " ") : "";
   if (key === "path" || key === "script") { const seg = arg.split(/[\\/]/).filter(Boolean); arg = seg.length > 2 ? "…/" + seg.slice(-2).join("/") : arg; }
@@ -426,11 +632,83 @@ function toolRow(name, argsJson, result) {
 }
 function todoCard(items) {
   const done = items.filter((t) => t.status === "completed").length;
-  const icon = { completed: "✔", in_progress: "●", pending: "○" };
+  const mark = { completed: ico("check"), in_progress: "●", pending: "○" };
   return h("div", { class: "todo-card" },
     h("div", { class: "todo-head" }, h("b", {}, "Plan"), h("span", { class: "muted" }, `${done}/${items.length}`),
       h("div", { class: "todo-bar" }, h("div", { style: `width:${Math.round(100 * done / items.length)}%` }))),
-    h("ul", {}, items.map((t) => h("li", { class: t.status }, h("span", { class: "ti" }, icon[t.status] || "○"), t.content))));
+    h("ul", {}, items.map((t) => h("li", { class: t.status }, h("span", { class: "ti" }, mark[t.status] || "○"), t.content))));
+}
+// Delegaciones (miembros del equipo y ayudantes): cada llamada tiene su propia tarjeta, con lo que está haciendo,
+// cuánto lleva y lo que gastó. El informe completo se despliega (el servidor ya no lo corta a 800 caracteres).
+const DELEGATE_TOOLS = new Set(["team_delegate", "delegate", "delegate_edit"]);
+function progressFor(tools, callId) {
+  let prog = null, usage = null;
+  for (const t of tools || []) {
+    if (!callId || t.call !== callId) continue;
+    if (t.type === "member_progress") prog = t;
+    else if (t.type === "member_usage") usage = t;
+  }
+  return { prog, usage };
+}
+function delegationCard(name, argsJson, result, prog, usage) {
+  let a = {}; try { a = JSON.parse(argsJson || "{}"); } catch { /* */ }
+  const who = prog?.name || a.member || (name === "delegate_edit" ? "Ayudante con copia aislada" : name === "delegate" ? "Ayudante" : "Miembro del equipo");
+  const failed = result != null && /^(Error|Bloqueado|Denegado)/.test(result);
+  const timeout = /sin respuesta en \d+ min|no pudo trabajar/.test(result || "") || prog?.state === "timeout";
+  const state = result == null ? "working" : timeout ? "timeout" : failed ? "failed" : "done";
+  const mark = { working: "▸", done: ico("check"), failed: ico("x"), timeout: ico("clock") }[state];
+  const secs = usage?.secs ?? prog?.secs ?? null;
+  const bits = [];
+  if (state === "working") bits.push(prog?.text || "trabajando");
+  else if (state === "timeout") bits.push("sin respuesta");
+  else bits.push({ done: "terminado", failed: "falló" }[state]);
+  if (secs != null) bits.push(Math.round(secs) + " s");
+  if (usage && (usage.in || usage.out)) bits.push(`↑${fmtNum(usage.in)} ↓${fmtNum(usage.out)}`);
+  if (usage?.cost) bits.push(`~$${usage.cost.toFixed(usage.cost < 0.01 ? 4 : 3)}`);
+  return h("details", { class: `tool member ${state}` + (failed ? " failed" : "") },
+    h("summary", {}, h("span", { class: "member-mark" }, mark), h("span", { class: "tool-verb" }, who),
+      h("span", { class: "tool-arg" }, bits.join(" · ")), state === "working" ? h("span", { class: "spinner" }) : null),
+    result != null ? h("pre", { class: "member-report" }, result) : null);
+}
+// Texto de las esperas, aparte para poder actualizar sólo el contador cada segundo sin rehacer el mensaje.
+function waitThinkText(extra) {
+  const secs = Math.round((Date.now() - extra.t0) / 1000);
+  if (extra.status) return "";
+  return extra.reading ? `Leyendo ${extra.reading > 1 ? `los ${extra.reading} adjuntos` : "el adjunto"}… ${secs} s`
+    : (secs < 2 ? "Pensando…" : `Pensando… ${secs} s`);
+}
+function stepWaitText(tools, extra) {
+  const idle = Math.round((Date.now() - extra.last) / 1000);
+  const pendingApproval = (tools || []).some((t) => t.type === "approval" && !t.state);
+  const open = (tools || []).filter((t) => t.type === "tool_call"
+    && !(tools || []).some((r) => r.type === "tool_result" && (r.id ? r.id === t.id : r.name === t.name) && tools.indexOf(r) > tools.indexOf(t)));
+  const running = open[open.length - 1];
+  const steps = (tools || []).filter((t) => t.type === "tool_call").length;
+  const what = pendingApproval ? `Esperando tu permiso… ${idle} s`
+    : running ? `Ejecutando ${TOOL_LABELS[running.name] || running.name}… ${idle} s`
+    : `Esperando al modelo… ${idle} s`;
+  return { show: idle >= 2, text: `${what} · paso ${steps + 1}`
+    + (idle >= 40 ? " · el modelo va lento; puedes detener con ■ o cambiar de modelo" : "") };
+}
+// Coloca el texto y las tarjetas en el orden real: cada tarjeta en la posición (carácter) donde apareció.
+function mdBubble(text, cites) {   // el Markdown se inserta como HTML: h() lo metería como texto
+  const b = h("div", { class: "bubble" });
+  b.innerHTML = md(text, cites);
+  return b;
+}
+function interleave(body, blocks, liveBubble, cites) {
+  const frag = document.createDocumentFragment();
+  const sorted = blocks.map((b, i) => ({ at: b.at, node: b.node, i })).sort((x, y) => (x.at - y.at) || (x.i - y.i));
+  let pos = 0;
+  for (const b of sorted) {
+    const at = Math.max(pos, Math.min(body.length, b.at));
+    if (at > pos) frag.append(mdBubble(body.slice(pos, at), cites));
+    frag.append(b.node);
+    pos = at;
+  }
+  if (liveBubble) frag.append(liveBubble);            // el texto que sigue creciendo va en su burbuja
+  else if (pos < body.length) frag.append(mdBubble(body.slice(pos), cites));
+  return frag;
 }
 function approvalCard(a) {
   const args = a.args || {};
@@ -443,11 +721,25 @@ function approvalCard(a) {
   const title = { run_command: "ejecutar un comando", edit_file: "editar un archivo", write_file: "escribir un archivo", build_exe: "compilar un programa",
     create_document: "crear un documento" }[a.name] || a.name;
   const card = h("div", { class: "approval" + (a.state ? " " + a.state : "") + (a.dangerous ? " dangerous" : "") },
-    h("b", {}, a.state === "approved" ? "✔ Permitido: " : a.state === "denied" ? "✕ Denegado: " : (a.dangerous ? "⛔ Atención: la IA quiere " : "⚠ La IA quiere ")), title,
-    a.sandboxed === true ? h("span", { class: "badge ok", title: "El comando sólo puede escribir en las carpetas permitidas" }, "🛡 aislado") : null,
+    h("b", {}, a.state === "approved" ? [ico("check"), " Permitido: "] : a.state === "expired" ? [ico("hourglass"), " Caducó: "]
+      : a.state === "denied" ? [ico("x"), " Denegado: "] : (a.dangerous ? [ico("alert"), " Atención: la IA quiere "] : [ico("alert"), " La IA quiere "])), title,
+    a.state === "expired" ? h("div", { class: "muted small" }, "No respondiste en los 15 minutos: la solicitud caducó y se deniega sola. Si aún la necesitas, pídesela de nuevo a la IA.") : null,
+    a.sandboxed === true ? h("span", { class: "badge ok", title: "El comando sólo puede escribir en las carpetas permitidas" }, ico("shield"), " aislado") : null,
     what,
     (a.warnings || []).length ? h("ul", { class: "warnings" }, a.warnings.map((w) => h("li", {}, w))) : null);
   if (!a.state) {
+    // Cuenta atrás visible: se ve que la solicitud se deniega sola a los 15 minutos.
+    const deadline = (a.ts || Date.now() / 1000) + (a.timeout || 900);
+    const cd = h("div", { class: "approval-cd" }, "");
+    const tickCd = () => {
+      if (!cd.isConnected) { clearInterval(tCd); return; }   // la tarjeta se repintó: este contador se apaga
+      const s = Math.max(0, Math.round(deadline - Date.now() / 1000));
+      cd.textContent = `Quedan ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}; si no respondes se deniega sola.`;
+      if (!s) clearInterval(tCd);
+    };
+    const tCd = setInterval(tickCd, 1000);
+    tickCd();
+    card.append(cd);
     const answer = async (ans) => {
       card.querySelectorAll("button").forEach((b) => (b.disabled = true));
       try { await api("/api/chat/approve", { method: "POST", body: { id: a.id, answer: ans } }); }
@@ -456,7 +748,7 @@ function approvalCard(a) {
     card.append(h("div", { class: "row" },
       h("button", { class: "primary small", onclick: () => answer("yes") }, "Permitir"),
       a.can_trust ? h("button", { class: "ghost small", title: "Activa en Ajustes «Confiar en mis carpetas»: las ediciones en tus carpetas modificables y los comandos de desarrollo habituales (python/pytest sobre scripts del proyecto, git de lectura, npm test) dejan de pedir permiso. Lo peligroso sigue preguntando.", onclick: async () => {
-        if (!confirm("¿Confiar en mis carpetas?\n\n• Editar y crear archivos dentro de tus carpetas modificables ya no pedirá permiso (se puede deshacer).\n• Se ejecutarán sin preguntar python/pytest sobre scripts de esas carpetas, git de solo lectura y npm test/build.\n• Siguen pidiendo permiso: pip install, git push, python -c, comandos encadenados y cualquier cosa fuera de tus carpetas.\n\nUn script de Python puede hacer lo mismo que tú: actívalo solo si confías en lo que escribe la IA. Puedes desactivarlo en Ajustes.")) return;
+        if (!(await uiConfirm("¿Confiar en mis carpetas?\n\n• Editar y crear archivos dentro de tus carpetas modificables ya no pedirá permiso (se puede deshacer).\n• Se ejecutarán sin preguntar python/pytest sobre scripts de esas carpetas, git de solo lectura y npm test/build.\n• Siguen pidiendo permiso: pip install, git push, python -c, comandos encadenados y cualquier cosa fuera de tus carpetas.\n\nUn script de Python puede hacer lo mismo que tú: actívalo solo si confías en lo que escribe la IA. Puedes desactivarlo en Ajustes.", { aceptar: "Confiar", peligro: true }))) return;
         try { await api("/api/settings", { method: "PUT", body: { ...(await api("/api/settings")), commands_trusted: true } }); toast("Confianza activada", 4000); } catch (e) { toast(e.message); }
         answer("yes");
       } }, "Confiar en mis carpetas") : null,
@@ -473,24 +765,14 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   if (extra.liveOut && streaming) frag.append(h("pre", { class: "live-out" }, extra.liveOut.slice(-4000)));
   if (extra.status && streaming) frag.append(h("div", { class: "route" }, extra.status));
   if (streaming && !content && !reasoning && !(tools || []).length && !extra.progress && extra.t0) {
-    const secs = Math.round((Date.now() - extra.t0) / 1000);
-    frag.append(h("div", { class: "waiting" }, h("span", { class: "dots" }, h("i"), h("i"), h("i")),
-      extra.status ? "" : extra.reading ? `Leyendo ${extra.reading > 1 ? `los ${extra.reading} adjuntos` : "el adjunto"}… ${secs} s`
-        : (secs < 2 ? "Pensando…" : `Pensando… ${secs} s`)));
+    frag.append(h("div", { class: "waiting think-wait" }, h("span", { class: "dots" }, h("i"), h("i"), h("i")),
+      h("span", { class: "wait-text" }, waitThinkText(extra))));
   }
-  // Entre un paso y otro del agente (esperando al modelo o a una herramienta) se ve qué pasa y cuánto lleva
+  // Entre un paso y otro del agente (esperando al modelo, a una herramienta o tu permiso) se ve qué pasa y cuánto lleva
   if (streaming && (tools || []).length && extra.last && !extra.progress) {
-    const idle = Math.round((Date.now() - extra.last) / 1000);
-    if (idle >= 2) {
-      const open = (tools || []).filter((t) => t.type === "tool_call" && !(tools || []).some((r) => r.type === "tool_result" && r.name === t.name && tools.indexOf(r) > tools.indexOf(t)));
-      const running = open[open.length - 1];
-      const steps = (tools || []).filter((t) => t.type === "tool_call").length;
-      const what = running && !(tools || []).some((t) => t.type === "approval" && !t.state)
-        ? `Ejecutando ${TOOL_LABELS[running.name] || running.name}… ${idle} s`
-        : `Esperando al modelo… ${idle} s`;
-      frag.append(h("div", { class: "waiting step-wait" }, h("span", { class: "dots" }, h("i"), h("i"), h("i")),
-        `${what} · paso ${steps + 1}` + (idle >= 40 ? " · el modelo va lento; puedes detener con ■ o cambiar de modelo" : "")));
-    }
+    const w = stepWaitText(tools, extra);
+    frag.append(h("div", { class: "waiting step-wait", style: w.show ? "" : "display:none" },
+      h("span", { class: "dots" }, h("i"), h("i"), h("i")), h("span", { class: "wait-text" }, w.text)));
   }
   const pg = extra.progress;
   if (pg && streaming && pg.done < pg.total) {
@@ -501,7 +783,7 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
       h("div", { class: "rp-bar" }, h("span", { style: `width:${pct}%` }))));
   }
   if (extra.route) frag.append(h("div", { class: "route" }, `Auto: ${extra.route.model}` + (extra.route.reason ? ` — ${extra.route.reason}` : "")));
-  for (const f of extra.fallbacks || []) frag.append(h("div", { class: "route warn" }, "↪ falló " + f + ", probando el otro modelo…"));
+  for (const f of extra.fallbacks || []) frag.append(h("div", { class: "route warn" }, "Falló " + f + ", probando el otro modelo…"));
   const { think, body, open } = splitThink(content || "");
   const r = [reasoning, think].filter(Boolean).join("\n");
   if (r) {
@@ -509,37 +791,50 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
       h("summary", { onclick: () => { if (extra.onThinkToggle) extra.onThinkToggle(!d.open); } }, ico("brain"), streaming && !body ? "Pensando…" : "Razonamiento"), h("pre", {}, r));
     frag.append(d);
   }
-  const pendingCalls = {};
-  const toolList = () => {  // filas de herramientas seguidas: un único bloque discreto
-    const last = frag.lastChild;
-    if (last && last.classList?.contains("tools")) return last;
-    const box = h("div", { class: "tools" }); frag.append(box); return box;
+  const pendingCalls = {};   // por id de llamada: dos delegaciones a la vez no se pisan
+  const callKey = (t) => t.id || t.name;
+  const blocks = [];         // tarjetas, con la posición del texto en la que aparecieron
+  let lastAt = 0;
+  const addBlock = (node, at) => {
+    const v = typeof at === "number" ? at : lastAt;
+    lastAt = Math.max(lastAt, v);
+    blocks.push({ at: v, node });
   };
   for (const t of tools || []) {
+    if (t.type === "member_progress" || t.type === "member_usage") continue;  // se ven en la tarjeta de su delegación
     if (t.name && t.name.startsWith("memory_")) {
       if (t.type === "tool_call") {
         let a = {}; try { a = JSON.parse(t.args || "{}"); } catch { /* */ }
-        frag.append(h("div", { class: "memory-note", title: "Gestiona la memoria en Ajustes → Memoria" },
-          t.name === "memory_save" ? `Recordado: ${a.content || ""}` : `Olvidado el recuerdo ${a.id}`));
-      } else if (/^No guardado|^Error/.test(t.result || "")) frag.append(h("div", { class: "memory-note warn" }, t.result));
+        addBlock(h("div", { class: "memory-note", title: "Gestiona la memoria en Ajustes → Memoria" },
+          t.name === "memory_save" ? `Recordado: ${a.content || ""}` : `Olvidado el recuerdo ${a.id}`), t.at);
+      } else if (/^No guardado|^Error/.test(t.result || "")) addBlock(h("div", { class: "memory-note warn" }, t.result), t.at);
       continue;
     }
     if (t.name === "todo_write") continue;  // ya se ve en la tarjeta del plan
     if (t.name === "suggest_team" && !/^Error/.test(t.result || "")) continue;   // se ve como tarjeta del equipo
-    if (t.type === "tool_call") pendingCalls[t.name] = t;  // se muestra junto a su resultado
-    else if (t.type === "approval") frag.append(approvalCard(t));
-    else if (t.type === "tool_result") { toolList().append(toolRow(t.name, pendingCalls[t.name]?.args, t.result)); delete pendingCalls[t.name]; }
+    if (t.type === "tool_call") {
+      pendingCalls[callKey(t)] = t;  // se muestra junto a su resultado
+      if (typeof t.at === "number") lastAt = Math.max(lastAt, t.at);
+    } else if (t.type === "approval") addBlock(approvalCard(t));
+    else if (t.type === "tool_result") {
+      const c = pendingCalls[t.id] || pendingCalls[t.name];
+      if (c) delete pendingCalls[callKey(c)];
+      if (DELEGATE_TOOLS.has(t.name)) {
+        const { prog, usage } = progressFor(tools, t.id);
+        addBlock(delegationCard(t.name, c?.args, t.result, prog, usage), c?.at);
+      } else addBlock(toolRow(t.name, c?.args, t.result, t.shot), c?.at);
+    }
   }
-  if (streaming) for (const [name, c] of Object.entries(pendingCalls)) {  // en curso
-    if (!(tools || []).some((x) => x.type === "approval" && x.name === name && !x.state)) toolList().append(toolRow(name, c.args, null));
+  if (streaming) for (const c of Object.values(pendingCalls)) {  // en curso
+    if ((tools || []).some((x) => x.type === "approval" && x.name === c.name && !x.state)) continue;
+    if (DELEGATE_TOOLS.has(c.name)) {
+      const { prog, usage } = progressFor(tools, c.id);
+      addBlock(delegationCard(c.name, c.args, null, prog, usage), c.at);
+    } else addBlock(toolRow(c.name, c.args, null), c.at);
   }
-  if (extra.liveBubble) frag.append(extra.liveBubble);       // respuesta en curso: el mismo nodo (ver liveMd)
-  else {
-    const b = h("div", { class: "bubble" + (streaming ? " cursor" : "") });
-    b.innerHTML = md(body);
-    frag.append(b);
-  }
-  const fileIcon = (p) => ({ docx: "📘", doc: "📘", xlsx: "📗", xlsm: "📗", csv: "📗", pptx: "📙", pdf: "📕", exe: "⚙️", py: "🐍" }[String(p).split(".").pop().toLowerCase()] || "📄");
+  frag.append(interleave(body, blocks, extra.liveBubble, extra.sources || []));   // texto y tarjetas en el orden real
+  const sb = typeof sourcesBlock === "function" ? sourcesBlock(extra.sources || []) : null;
+  if (sb) frag.append(sb);
   for (const t of extra.teams || []) frag.append(teamProposalCard(t, extra.msgId));
   const outs = [...new Set(extra.files || [])];
   if (outs.length) frag.append(h("div", { class: "file-cards" }, outs.map(fileCard)));
@@ -554,8 +849,10 @@ function branchNav(pos) {
   if (!b || b.n < 2 || b.i < 0) return null;
   const go = async (step) => {
     if (S.streaming) return;
-    S.conv = await api(`/api/conversations/${S.convId}/branch`, { method: "POST", body: { position: pos, step } });
-    renderMessages(); refreshContext();
+    try {
+      S.conv = await api(`/api/conversations/${S.convId}/branch`, { method: "POST", body: { position: pos, step } });
+      renderMessages(); refreshContext();
+    } catch (e) { toast(providerErrorText(e.message), 6000); }
   };
   return h("span", { class: "branch-nav", title: "Versiones de este mensaje" },
     h("button", { class: "act", disabled: b.i === 0, title: "Versión anterior", onclick: () => go(-1) }, "‹"),
@@ -584,12 +881,13 @@ function messageEl(m, pos = -1) {
       branchNav(pos),
       (S.checkpoints || []).some((c) => c.id >= m.id) ? h("button", { class: "act", title: "Volver aquí: los archivos que la IA tocó desde este mensaje vuelven a como estaban antes", onclick: () => rewindTo(m) }, ico("rewind")) : null));
   } else {
-    el.append(assistantInner(m.content, m.reasoning, m.meta?.tools, false, { images: m.meta?.images || [], files: m.meta?.files || [], todos: m.meta?.todos || [], teams: m.meta?.team_proposals || [], msgId: m.id }));
+    el.append(assistantInner(m.content, m.reasoning, m.meta?.tools, false, { images: m.meta?.images || [], files: m.meta?.files || [], todos: m.meta?.todos || [], teams: m.meta?.team_proposals || [], msgId: m.id, sources: m.meta?.sources || [] }));
     const st = m.meta?.stats || {};
     el.append(h("div", { class: "meta" },
       h("button", { class: "act", title: "Copiar", onclick: () => { copyText(m.content); } }, ico("copy")),
       h("button", { class: "act", title: "Volver a generar (la respuesta actual se conserva)", onclick: () => regenerate(m) }, ico("retry")),
       m.meta?.log ? h("button", { class: "act", title: "Detalles: qué hizo la IA, avisos y tiempos", onclick: () => showGenLog(m) }, ico("info")) : null,
+      h("button", { class: "act", title: "Comparar con otro modelo", onclick: () => openCompareDialog() }, ico("share")),
       "speechSynthesis" in window ? h("button", { class: "act speak", title: "Leer en voz alta", onclick: (e) => speak(m.content, e.currentTarget) }, ico("speaker")) : null,
       branchNav(pos),
       m.meta?.finish ? h("button", { class: "act continue", title: "La respuesta quedó incompleta",
@@ -676,7 +974,14 @@ async function openArtifact(code, kind, fromCard = false) {
   }
   $$("#messages .art-card").forEach((c) => c.classList.toggle("open", fromCard && c === ART.list[ART.idx]?.card));
   $("#artifact").classList.remove("hidden");
-  $("#artifact-open").onclick = () => window.open(URL.createObjectURL(new Blob([doc], { type: "text/html" })), "_blank", "noopener");
+  // La pestaña nueva sólo contiene un <iframe sandbox> sin «allow-same-origin»: el código que escribió la IA se
+  // ejecuta aislado y no puede llamar a la API de G3 con tu sesión (un blob directo heredaría el origen).
+  $("#artifact-open").onclick = () => {
+    const wrap = `<!doctype html><meta charset="utf-8"><title>${esc(meta.title || "Vista previa")}</title>` +
+      `<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style>` +
+      `<iframe sandbox="allow-scripts allow-forms allow-popups allow-modals" srcdoc="${esc(doc)}"></iframe>`;
+    window.open(URL.createObjectURL(new Blob([wrap], { type: "text/html" })), "_blank", "noopener");
+  };
   $("#artifact-copy").onclick = () => copyText(code, "Código copiado");
   $("#artifact-dl").onclick = () => {
     const a = h("a", { href: URL.createObjectURL(new Blob([code], { type: "text/plain" })), download: meta.title.replace(/[\\/:*?"<>|]+/g, " ").trim() + "." + meta.ext });
@@ -700,7 +1005,7 @@ async function rewindTo(m) {
   if (S.streaming) return;
   const touched = (S.checkpoints || []).filter((c) => c.id >= m.id).flatMap((c) => c.files);
   const list = [...new Set(touched)].slice(0, 12).map((p) => "• " + p).join("\n");
-  if (!confirm(`Volver a antes de este mensaje:\n\n• Los archivos que la IA modificó desde aquí vuelven a su estado anterior:\n${list}\n• Se borran este mensaje y los siguientes (tu texto vuelve al cuadro para editarlo).\n\nLo que hicieran los comandos no se deshace. ¿Continuar?`)) return;
+  if (!(await uiConfirm(`Volver a antes de este mensaje:\n\n• Los archivos que la IA modificó desde aquí vuelven a su estado anterior:\n${list}\n• Se borran este mensaje y los siguientes (tu texto vuelve al cuadro para editarlo).\n• Se descartan las versiones posteriores de los mensajes; las anteriores se conservan.\n\nLo que hicieran los comandos no se deshace. ¿Continuar?`, { aceptar: "Volver atrás", peligro: true }))) return;
   try {
     const r = await api(`/api/conversations/${S.convId}/restore`, { method: "POST", body: { id: m.id, truncate: true } });
     toast(`Restaurado: ${r.restored.length} archivos, ${r.deleted.length} borrados` + (r.failed.length ? `, ${r.failed.length} con problemas` : ""), 5000);
@@ -717,7 +1022,9 @@ function editFrom(m, el) {
   const submit = async () => {
     const t = ta.value.trim(); if (!t) return;
     if (t === m.content.trim()) return done();
-    S.conv = await api(`/api/conversations/${S.convId}/fork`, { method: "POST", body: { message_id: m.id } });
+    try {
+      S.conv = await api(`/api/conversations/${S.convId}/fork`, { method: "POST", body: { message_id: m.id } });
+    } catch (e) { toast(providerErrorText(e.message), 6000); return; }
     renderMessages();
     send(t, (m.meta?.attachments || []).map((a) => a.path));
   };
@@ -732,7 +1039,9 @@ function editFrom(m, el) {
 }
 async function regenerate(m) {
   if (S.streaming) return;
-  S.conv = await api(`/api/conversations/${S.convId}/fork`, { method: "POST", body: { message_id: m.id } });
+  try {
+    S.conv = await api(`/api/conversations/${S.convId}/fork`, { method: "POST", body: { message_id: m.id } });
+  } catch (e) { toast(providerErrorText(e.message), 6000); return; }
   renderMessages();
   send("", [], true);
 }
@@ -747,9 +1056,46 @@ function setSending(on) {
   if (typeof renderQueue === "function" && S.queue) renderQueue();
 }
 const input = $("#input");
+// --- Borrador por conversación: lo escrito se recuerda al cambiar de una conversación a otra ------
+const draftKey = (cid) => "draft:" + (cid || "_new");
+let draftReady = false;                             // no guardar un cuadro vacío antes del primer borrador
+const saveDraft = () => { if (!draftReady && !input.value) return; store.set(draftKey(S.convId), input.value); };
+const clearDraft = (cid = S.convId) => store.remove(draftKey(cid));
+function loadDraft(cid) {
+  input.value = store.get(draftKey(cid), "");
+  input.style.height = "auto"; input.style.height = input.scrollHeight + "px";
+  input.dispatchEvent(new Event("input"));          // sincroniza altura y botón de enviar
+  draftReady = true;
+}
+input.addEventListener("input", saveDraft);
+addEventListener("pagehide", saveDraft);            // al cerrar la pestaña, lo escrito no se pierde
+// Arrastrar y soltar archivos en toda la ventana del chat (el cuadro de mensajes tiene su propio
+// manejador: si él ya lo atendió, no se duplica). Pegar una imagen del portapapeles la adjunta.
+let dragDepth = 0;
+document.addEventListener("dragenter", (e) => {
+  if (![...(e.dataTransfer?.types || [])].includes("Files")) return;
+  e.preventDefault(); dragDepth++; document.body.classList.add("dropping");
+});
+document.addEventListener("dragover", (e) => { if (dragDepth) e.preventDefault(); });
+document.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove("dropping"); } });
+document.addEventListener("drop", (e) => {
+  dragDepth = 0; document.body.classList.remove("dropping");
+  if (e.defaultPrevented) return;                   // el cuadro de mensajes (u otro campo) ya lo gestionó
+  e.preventDefault();
+  if (e.dataTransfer?.files?.length) attachLocalFiles(e.dataTransfer.files);
+});
+input.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); attachLocalFiles(files); }
+});
+document.addEventListener("paste", (e) => {         // pegar fuera del cuadro (p. ej. tras hacer clic en la página)
+  if (e.defaultPrevented || e.target.closest("input, textarea, [contenteditable=true], dialog")) return;
+  const imgs = [...(e.clipboardData?.files || [])].filter((f) => (f.type || "").startsWith("image/"));
+  if (imgs.length) { e.preventDefault(); attachLocalFiles(imgs); }
+});
 input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; });
 // --- Dictado por voz ------------------------------------------------------------------------
-// Graba en el navegador a WAV de 16 kHz (lo que usa Whisper, sin ffmpeg) y lo transcribe G3G3AI:
+// Graba en el navegador a WAV de 16 kHz (lo que usa Whisper, sin ffmpeg) y lo transcribe G3:
 // con whisper.cpp local, con Groq/OpenAI, o —si no hay ninguno— con el reconocimiento del navegador.
 const VOICE = { rec: null, timer: null };
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -787,7 +1133,7 @@ function encodeWav(chunks, rate) {
   return new Blob([buf], { type: "audio/wav" });
 }
 async function startRecording() {
-  if (!navigator.mediaDevices?.getUserMedia) { toast("El micrófono sólo funciona en este mismo equipo o con https.", 6000); return; }
+  if (!navigator.mediaDevices?.getUserMedia) { toast("El micrófono sólo funciona en este mismo ordenador o con https.", 6000); return; }
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
   catch (e) { toast("No hay acceso al micrófono: " + (e.name === "NotAllowedError" ? "permiso denegado" : e.message), 6000); return; }
@@ -863,8 +1209,8 @@ async function voiceSetupDialog(st) {
   const dlg = h("dialog", { class: "export-dialog" }, h("h3", {}, "Dictado por voz"), body,
     h("div", { class: "row end" }, h("button", { class: "ghost", onclick: () => dlg.close() }, "Cerrar")));
   dlg.addEventListener("close", () => dlg.remove());
-  const status = st.use === "local" ? `Listo: se transcribe en este equipo con ${st.model}.`
-    : st.use === "cloud" ? `Se transcribe con ${st.cloud} (el audio sale del equipo). Descarga un modelo para hacerlo en local.`
+  const status = st.use === "local" ? `Listo: se transcribe en este ordenador con ${st.model}.`
+    : st.use === "cloud" ? `Se transcribe con ${st.cloud} (el audio sale de tu ordenador). Descarga un modelo para hacerlo en local.`
     : "Aún no está configurado.";
   body.append(h("p", {}, status));
   if (st.binary) {
@@ -877,11 +1223,11 @@ async function voiceSetupDialog(st) {
           const tick = setInterval(async () => {
             const all = await api("/api/hub/downloads"), x = all.find((y) => y.id === d.id);
             if (!x) return;
-            btn.querySelector("small").textContent = x.status === "downloading" ? `Descargando… ${x.total ? Math.round(100 * x.done / x.total) : 0} %` : x.status === "done" ? "✔ Listo" : x.status === "error" ? "✕ " + x.error : "Preparando…";
+            btn.querySelector("small").textContent = x.status === "downloading" ? `Descargando… ${x.total ? Math.round(100 * x.done / x.total) : 0} %` : x.status === "done" ? "Listo" : x.status === "error" ? "Error: " + x.error : "Preparando…";
             if (["done", "error", "cancelled"].includes(x.status)) { clearInterval(tick); btn.disabled = false; if (x.status === "done") toast("Dictado listo: pulsa el micrófono y habla"); }
           }, 800);
         } catch (e) { toast(e.message, 6000); btn.disabled = false; }
-      } }, h("b", {}, name.replace(/^ggml-|\.bin$/g, "") + (name === st.model ? " ✔" : "")), h("small", {}, desc));
+      } }, h("b", {}, name.replace(/^ggml-|\.bin$/g, ""), name === st.model ? [" ", ico("check")] : null), h("small", {}, desc));
       body.append(btn);
     }
   } else {
@@ -911,6 +1257,11 @@ input.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (S.streaming) { enqueueComposer(); return; }   // mientras trabaja se puede seguir escribiendo: va a la cola
     $("#send-btn").click();
+  } else if (e.key === "ArrowUp" && !input.value && !S.streaming && !e.isComposing) {
+    // ↑ en el cuadro vacío: editar tu último mensaje (como en ChatGPT)
+    const lastU = [...(S.conv?.messages || [])].reverse().find((m) => m.role === "user" && m.content);
+    const el = lastU && $(`#messages .msg.user[data-id="${lastU.id}"]`);
+    if (lastU && el && !el.querySelector(".edit-box")) { e.preventDefault(); editFrom(lastU, el); }
   }
 });
 document.addEventListener("keydown", (e) => {
@@ -924,6 +1275,10 @@ document.addEventListener("keydown", (e) => {
     toast("Modo: " + { normal: "Normal", edits: "Aceptar ediciones", plan: "Plan" }[m.value]);
   }
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "o") { e.preventDefault(); setView(S.code ? "code" : "chat"); newChat(); }
+  if (((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "i")
+      || ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "t")) {
+    e.preventDefault(); startTempChat();   // conversación temporal (en el navegador, Ctrl+Mayús+I puede abrir las herramientas)
+  }
 });
 $("#send-btn").addEventListener("click", () => {
   if (S.streaming) {
@@ -933,7 +1288,7 @@ $("#send-btn").addEventListener("click", () => {
   const text = input.value.trim();
   if (!text && !S.attachments.length) return;
   const att = S.attachments.map((a) => a.path);
-  input.value = ""; input.style.height = "auto"; S.attachments = []; renderAttachments(); syncSendButton();
+  input.value = ""; input.style.height = "auto"; S.attachments = []; renderAttachments(); syncSendButton(); clearDraft();
   dispatchMessage(text, att);
 });
 // Envía un texto (con /comandos) y adjuntos
@@ -968,7 +1323,7 @@ function enqueueComposer() {
   const text = input.value.trim(), att = S.attachments.map((a) => a.path);
   if (!text && !att.length) return;
   S.queue.push({ id: Math.random().toString(36).slice(2), text, att, conv: S.convId || null, live: S.live });
-  input.value = ""; input.style.height = "auto"; S.attachments = []; renderAttachments();
+  input.value = ""; input.style.height = "auto"; S.attachments = []; renderAttachments(); clearDraft();
   saveQueue(); renderQueue(); syncSendButton();
 }
 function renderQueue() {
@@ -1058,8 +1413,15 @@ function showGenLog(m) {
 // la respuesta) por su versión definitiva. Si algo no cuadra (resumen, ramas…), se repinta entera como antes.
 async function finishInPlace(liveEl) {
   const cid = S.convId, old = S.conv?.messages || [];
-  let conv = await api(`/api/conversations/${cid}`);
-  if ((conv.messages || []).length <= old.length) { await new Promise((r) => setTimeout(r, 300)); conv = await api(`/api/conversations/${cid}`); }
+  const lastSaved = (arr) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].id) return arr[i]; return null; };
+  let conv = await api(`/api/conversations/${cid}?limit=40`);
+  // el final puede tardar un instante en guardarse: si lo más nuevo guardado sigue siendo lo que ya
+  // teníamos, esperar un poco y volver a pedir (con ventanas, la longitud ya no sirve de señal)
+  const olast = lastSaved(old), flast = lastSaved(conv.messages || []);
+  if (!flast || (olast && flast.id === olast.id)) {
+    await new Promise((r) => setTimeout(r, 300));
+    conv = await api(`/api/conversations/${cid}?limit=40`);
+  }
   if (S.convId !== cid) return;
   const box = $("#messages"), msgs = conv.messages || [];
   const fromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
@@ -1084,7 +1446,8 @@ async function finishInPlace(liveEl) {
 // vuelve a convertir el último párrafo; lo anterior queda fijo.
 function liveView() {
   const stable = h("div", { class: "md-part" }), tail = h("div", { class: "md-part" });
-  return { key: null, body: null, prefix: "", stable, tail, bubble: h("div", { class: "bubble cursor" }, stable, tail), thinkOpen: undefined };
+  return { key: null, body: null, prefix: "", stable, tail, tailStart: 0,
+    bubble: h("div", { class: "bubble cursor" }, stable, tail), thinkOpen: undefined };
 }
 function stableCut(body) {
   let cut = body.lastIndexOf("\n\n");
@@ -1106,27 +1469,64 @@ function liveMd(v, body) {
 }
 const TOOL_LABELS = { run_command: "un comando", read_file: "una lectura", write_file: "una escritura", edit_file: "una edición",
   grep_files: "una búsqueda", list_dir: "un listado", web_search: "una búsqueda web", fetch_url: "una página", github: "GitHub",
-  build_exe: "la compilación", delegate: "un ayudante", team_delegate: "un miembro del equipo", create_document: "un documento" };
+  build_exe: "la compilación", delegate: "un ayudante", team_delegate: "un miembro del equipo", create_document: "un documento",
+  browser: "el navegador" };
 function liveKey(content, reasoning, tools, extra) {
   const { think, body } = splitThink(content || "");
-  const waiting = !content && !reasoning && !(tools || []).length && !extra.progress;
-  return JSON.stringify([reasoning.length, think.length, !body, (tools || []).map((t) => [t.type, t.name, t.state, (t.result || "").length]),
+  // Sin valores que cambian cada segundo (los contadores se actualizan en su nodo): así no se rehace el mensaje
+  // entero cada segundo y se conservan la selección, los botones y los desplegables abiertos.
+  return JSON.stringify([reasoning.length, think.length, !body,
+    (tools || []).map((t) => [t.type, t.id, t.name, t.state, (t.result || "").length, t.text, t.secs]),
     extra.todos, extra.compacted, (extra.liveOut || "").length, extra.status, extra.progress, extra.route, extra.fallbacks.length,
-    extra.files.length, extra.images.length, extra.teams.length, waiting ? Math.round((Date.now() - extra.t0) / 1000) : 0, extra.reading,
-    (tools || []).length && extra.last ? Math.max(0, Math.round((Date.now() - extra.last) / 1000) - 1) : 0]);
+    extra.files.length, extra.images.length, extra.teams.length, extra.reading]);
+}
+// Dónde empieza el texto que aún crece: tras la última tarjeta (cada tarjeta lleva la posición `at`).
+function tailStart(tools) {
+  let at = 0;
+  for (const t of tools || []) if (t.type === "tool_call" && typeof t.at === "number") at = Math.max(at, t.at);
+  return at;
+}
+// Actualiza sólo los contadores de espera (y su visibilidad) sin rehacer el mensaje.
+function updateWaitText(root, content, reasoning, tools, extra) {
+  const think = root.querySelector(".waiting.think-wait .wait-text");
+  if (think) think.textContent = waitThinkText(extra);
+  const step = root.querySelector(".waiting.step-wait");
+  if (step) {
+    const w = stepWaitText(tools, extra);
+    step.style.display = w.show ? "" : "none";
+    const txt = step.querySelector(".wait-text");
+    if (txt) txt.textContent = w.text;
+  }
 }
 
 // Un error no debe dejar la respuesta en blanco: queda en la conversación con su causa y un botón para reintentar
-function showChatError(msg) {
+function showChatError(msg, retry = null) {
   $("#chat-error")?.remove();
+  const pe = providerError(msg);
   const card = h("div", { id: "chat-error", class: "chat-error" },
-    h("div", { class: "ce-text" }, h("b", {}, "No se pudo completar la respuesta"), h("span", {}, msg)),
+    h("div", { class: "ce-text" }, h("b", {}, "No se pudo completar la respuesta"), h("span", {}, pe.short),
+      pe.mapped ? h("details", { class: "tech" }, h("summary", {}, "Detalles"), h("pre", {}, pe.detail)) : null),
     h("div", { class: "row" },
-      h("button", { class: "ghost small", onclick: () => { card.remove(); if (!S.streaming) send("", [], true); } }, ico("retry"), "Reintentar"),
+      h("button", { class: "ghost small", onclick: () => {
+        card.remove();
+        if (S.streaming) return;
+        if (retry) {
+          if (retry.text && input.value.trim() === retry.text.trim()) { input.value = ""; input.dispatchEvent(new Event("input")); }
+          const keep = S.attachments.filter((a) => !retry.attachments.includes(a.path));
+          if (keep.length !== S.attachments.length) { S.attachments = keep; renderAttachments(); }
+          send(retry.text, retry.attachments);
+        } else send("", [], true);
+      } }, ico("retry"), "Reintentar"),
       /modelo local|Modelos/i.test(msg) ? h("button", { class: "primary small", onclick: () => { card.remove(); setView("models"); } }, "Abrir Modelos") : null,
-      h("button", { class: "ghost small", onclick: () => { card.remove(); openModelPicker(); } }, "Cambiar de modelo"),
+      h("button", { class: "ghost small", onclick: () => { card.remove(); retryWithNewModel(); } }, "Cambiar de modelo"),
       h("button", { class: "ghost small", onclick: () => { card.remove(); openDiagnostics(); } }, "Diagnosticar")));
   $("#messages").append(card); card.scrollIntoView({ block: "nearest" });
+}
+// Desde la tarjeta de error: al elegir el modelo nuevo, se relanza la última petición con él.
+function retryWithNewModel() {
+  S.retryAfterModel = true;
+  toast("Elige el modelo con el que reintentar", 4000);
+  openModelPicker();
 }
 // --- Stream resistente a cortes de red --------------------------------------------------------------
 // La generación vive en el servidor; aquí sólo leemos eventos con su id y, si se corta la conexión,
@@ -1205,7 +1605,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
   el.append(h("div", { class: "bubble cursor" }));
   box.append(el); box.scrollTop = box.scrollHeight;
   // Respuesta en curso: si te vas a otra conversación y vuelves, se vuelve a mostrar y sigue escribiéndose
-  const live = S.live = { el, conv: S.convId || null, isNew: !S.convId, space: space() };
+  const live = S.live = { el, conv: S.convId || null, isNew: !S.convId, space: space(), temp: !!S.temp };
 
   const ctrl = new AbortController(); S.streaming = ctrl;
   setSending(true);
@@ -1223,7 +1623,13 @@ async function send(text, attachments, isContinue = false, attach = null) {
       el.replaceChildren(assistantInner(content, reasoning, tools, true,
         { ...extra, liveBubble: view.bubble, thinkOpen: view.thinkOpen, onThinkToggle: (o) => { view.thinkOpen = o; } }));
     }
-    liveMd(view, splitThink(content || "").body);
+    const body = splitThink(content || "").body, ts = tailStart(tools);
+    if (ts !== view.tailStart) {           // llegó una tarjeta: el texto anterior queda fijo y la burbuja sigue después
+      view.tailStart = ts; view.body = null; view.prefix = "";
+      view.stable.innerHTML = ""; view.tail.innerHTML = "";
+    }
+    liveMd(view, body.slice(ts));
+    updateWaitText(el, content, reasoning, tools, extra);
     if (stick) box.scrollTop = box.scrollHeight;
   };
   // State que se pasa al lector de SSE: conserva el último id para reengancharse sin duplicar eventos.
@@ -1239,16 +1645,21 @@ async function send(text, attachments, isContinue = false, attach = null) {
         if (!S.convId && live.isNew) { S.convId = ev.conversation_id; store.set(convKey(live.space), S.convId); }
         loadConversations();
       }
+      else if (ev.type === "resume") { content = ev.text || ""; extra.status = null; extra.progress = null; }
       else if (ev.type === "content") { content += ev.text; extra.status = null; extra.progress = null; }
       else if (ev.type === "reasoning") { reasoning += ev.text; extra.progress = null; }
-      else if (ev.type === "progress") extra.progress = ev;
+      else if (ev.type === "progress") { extra.progress = ev; extra.status = null; }
       else if (ev.type === "tool_output") { extra.liveOut = (extra.liveOut || "") + ev.text; if (S.code) { const t = $("#ctab-term"); if (t) renderCodePanel({ tools, todos: extra.todos, liveOut: extra.liveOut }); } }
       else if (ev.type === "tool_call" || ev.type === "tool_result") {
         tools.push(ev); extra.progress = null;
         if (ev.type === "tool_result") { extra.liveOut = ""; if (ev.name === "app_settings" || ev.name === "request_folder_access") S.settings = null; }
       }
-      else if (ev.type === "approval") { tools.push(ev); notifyApproval(ev); }
-      else if (ev.type === "approval_result") { const a = tools.find((t) => t.id === ev.id); if (a) a.state = ev.approved ? "approved" : "denied"; }
+      else if (ev.type === "member_progress" || ev.type === "member_usage") { tools.push(ev); extra.progress = null; }
+      else if (ev.type === "approval") { tools.push(ev); notifyApproval(ev, live.conv || ctrl.cid || S.convId); }
+      else if (ev.type === "approval_result") {
+        const a = tools.find((t) => t.id === ev.id);
+        if (a) a.state = ev.approved ? "approved" : (ev.timed_out ? "expired" : "denied");
+      }
       else if (ev.type === "route") extra.route = ev;
       else if (ev.type === "status") extra.status = ev.text;
       else if (ev.type === "image") extra.images.push(ev.path);
@@ -1258,7 +1669,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "team_proposal") extra.teams.push(ev.team);
       else if (ev.type === "compacted") extra.compacted = ev.messages;
       else if (ev.type === "route_fallback") extra.fallbacks.push(ev.message);
-      else if (ev.type === "budget") toast(ev.pct >= 100 ? `⚠ Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000);
+      else if (ev.type === "budget") toast(ev.pct >= 100 ? `Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000, ev.pct >= 100 ? "warn" : "info");
       else if (ev.type === "error") errorMsg = ev.message;
       else if (ev.type === "done") { streamState.gotDone = true; streamState.stopped = !!ev.stopped; streamState.reconnecting(false); }
       if (S.code && (ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "todos")) {
@@ -1270,12 +1681,14 @@ async function send(text, attachments, isContinue = false, attach = null) {
   };
   try {
     const body = { conversation_id: S.convId, message: text, attachments, provider, model,
-      use_tools: $("#tools-toggle").checked, use_web: $("#web-toggle").checked, continue: isContinue,
+      use_tools: $("#tools-toggle").checked, continue: isContinue,
       mode: $("#mode-select").value };
+    body.profile = typeof profileValue === "function" ? profileValue() : null;
     if (S.workdir !== undefined) body.workdir = S.workdir;
     if (S.system !== undefined) body.system = S.system;
     if (!S.convId && S.projectId) body.project_id = S.projectId;
     if (!S.convId) body.kind = space();
+    if (!S.convId && S.temp) body.temporary = true;
     let r;
     if (attach) {
       r = await fetch(`/api/chat/${encodeURIComponent(attach)}/stream?after=0`, { signal: ctrl.signal });
@@ -1285,7 +1698,14 @@ async function send(text, attachments, isContinue = false, attach = null) {
     }
     if (r.status === 401) { showLogin(); throw new Error("No autorizado"); }
     if (r.status === 204) { if (attach) return; throw new Error("No hay respuesta en curso"); }
-    if (!r.ok) { let d = r.statusText; try { d = (await r.json()).detail; } catch { /* */ } throw new Error(d); }
+    if (!r.ok) {
+      let j = {};
+      try { j = await r.json(); } catch { /* respuesta sin JSON */ }
+      if (r.status === 402 && j.budget_stop) {
+        budgetStopDialog(j.detail).then((ok) => { if (ok) toast("Pulsa enviar otra vez para continuar.", 5000); }).catch(() => {});
+      }
+      throw new Error(j.detail || r.statusText);
+    }
     ctrl.cid = attach || live.conv || r.headers.get("X-Conversation-Id") || S.convId;
     await followStream(r, ctrl.cid, streamState, ctrl);
   } catch (e) {
@@ -1296,6 +1716,17 @@ async function send(text, attachments, isContinue = false, attach = null) {
     setSending(false);
     if (S.live === live) S.live = null;
     const here = !!live.conv && S.convId === live.conv;
+    // Falló antes de empezar (4xx, red): el texto y los adjuntos vuelven al cuadro, como en ChatGPT/Claude.
+    const earlyFailure = !!errorMsg && !streamState.gotDone && !streamState.stopped && !streamState.lastId
+      && !attach && !isContinue && (!!text || attachments.length > 0);
+    if (earlyFailure) {
+      if (text && !input.value.trim()) { input.value = text; input.dispatchEvent(new Event("input")); }
+      for (const p of attachments) if (!S.attachments.some((a) => a.path === p)) S.attachments.push({ path: p, name: baseName(p) });
+      if (attachments.length) renderAttachments();
+      syncSendButton();
+    }
+    if (!here && live.temp && live.conv) discardTemp(live.conv);   // temporal que terminó fuera de la vista: se borra
+    if (live.temp && live.conv && PENDING_TEMP.has(live.conv)) discardTemp(live.conv);   // saliste a mitad: se borra ahora
     if (here) {
       const wd = S.workdir; await finishInPlace(el).catch(() => openConversation(S.convId).catch(() => {})); S.workdir = wd;
       const cards = $$("#messages .msg.assistant:last-child .art-card");   // la IA acaba de crear una página o diagrama: se muestra al lado
@@ -1303,14 +1734,17 @@ async function send(text, attachments, isContinue = false, attach = null) {
     } else {
       el.remove();
       loadConversations();
-      if (live.conv) {   // terminó mientras mirabas otra conversación: aviso con enlace
+      if (live.conv && !PENDING_DELETE.has(live.conv)) {   // terminó mientras mirabas otra conversación: aviso con enlace
         const title = (convCache.find((c) => c.id === live.conv) || {}).title || "otra conversación";
         toast(errorMsg ? `No se pudo completar la respuesta en «${title}»` : `Respuesta lista en «${title}»`, 6000);
       }
     }
-    if (errorMsg && (here || !live.conv)) showChatError(errorMsg);
-    if (document.hidden) systemNotify(errorMsg ? "G3G3AI: no se pudo responder" : "G3G3AI ha respondido",
-      errorMsg || plainForSpeech(content).slice(0, 180) || "La respuesta está lista");
+    if (errorMsg && (here || !live.conv)) showChatError(errorMsg, earlyFailure ? { text, attachments } : null);
+    const secs = Math.round((Date.now() - extra.t0) / 1000);
+    if ((document.hidden || !document.hasFocus()) && (errorMsg || secs >= 20)) {
+      systemNotify(errorMsg ? "G3: no se pudo responder" : "G3 ha respondido",
+        errorMsg || plainForSpeech(content).slice(0, 180) || "La respuesta está lista", live.conv);
+    }
     refreshContext(); refreshUsage(true);
     for (const q of S.queue) if (!q.conv && q.live === live) q.conv = live.conv;   // la conversación ya tiene id
     nextFromQueue(live.conv);
@@ -1318,20 +1752,34 @@ async function send(text, attachments, isContinue = false, attach = null) {
 }
 
 // Avisos cuando estás en otra ventana o app: en Android, notificación del sistema (puente G3Notify);
-// en el navegador, la API de notificaciones.
-function systemNotify(title, body) {
+// en el navegador, la API de notificaciones. En la app de escritorio, aviso nativo de Windows.
+function systemNotify(title, body, cid = null) {
+  try {
+    fetch("/api/notify", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, body, cid }) }).catch(() => {});
+  } catch { /* sin red */ }
   if (window.G3Notify) { try { window.G3Notify.notify(title, body); } catch { /* */ } return; }
   if ("Notification" in window && Notification.permission === "granted") new Notification(title, { body });
 }
-function notifyApproval(ev) {
-  if (document.hidden) systemNotify("G3G3AI necesita tu permiso", ev.name + ": " + (ev.args?.command || ev.args?.path || ""));
+function notifyApproval(ev, cid = null) {
+  const other = !!(cid && S.convId && cid !== S.convId);
+  const what = ev.name + ": " + (ev.args?.command || ev.args?.path || ev.args?.url || "");
+  if (other) {
+    // Estás viendo OTRA conversación: aviso global con «Ir» (si no, sólo te enterarías al volver a ella)
+    const title = (convCache.find((c) => c.id === cid) || {}).title || "otra conversación";
+    toast(h("span", {}, `La IA pide permiso en «${title}» · `,
+      h("button", { class: "ghost small", onclick: () => openConversation(cid).catch(() => {}) }, "Ir")), 20000, "warn");
+    systemNotify("G3 necesita tu permiso", what, cid);
+    return;
+  }
+  if (document.hidden || !document.hasFocus()) systemNotify("G3 necesita tu permiso", what, cid);
 }
 document.addEventListener("click", () => {
   if (window.G3Notify) { try { window.G3Notify.requestPermission(); } catch { /* */ } }
   else if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
 }, { once: true });
 
-// «Compartir con G3G3AI» (Android): llega texto y/o archivos; se dejan en el cuadro sin enviar
+// «Compartir con G3» (Android): llega texto y/o archivos; se dejan en el cuadro sin enviar
 window.g3Share = async ({ text = "", files = [] } = {}) => {
   setView("chat"); newChat();
   if (text) { input.value = text; input.dispatchEvent(new Event("input")); }
@@ -1354,7 +1802,7 @@ function teamModelLabel(v) {
   const m = (typeof MS !== "undefined" && MS.catalog || []).find((x) => x.value === v);
   if (m) return { name: shortModel(m), group: m.group };
   const [p, ...rest] = String(v).split("::");
-  return p === "local" ? { name: "Modelo local", group: "Este equipo" } : { name: rest.join("::") || v, group: p };
+  return p === "local" ? { name: "Modelo local", group: "Este ordenador" } : { name: rest.join("::") || v, group: p };
 }
 function teamProposalCard(t, msgId) {
   const card = h("div", { class: "team-prop", "data-id": t.id });
@@ -1366,7 +1814,7 @@ function teamProposalCard(t, msgId) {
       h("div", { class: "grow" }, h("small", { class: "muted" }, "Propuesta de equipo"), h("b", {}, t.name),
         t.purpose ? h("div", { class: "muted small" }, t.purpose) : null),
       saved ? h("span", { class: "tp-saved" }, ico("check"), "Guardado") : null));
-    card.append(h("div", { class: "tp-dir" }, h("b", {}, "G3G3AI · director"), h("small", { class: "muted" }, t.director || "El modelo que elijas en el chat reparte el trabajo y revisa lo que le devuelven.")));
+    card.append(h("div", { class: "tp-dir" }, h("b", {}, "G3 · director"), h("small", { class: "muted" }, t.director || "El modelo que elijas en el chat reparte el trabajo y revisa lo que le devuelven.")));
     card.append(h("div", { class: "tp-members" }, t.members.map((m) => {
       const ml = teamModelLabel(m.model);
       return h("div", { class: "tp-mem" },
@@ -1400,7 +1848,7 @@ function teamProposalCard(t, msgId) {
   return card;
 }
 async function openProposalInTeam(t) {
-  if (TEAM.dirty && !confirm("Hay cambios sin guardar en la sección Equipo. ¿Descartarlos?")) return;
+  if (TEAM.dirty && !(await uiConfirm("Hay cambios sin guardar en la sección Equipo. ¿Descartarlos?", { aceptar: "Descartar" }))) return;
   TEAM.dirty = false; TEAM.data = null;
   setView("team");
   await loadTeam();
