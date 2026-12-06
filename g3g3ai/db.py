@@ -137,7 +137,7 @@ class DB:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         existed = path.exists() and path.stat().st_size > 0  # ¿había datos que se puedan perder al migrar?
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)   # otra G3 escribiendo: esperar, no fallar
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("norm", 1, norm, deterministic=True)   # búsqueda sin tildes ni mayúsculas
         self.conn.execute("PRAGMA foreign_keys = ON")

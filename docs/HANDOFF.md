@@ -45,6 +45,16 @@ la versión definitiva (20b, 22, 23, 25, 24 y auditoría completa) sigue despué
   ventana en Linux sin `DISPLAY` (antes `HEADLESS` se leía al importar y los tests no podían cambiarlo), espera al
   cerrar el motor al salir, y dos tests con binarios falsos sin permiso de ejecución / nombre de GIMP de Windows.
   Commit `d5ed475`; la etiqueta `v0.47.0-pre` se movió a él (no llegó a publicarse nada con la anterior).
+- **Publicado** el 2026-12-06 (run 47690643683, commit `5e39bdc`): https://github.com/varelacambon15/G3G3AI/releases/tag/v0.47.0-pre
+  Tras el primer intento hicieron falta 3 vueltas más: Chromium de Playwright en CI de Windows, zip portátil sin
+  Gemma (`fetch_extras.para_portable`, >2 GB) e instalador (nunca se había compilado; probado ya en local con Inno
+  Setup 6.7.3: Gemma colgaba los extras y salía marcada, los .zip no se extraían, `GetSHA256OfFile`, desinstalación
+  silenciosa conservando datos). Plan hasta la definitiva: `docs/PLAN.md` (incluye el lote 26 nuevo).
+- **Republicado** el mismo día tras la prueba en el Ultra 5 del usuario: Sophos («Lockdown») bloqueó el
+  `cmd.exe` → PowerShell del instalador (no cerró la G3 anterior ni extrajo los .zip) y la nueva G3 se cayó con
+  `sqlite3.OperationalError: database is locked`. Arreglo: instancia única (`desktop._claim_instance`, mutex
+  `Local\G3-instancia-unica` / `flock`), espera a la otra G3, `sqlite3.connect(timeout=30)` y aviso legible en vez
+  del traceback. El instalador sin PowerShell queda en el lote 24 (`docs/PLAN.md`); en ese equipo se usa el portátil.
 - **Pendiente para la definitiva (de esa auditoría):** contador de intentos del PIN persistente (5), cierre
   ordenado al actualizar en vez de `os._exit` (4b), SHA-256 incorrecto que se instala si se sigue (9) y sumas del
   resto de extras, restos al desinstalar (11), ImageMagick vs `convert.exe` de Windows y `--version` de binarios de

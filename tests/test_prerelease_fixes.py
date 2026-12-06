@@ -80,3 +80,29 @@ def test_instalador_gemma_no_es_padre_de_los_extras():
     assert "GetSHA256OfFile(" in iss and "GetSHA256(" not in iss
     assert "''' + Src + '''" in iss                     # la ruta del .zip se concatena de verdad
     assert "SuppressibleMsgBox('¿Quieres conservar" in iss   # desinstalación silenciosa: conserva los datos
+
+
+def test_una_sola_g3_a_la_vez(tmp_path):
+    # Dos G3 a la vez chocaban en la base de datos («database is locked») y la segunda se caía con un error técnico.
+    import subprocess
+    from g3g3ai import desktop
+    code = ("import sys, pathlib; from g3g3ai import desktop; "
+            "print(desktop._claim_instance(pathlib.Path(sys.argv[1])))")
+    assert desktop._claim_instance(tmp_path) is True
+    out = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parents[1]).stdout.strip()
+    assert out == "False"                                   # la segunda se entera de que ya hay una
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(desktop._INSTANCE))
+    else:
+        desktop._INSTANCE.close()
+    desktop._INSTANCE = None
+    out = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parents[1]).stdout.strip()
+    assert out == "True"                                    # cerrada la primera, la siguiente arranca
+
+
+def test_base_de_datos_espera_si_esta_ocupada():
+    src = (Path(__file__).resolve().parents[1] / "g3g3ai" / "db.py").read_text(encoding="utf-8")
+    assert "check_same_thread=False, timeout=30" in src
