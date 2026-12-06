@@ -92,7 +92,7 @@ const TOOL_UI = {
   delegate: ["users", "Ayudante", "Ayudante trabajando", "task"], delegate_edit: ["users", "Ayudante (copia aislada)", "Ayudante trabajando", "task"],
   apply_patch: ["check", "Aplicó la propuesta", "Aplicando la propuesta", "id"], github: ["git", "GitHub", "GitHub", "action"],
   request_folder_access: ["lock", "Pidió acceso a", "Pidiendo acceso a", "path"], app_settings: ["gear", "Ajustes", "Ajustes", "action"], team_delegate: ["users", "Delegó en", "Delegando en", "member"], diagnose: ["check", "Comprobó G3", "Comprobando G3", null], steam_games: ["cube", "Juegos de Steam", "Juegos de Steam", "query"],
-  game_diagnostics: ["cube", "Diagnosticó", "Diagnosticando", "game"], generate_image: ["image", "Generó una imagen", "Generando una imagen", null],
+  game_diagnostics: ["cube", "Diagnosticó", "Diagnosticando", "game"], generate_image: ["image", "Generó una imagen", "Generando una imagen", null], generate_music: ["mic", "Generó música", "Generando música", "prompt"], generate_video: ["play", "Generó un vídeo", "Generando un vídeo", "prompt"],
   ask_local_model: ["cpu", "Consultó el modelo local", "Consultando el modelo local", null],
   browser: ["globe", "Navegador", "Navegador", null],
 };
@@ -103,7 +103,8 @@ async function refreshStatus() {
     S.status = await api("/api/status");
     const l = S.status.llama, pill = $("#status-pill");
     pill.className = "pill " + l.state;
-    pill.textContent = { ready: "● " + l.model, loading: "◌ cargando…", error: "error", stopped: "○ sin modelo local" }[l.state];
+    const prog = l.state === "loading" && l.progress?.pct ? ` ${l.progress.pct} %` : "";
+    pill.textContent = { ready: "● " + l.model, loading: `◌ cargando…${prog}`, error: "✕ error", stopped: "○ sin modelo local" }[l.state];
     pill.title = l.error || l.model_path || "";
     if (S.view === "models") renderLlamaStatus();
     updateModelBtn();
@@ -170,13 +171,31 @@ async function loadProviders() {
   await loadModelPrefs();
   const prev = store.get("model", "local::local");
   updateAutoTitle();
-  const lm = S.status?.llama?.model;
   const local = await localModelInfo();
-  const localLabel = lm ? `${lm}` : local.ok ? "Modelo local (cárgalo en Modelos)" : `Modelo local — ${local.reason}`;
-  MS.catalog = [{ value: "local::local", label: localLabel, group: "Local (llama.cpp)", pid: "local",
-    disabled: !local.ok, note: local.ok ? "" : local.reason }];
+  // «En este equipo»: TODOS los GGUF descargados, con tamaño, si cabe en memoria y tok/s medidos (lote 20).
+  const entries = [];
+  let files = [];
+  try { files = await api("/api/models/local"); } catch { /* sin lista: sólo la entrada genérica */ }
+  const chat = files.filter((m) => !m.mmproj && !m.partial && !isNonChatModel(m.name) && !isImageModel(m.name) && !isEmbeddingModel(m.name));
+  for (const f of chat) {
+    entries.push({ value: `local::${f.path}`, path: f.path, label: f.label || f.name.replace(/\.gguf$/i, ""),
+      group: "En este equipo", pid: "local", size: f.size, fit: f.fit || "", fitDetail: f.fit_detail || "",
+      tps: f.tps || null, loaded: !!f.loaded, disabled: !local.ok, note: local.ok ? "" : local.reason });
+  }
+  // El modelo cargado fuera de la carpeta de modelos (o sin lista) no se pierde: entrada genérica.
+  const lm = S.status?.llama?.model;
+  const known = chat.some((f) => f.name === lm) || lm && entries.some((e) => e.label === lm.replace(/\.gguf$/i, ""));
+  if (!chat.length || (lm && !known)) {
+    const localLabel = lm ? `${lm}` : local.ok ? "Modelo local (cárgalo en Modelos)" : `Modelo local — ${local.reason}`;
+    entries.unshift({ value: "local::local", label: localLabel, group: "En este equipo", pid: "local",
+      disabled: !local.ok, note: local.ok ? "" : local.reason });
+  }
+  MS.catalog = entries;
   const empty = [];
-  for (const p of S.providers.filter((p) => !["local", "auto"].includes(p.id) && p.enabled)) {
+  // «Solo modelos locales»: el selector no ofrece proveedores de la nube (el servidor además los rechaza).
+  if (!S.settings) { try { S.settings = await api("/api/settings"); } catch { /* sin ajustes: se muestran todos */ } }
+  const localOnly = !!S.settings?.local_only;
+  for (const p of S.providers.filter((p) => !["local", "auto"].includes(p.id) && p.enabled && !localOnly)) {
     let models = S.models[p.id];
     if (!models) {
       try { models = S.models[p.id] = await api(`/api/providers/${p.id}/models`); }
@@ -191,6 +210,16 @@ async function loadProviders() {
   renderModelSelect(prev, empty);
   renderTaskModelSelect();
 }
+// Insignia de los modelos locales en el selector: cargado · si cabe · velocidad medida (lote 20).
+function localNote(m) {
+  if (m.pid !== "local") return "";
+  const bits = [];
+  if (m.loaded) bits.push("Cargado");
+  if (m.fit) bits.push(m.fit);
+  if (m.tps) bits.push(`${Math.round(m.tps)} tok/s`);
+  return bits.join(" · ");
+}
+const fmtGB = (b) => b ? `${(b / 1024 ** 3).toFixed(1).replace(".", ",")} GB` : "";
 function renderModelSelect(prev, empty = []) {
   const sel = $("#model-select");
   prev = prev || sel.value || store.get("model", "local::local");
@@ -232,8 +261,11 @@ function renderTaskModelSelect() {
 // --- Selector de modelos con buscador ---------------------------------------------------------
 const shortModel = (m) => {
   if (!m) return "Elige un modelo";
-  if (m.pid === "local") return m.note ? `Modelo local · ${m.note}`
-    : S.status?.llama?.model ? S.status.llama.model.replace(/\.gguf$/i, "") : "Modelo local";
+  if (m.pid === "local") {
+    if (m.value && m.value !== "local::local" && m.label) return m.label;   // cada GGUF con su nombre
+    return m.note ? `Modelo local · ${m.note}`
+      : S.status?.llama?.model ? S.status.llama.model.replace(/\.gguf$/i, "") : "Modelo local";
+  }
   return m.label.split("/").pop();
 };
 function updateModelBtn() {
@@ -256,6 +288,18 @@ function pickModel(value) {
   const rec = [value, ...store.get("recent_models", []).filter((x) => x !== value)].slice(0, 5);
   store.set("recent_models", rec);
   updateModelBtn(); closeModelPicker();
+  // Precarga (lote 20): en una conversación vacía, empezar a cargar el modelo nada más elegirlo,
+  // sin esperar al primer mensaje. Si ya está cargándose o cargado, no se toca nada.
+  if (item?.pid === "local" && item.path && !S.streaming) {
+    const st = S.status?.llama;
+    const busy = st?.state === "loading" ||
+      (st?.slots || []).some((x) => x.model === item.path.split(/[\\/]/).pop() && x.state !== "stopped");
+    if ((!S.convId || !S.conv?.messages?.length) && !busy) {
+      api("/api/llama/load", { method: "POST", body: { path: item.path } })
+        .then(() => { refreshStatus(); toast(`Cargando ${shortModel(item)}… puedes escribir ya el mensaje`); })
+        .catch((e) => toast(e.message || "No se pudo empezar a cargar el modelo"));
+    }
+  }
   if (retry && !S.streaming) setTimeout(() => send("", [], true), 0);   // desde la tarjeta de error: reintentar con el nuevo
 }
 function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("pointerup", pickerOutside, true); S.retryAfterModel = false; }
@@ -273,10 +317,12 @@ function openModelPicker() {
   let rows = [], hi = 0;
   const row = (m) => {
     const fav = MS.favs.includes(m.value);
+    const note = localNote(m);
     const el = h("div", { class: "mp-row" + (m.value === cur ? " cur" : ""), role: "option", onclick: () => pickModel(m.value),
       onmouseenter: () => showModelInfo(m, el, pop), onpointerdown: () => showModelInfo(m, el, pop) },
       h("span", { class: "mp-ico" }, ico(m.pid === "local" ? "cpu" : "globe")),
-      h("span", { class: "mp-name" }, h("b", {}, shortModel(m)), h("small", {}, m.group)),
+      h("span", { class: "mp-name" }, h("b", {}, shortModel(m)),
+        h("small", {}, note ? `${m.group} · ${note}${m.size ? " · " + fmtGB(m.size) : ""}` : m.group)),
       m.value === cur ? h("span", { class: "mp-check" }, ico("check")) : null,
       h("button", { class: "mp-star" + (fav ? " on" : ""), title: fav ? "Quitar de favoritos" : "Añadir a favoritos", onclick: async (e) => {
         e.stopPropagation();
@@ -668,6 +714,12 @@ function modelInfoCard(m) {
   if (m.pid === "local") {
     card.append(h("p", {}, "Se ejecuta en tu ordenador con llama.cpp: gratis, sin Internet y privado (nada sale del ordenador)."),
       h("p", { class: "muted small" }, "Más lento y menos capaz que los grandes modelos por API; ideal para lo privado o sin conexión. Se cambia en «Modelos»."));
+    const facts = [];
+    if (m.size) facts.push(["Tamaño", fmtGB(m.size)]);
+    if (m.fit) facts.push(["Memoria", m.fit + (m.fitDetail ? ` — ${m.fitDetail}` : "")]);
+    if (m.tps) facts.push(["Velocidad medida", `${Math.round(m.tps)} tok/s`]);
+    if (m.loaded) facts.push(["Estado", "Cargado ahora"]);
+    if (facts.length) card.append(h("dl", { class: "mp-facts" }, ...facts.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
     return card;
   }
   if (i.desc) card.append(h("p", {}, i.desc));

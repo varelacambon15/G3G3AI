@@ -14,6 +14,90 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-06 (noche) — Prerelease 0.47.0 (`v0.47.0-pre`) (director: Claude Opus 5.5)
+
+Decisión del usuario: sacar cuanto antes un prerelease funcional con lo ya hecho (lotes 9-21, 20A y resto del 20);
+la versión definitiva (20b, 22, 23, 25, 24 y auditoría completa) sigue después con el método normal.
+
+- Versión 0.47.0. Las etiquetas con guion (`v0.47.0-pre`) se publican como **versión preliminar** (`prerelease`,
+  sin `make_latest`): las copias instaladas no se actualizan solas a ella (el actualizador usa `releases/latest`).
+- **Gemma 4 E2B**: componente opcional SIN marcar en el instalador (sólo se descarga si se marca) y fuera del zip
+  portátil (GitHub no admite archivos de más de 2 GB: Gemma pesa 3,1 GB + 1 GB de visión).
+- Auditoría de seguridad de solo lectura con GLM 5.4 (informe completo en el scratchpad del director; 15 hallazgos).
+  Arreglados para el prerelease:
+  1. `run_app` pasa sus `args` por `sandbox.assess()` (misma lista de bloqueos que `run_command`), revisa el
+     `script` de Blender con `hard_refs` y deja de admitir `unsandboxed`.
+  2. Actualizador en Windows: el `.cmd` es ASCII y las rutas van por variables de entorno (cmd.exe no lee UTF-8:
+     fallaba con carpetas de usuario con acentos); sin `DETACHED_PROCESS`; el portátil reabre G3 aunque falle la copia.
+  3. Diagnóstico: oculta los secretos de `mcp_servers` (`*_TOKEN=`, `*_KEY=`…) y `usuario:contraseña@` en URLs.
+  4a. Instalador: cierra también el `G3G3AI.exe` antiguo y mata el árbol de procesos (sin `llama-server`
+      huérfano); la desinstalación cierra G3 antes de borrar.
+  6/7. Al bloquearse con datos en memoria, la interfaz se recarga (nada queda detrás de la capa); una pestaña en
+      segundo plano ya no bloquea la app.
+  8. Portátil sin modelo incluido: `models_dir` por defecto en `datos\modelos`.
+  10. Piper, embeddings, Tesseract, Pandoc y Kokoro sin marcar en el instalador y fuera del portátil («aún no lo usa
+      G3»): eran ~785 MB de descargas sin efecto.
+  Tests: `tests/test_prerelease_fixes.py` y prueba del actualizador adaptada.
+- **Pendiente para la definitiva (de esa auditoría):** contador de intentos del PIN persistente (5), cierre
+  ordenado al actualizar en vez de `os._exit` (4b), SHA-256 incorrecto que se instala si se sigue (9) y sumas del
+  resto de extras, restos al desinstalar (11), ImageMagick vs `convert.exe` de Windows y `--version` de binarios de
+  carpetas de usuario (12), `digest` obligatorio en el actualizador (13), actualización Linux con `rm -rf` (14),
+  `--reset-lock` en `G3.exe` (15). Del lote 20: temperatura por modelo limitada por `agent_temperature` con
+  herramientas; `local_only` no está en `selfconfig`.
+
+## 2026-12-06 · Claude (Sonnet 5.5) · Lote 20c: ajustes por modelo, velocidad, borrador y «solo local»
+
+- **Ajustes por modelo** (`local_model_settings[nombre.gguf]` = temperatura, contexto, capas en la gráfica, instrucciones, borrador):
+  `GET/PUT /api/models/local/settings?name=`. `LlamaManager.load` los usa si el llamador no fija `ctx`/`gpu_layers`; en el chat local la
+  temperatura del modelo se combina con la del agente (mínimo de ambas, como antes) y las instrucciones se AÑADEN al prompt de sistema.
+- **Velocidad medida**: `POST /api/models/local/speed {name}` (carga si hace falta, `quick_bench(64)`, guarda tok/s, fecha y motor en
+  `local_speed_tests`). El listado `/api/models/local` trae también `speed`, `settings` y `family`.
+- **Borrador especulativo**: `GET/POST/DELETE /api/models/local/draft`. Las opciones (`--model-draft`/`-md`, `--draft-max`,
+  `--gpu-layers-draft`/`-ngld`) se leen del `--help` real del motor (`llama.draft_flags`) y sólo se usan las que existen. El POST mide sin y con
+  borrador y SÓLO guarda si mejora >= 10 %. El tamaño del borrador cuenta en el contexto automático y en `fits_together`.
+- **Solo modelos locales** (`local_only`, sincronizable): `provider_for` rechaza la nube con «Modo solo local activo» (chat, equipo, comparar),
+  `provider_available` la da por no disponible (Auto, perfiles) y las tareas programadas no se ejecutan. El selector oculta la nube.
+- **Respaldo sin conexión**: un `ConnectError/ConnectTimeout` de la nube añade `offline_fallback: {model}` al evento de error y el chat
+  muestra «Responder con <modelo>» (reenvía con ese modelo local sólo para ese envío).
+- Interfaz: tres botones en cada ficha de modelo (Ajustes de este modelo, Medir velocidad, Acelerar con modelo borrador) en `local-models.js`.
+- Pruebas: `tests/test_lote20c.py` (10) + `test_lote20.py` + `test_lote15.py` en verde. NO se ha lanzado la suite completa.
+- **Pendiente (fuera de alcance)**: búsqueda semántica con embeddings (punto 9) y cargar la visión bajo demanda. Contexto y capas del modelo
+  se aplican en la siguiente carga (no recargan solos); la temperatura sólo se aplica en el chat principal (no en comparar).
+
+
+## 2026-12-06 (noche) — Lote 21 Parte A: música y vídeo + integración 21B (director: Claude Opus 5.5, hecho a mano)
+
+**Integrado:** lote 21B (programas del PC, `run_app`, Blender; worker GLM 5.3 Flash) revisado y fusionado
+(conflicto sólo en este archivo; se conservaron ambas entradas).
+
+**Parte A (escrita por el director, a petición del usuario):**
+- `g3g3ai/media.py` (nuevo): trabajos largos enviar → consultar → descargar, con progreso, cancelación
+  (`threading.Event`, también cancela en el proveedor) y tiempo máximo (`media_timeout_min`, 15 min).
+  - **Replicate** (comprobado en replicate.com/docs/reference/http): `POST /v1/models/{dueño}/{nombre}/predictions`
+    o `POST /v1/predictions` con `version` si el modelo lleva `:versión`; `Authorization: Bearer`; cancelar con
+    `POST …/cancel`; los archivos de `replicate.delivery` se descargan con la misma cabecera.
+  - **fal.ai** (comprobado en fal.ai/docs/model-apis/model-endpoints/queue): `POST https://queue.fal.run/<modelo>`,
+    `Authorization: Key …`, se usan `status_url`/`response_url`/`cancel_url` devueltos (cancelar = `PUT`).
+  - El formato de salida depende del modelo: `find_url` busca la primera URL (prefiere la extensión esperada).
+  - **Música local**: comando del usuario (`music_command`) con `{prompt}` `{output}` `{duration}`, sin shell.
+  - Vídeo local = montaje con FFmpeg vía `run_app` (no hay generación local con IA).
+  - **No añadidos** por no comprobar su API: ElevenLabs música, OpenAI/Google vídeo (Sora/Veo). Pendiente.
+- Ajustes nuevos (`config.py`): `music_*`, `video_*`, `video_confirm`, `media_timeout_min`, `replicate_api_key`,
+  `fal_api_key` (estas dos en `SECRET_KEYS`: enmascaradas y fuera del diagnóstico, que ahora usa `SECRET_KEYS`).
+  Proveedor/modelo/parámetros/claves en `SYNC_KEYS`; carpetas y comando local NO (son de cada equipo).
+- Herramientas `generate_music` / `generate_video` (`tools.py`): sólo si hay proveedor configurado y fuera de Plan;
+  progreso en vivo por el mismo canal que `run_app`; `generate_video` pide confirmación (aviso fuerte) si
+  `video_confirm` y no hay «Control total». El resultado va por el canal de imágenes y el chat pinta
+  `<audio>`/`<video>` según la extensión (`mediaPlayer` en `core.js`, con tarjeta de archivo).
+- Interfaz: Ajustes → Multimedia reúne Imágenes, Música, Vídeo y Voz (mismas claves; sólo cambia la pestaña) y una
+  tarjeta «Probar música y vídeo» (`/api/media/status`, `/api/media/generate`). Menú + → «Generar música» /
+  «Generar un vídeo» (sólo con proveedor; si no, «configurar en Multimedia»).
+- Tests: `tests/test_lote21a.py` (10, proveedores falsos con `httpx.MockTransport`).
+
+**Pendiente:** prueba real con una clave de Replicate o fal.ai (no hay en este equipo); si `music_dir`/`video_dir`
+apuntan fuera de las carpetas visibles, el reproductor no podrá servir el archivo (por defecto van dentro de la
+carpeta de imágenes, que sí se ve).
+
 ## 2026-12-06 (tarde-noche) — Integración 16, 17, 17b, 18 y 19 + commit de seguridad (director: Claude Opus 5.5)
 
 - **Integrados** (detalle en sus entradas): 16 datos/ajustes, 17 reorganización de la interfaz, 17b marca «G3» +
@@ -35,8 +119,61 @@ el hilo sin leer la transcripción.
   auditoría completa del director y corrección directa. Las versiones fijadas del instalador deberían regenerarse en
   la compilación (anotado para el 24). SHA-256 de los extras salvo Gemma: sin rellenar.
 - **Verificación:** suites por lote en verde (último completo del 18: 386 passed, 6 skipped).
+## 2026-12-06 · OpenCode (coder) — Lote 21, Parte B: Programas del PC (Blender y compañía)
+
+**Objetivo:** que la IA use programas instalados en el equipo (Blender, FFmpeg, ImageMagick, Inkscape,
+GIMP, LibreOffice, Krita, Audacity, Godot) en modo sin ventana con una herramienta nueva `run_app`,
+con detección, vista del resultado y ayudas específicas para Blender. La Parte A (música, vídeo, voz)
+se hará en otra tanda: la pestaña «Multimedia» de Ajustes se crea SOLO con el bloque «Programas del PC».
+
+**Hecho:**
+
+- **`g3g3ai/pcapps.py` (nuevo):** detección de programas aunque no estén en el PATH: busca en PATH,
+  registro de Windows (App Paths y Uninstall, HKLM/HKCU 64/32 bits), Program Files (2 niveles),
+  `steamapps/common` (Steam) y rutas típicas de Linux/macOS. Guarda ruta y versión. Caché de 10 min
+  (`find`/`cached`/`detected`, refresco en segundo plano para no relanzar la detección en cada mensaje)
+  y rutas a mano del usuario en `pc_apps_paths` (nueva clave en `config.py` DEFAULTS; **no** está en
+  `SYNC_KEYS`: son rutas de este equipo). `blender_script()` genera el .py para
+  `blender --background --python`: plantilla base antepuesta (limpia la escena salvo `keep_scene`,
+  unidades métricas, guarda `escena.blend` en la carpeta de trabajo, vista previa PNG baja resolución
+  con Eevee/Workbench que restaura el motor pedido; cámara y sol temporales si la escena no tiene,
+  encuadre con `to_track_quat('-Z','Y')` —las cámaras miran por -Z—) y errores de Python marcados
+  con `G3_ERROR_PYTHON`.
+- **Herramienta `run_app` en `tools.py`:** mismo permiso que `run_command` (está en `COMMAND_TOOLS`:
+  modo `ai_commands`, rutas protegidas en `args`, `sandbox.wrap` en Linux, `unsandboxed`, aprobación
+  con aviso). `app="pc_apps"` lista lo detectado. Salida en vivo, cancelación y tiempo máximo
+  (600 s por defecto) por el mismo camino que `run_command` (`tool_events`); listado de **archivos
+  producidos** (mtime ≥ inicio, 2 niveles, sin `tarea_blender.py`); salida al modelo limitada (últimas
+  150 líneas + errores). Imágenes: al chat (`ctx.generated`) y, si el modelo ve (`ctx.vision`),
+  adjuntadas como `ctx.tool_image` para que revise y corrija; sin visión devuelve nombre,
+  dimensiones (cabecera PNG/JPEG) y tamaño. Se ofrece sólo si `pcapps.detected()` (caché, no escaneo).
+  Instrucciones de Blender en `system_hint()` (vista previa tras cada cambio, exportar GLB/FBX/OBJ,
+  no usar operadores de interfaz).
+- **Interfaz:** pestaña nueva **Multimedia** en Ajustes (`data-stab="media"`, alias `multimedia`) con
+  el bloque «Programas del PC»: lista con estado/versión, campo de ruta corregible, «Volver a buscar»
+  y «Guardar rutas». Endpoints `GET/PUT /api/pcapps` (el PUT valida que la ruta exista e invalida caché).
+- **Tests (`tests/test_lote21.py`, 13):** detección con carpetas falsas, registro simulado, caché y
+  prioridad de rutas manuales; `run_app` sólo se ofrece con programas detectados y respeta permisos
+  (Plan/off, rutas protegidas, cwd fuera de modificables); tiempo agotado y cancelación matan el
+  proceso; archivos producidos con dimensiones y adjunto al modelo con visión; plantilla de Blender
+  ejecutada de verdad contra `tests/fake_blender.py` (bpy mínimo: guarda .blend, escribe PNG 64x48,
+  captura `ValueError('boom')` como `G3_ERROR_PYTHON`); endpoints `/api/pcapps`; `pc_apps_paths`
+  fuera de SYNC_KEYS.
+- **Prueba real (Blender 5.3.0 instalado en este PC):** detectado vía registro en
+  `C:\Program Files\Blender Foundation\Blender 5.3\blender.exe`; tarea de cubo con la plantilla:
+  **G3_OK en ~10–18 s** por corrida, render en
+  `C:\Users\varel\AppData\Local\Temp\opencode\l21_blender\vista_previa.png` (cubo encuadrado y con
+  luz; las primeras corridas salían grises: se corrigió el eje de la cámara temporal y se añadieron
+  luz/cámara temporales). `escena.blend` y `vista_previa.png` quedan en la carpeta de trabajo.
+- **Verificación:** `pytest -q tests` completa en verde (ver abajo); `node --check` de `settings.js`.
+- **Pendiente (Parte A, otra tanda):** bloque Música/Vídeo/Imágenes en la pestaña Multimedia,
+  `g3g3ai/media.py`, `generate_music`/`generate_video`, menú «+», reproductores en el chat. La
+  pestaña Multimedia queda creada pero sólo con «Programas del PC».
+
+---
 
 ## 2026-12-06 · OpenCode (coder) — Lote 18: comodidad de uso diario
+
 
 **Objetivo:** atajos de teclado con chuleta, búsqueda con resaltado en Ajustes, conversaciones muy largas
 fluidas (paginación) y pequeñas comodidades (borradores, arrastrar y soltar, pegar imagen).
@@ -149,6 +286,68 @@ y XML de Android válidos, `grep -ri G3G3AI` sólo con usos internos justificado
 contraste AA del acento.
 
 ---
+## 2026-12-06 · OpenCode (coder) — Lote 20 (parte 1): modelos locales de primera (puntos 1, 2, 3 y 8)
+
+**Objetivo:** selector con TODOS los GGUF descargados, modelo por conversación, dos modelos locales a la vez
+(principal + ayudante, con expulsión LRU) y precarga al elegir un modelo en una conversación vacía.
+Pendiente para la parte 2: puntos 4 (ajustes por modelo), 5 (medición de velocidad guardada), 6 (especulativa),
+7 (solo-local) y 9 (embeddings).
+
+**Hecho:**
+
+- **Punto 1 · Selector con todos los modelos.** `/api/models/local` devuelve ahora, además de los datos de
+  siempre, `label` (nombre legible, corta en la marca de cuantización), `fit` («Cabe»/«Justo»/«No cabe» con la
+  lógica de `hardware.py::auto_ctx_info`, contando la RAM que ya ocupan los modelos cargados), `fit_detail`,
+  `tps` (de `local_speed_tests`, se rellenará con el botón «Medir velocidad» de la parte 2) y `loaded`
+  («Cargado»). `models-ui.js::loadProviders` construye el grupo «En este equipo» con una entrada por GGUF de chat
+  (`local::<ruta>`); las insignias se ven en el selector y en la tarjeta de información. Al enviar con un modelo
+  no cargado, el chat muestra el avance («Cargando X… N s») como ya hacía y la píldora de estado muestra el
+  porcentaje de `progress`.
+- **Punto 2 · Modelo por conversación.** La conversación ya guardaba `provider`+`model`; ahora `model` puede ser
+  la ruta del GGUF (o solo su nombre: `resolve_local_model` lo busca en la carpeta de modelos). Al abrir un chat
+  el selector recupera su modelo (`openConversation`, que ya existía) y al enviar sin modelo explícito se usa el
+  de la conversación. Volver a un chat cuyo modelo ya está cargado en cualquier ranura lo reutiliza sin recargar
+  (`LlamaSlots.slot_of`).
+- **Punto 3 · Dos modelos a la vez.** Nueva clase `LlamaSlots` en `llama.py`: dos ranuras («main» en
+  `llama_port` y «helper» en el primer puerto libre a partir de ese) con la MISMA interfaz que `LlamaManager`
+  (delega en la ranura activa) para no cambiar a quien la usa. `LlamaManager` acepta `port` y `role`; solo
+  «main» escribe `last_model`. Cargar con `local_max_loaded=2`: si el nuevo ya está cargado se reutiliza; si hay
+  ranura libre se comprueba con `fits_together()` (misma cuenta de memoria que `hardware.py`: primero contexto,
+  después `--cache-ram`, como el lote 15) y si no caben se libera el usado hace más tiempo (LRU) avisando con
+  texto claro (`pair_notice`, que sobrevive al `touch()` de la carga). `status()` incluye `slots`, `max_loaded`,
+  `helper` y `port` por ranura. `/api/models/local` (DELETE) solo para la ranura del modelo borrado.
+  Elección de diseño: **procesos separados** — no hay binario de `llama-server` instalado en este PC para
+  comprobar un modo router (`--help`), y dos procesos en puertos distintos es lo que ya usa el proxy `/v1` y
+  evita depender de una función experimental. El ayudante solo se usa en tareas pequeñas si se activa
+  `local_helper_for_small` (desactivado por defecto): por ahora en los títulos de chat (`titling.cheapest`
+  devuelve el pseudo-proveedor `local-helper` y `provider_for` resuelve a su puerto); ventana rápida y equipo
+  quedan para la parte 2. Ajustes nuevos en Ajustes → Modelos locales: `local_max_loaded` (0 = automático: 1 con
+  menos de 16 GB de RAM, 2 con más; este PC con 8 GB → 1) y `local_helper_for_small`, con explicación sencilla.
+  Ninguna se sincroniza (dependen del equipo).
+- **Punto 8 · Precarga.** Al elegir un modelo local en el selector con la conversación vacía (o sin ella), la
+  interfaz lanza `/api/llama/load` en el acto (toasts + píldora con porcentaje) sin esperar al primer mensaje;
+  si ya se está cargando o está cargado, no se toca nada.
+- **Cierre limpio:** `unload()` para las DOS ranuras y `idle_unload` las revisa ambas; `atexit` de cada
+  `LlamaManager` se mantiene (ningún `llama-server` huérfano). Cubierto por tests.
+
+**Prueba real (PC de pruebas, 8 GB RAM, RX 580 4 GB):** con la configuración real (`C:\Users\varel\Models`):
+Qwen3.5-4B-Q4_K_M (2,6 GB), LFM3-1.7B-Q4_K_M (1,0 GB) y nemotron-asr-0.6b (0,6 GB, voz). Con la RAM libre real
+de la sesión (0,3 GB) la insignia da «No cabe» para los tres y `fits_together` dice que NO caben dos a la vez —
+coherente con el estado del equipo, no un fallo. Con el equipo despejado (~5 GB libres), Qwen3.5-4B solo cabe
+justo y con `local_max_loaded=2` los dos de chat (3,6 GB) solo entrarían con contexto pequeño y sin VRAM para
+ambos (4 GB de VRAM cubren el Qwen pero no los dos). **Pendiente real:** el motor llama.cpp NO está instalado
+en este PC (`find_llama_server` → None), así que los tok/s reales no se pudieron medir; instálalo desde
+Modelos → Motor y anótalos al validar la parte 2.
+
+**Verificación:**
+
+- `python -m pytest -q tests` (ver resultado de la suite completa más abajo; los 8 tests nuevos de
+  `tests/test_lote20.py` van en verde: insignias, modelo por conversación, dos modelos, LRU con aviso,
+  ayudante solo si se activa, precarga, cierre sin huérfanos y valor por defecto de `local_max_loaded`).
+- `node --check` de `models-ui.js` y `settings.js`.
+
+**Pendientes (parte 2):** puntos 4–7 y 9 del encargo; ayudante en ventana rápida y equipo; botón «Medir
+velocidad» y tok/s reales; prueba de carga con el motor instalado.
 
 ## 2026-12-06 · OpenCode (coder) — Lote 14: agente, equipo, tareas y navegador (correcciones de auditoría)
 

@@ -130,6 +130,9 @@
                       <button id="gallery-btn"><span class="ico" data-icon="image"></span> Galería / archivos</button>
                       <button id="camera-btn"><span class="ico" data-icon="camera"></span> Cámara</button>
                       <button id="image-btn"><span class="ico" data-icon="spark"></span> Generar una imagen</button>
+                      <button id="music-btn" class="hidden"><span class="ico" data-icon="mic"></span> Generar música</button>
+                      <button id="video-btn" class="hidden"><span class="ico" data-icon="play"></span> Generar un vídeo</button>
+                      <button id="media-setup-btn" class="hidden"><span class="ico" data-icon="gear"></span> Música y vídeo: configurar en Multimedia</button>
                       <button id="prompts-btn"><span class="ico" data-icon="doc"></span> Plantilla /</button>
                       <div class="pop-sec">Cómo trabaja</div>
                       <label class="switch-row" id="auto-label">
@@ -450,6 +453,7 @@
             <button data-stab="models">Modelos y proveedores</button>
             <button data-stab="perms">Permisos</button>
             <button data-stab="data">Datos y dispositivos</button>
+            <button data-stab="media">Multimedia</button>
             <button data-stab="advanced">Avanzado</button>
           </div>
           <div class="card" data-stab="models">
@@ -529,6 +533,17 @@
             <h2>Proveedores API</h2>
             <div id="providers-edit"></div>
             <button id="add-provider" class="ghost small">+ Añadir proveedor u otro dispositivo</button>
+          </div>
+          <div class="card no-autosave" data-stab="media">
+            <h2>Probar música y vídeo</h2>
+            <p class="muted">Genera una muestra corta con el proveedor elegido abajo (guarda antes los cambios). Los proveedores en la nube cobran cada generación.</p>
+            <div id="media-test-box" class="row"></div>
+            <div id="media-test-out"></div>
+          </div>
+          <div class="card no-autosave" data-stab="media">
+            <h2>Programas del PC</h2>
+            <p class="muted">Programas que la IA puede usar en modo sin ventana con la herramienta <code>run_app</code> (Blender, FFmpeg, ImageMagick, Inkscape, GIMP, LibreOffice, Krita, Audacity, Godot): renderizar, convertir vídeos o documentos, exportar imágenes… Se buscan en este equipo; si alguno falta o está mal, corrige o escribe su ruta y pulsa «Guardar rutas».</p>
+            <div id="pcapps-box"><p class="muted">Buscando programas…</p></div>
           </div>
           <div class="card" data-stab="all">
             <h2 id="settings-form-title">General</h2>

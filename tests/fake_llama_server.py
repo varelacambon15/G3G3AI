@@ -245,6 +245,10 @@ class H(BaseHTTPRequestHandler):
                     f"max={req.get('max_tokens')} tools={len(req.get('tools') or [])} np{sys.argv[sys.argv.index('-np') + 1] if '-np' in sys.argv else '?'}")
             self.chunk({"choices": [{"delta": {"content": info}, "finish_reason": "stop"}]})
             self.wfile.write(b"data: [DONE]\n\n"); return
+        if "ver sistema local" in str(first_user):  # devuelve el prompt de sistema recibido
+            sysmsg = next((m.get("content") for m in req.get("messages", []) if m.get("role") == "system"), "")
+            self.chunk({"choices": [{"delta": {"content": "SISTEMA: " + str(sysmsg)}, "finish_reason": "stop"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
         if "error a mitad" in str(first_user):  # el proveedor falla después de haber enviado texto
             self.chunk({"choices": [{"delta": {"content": "empiezo bien… "}}]})
             self.chunk({"error": {"message": "upstream exploded", "code": 502}})

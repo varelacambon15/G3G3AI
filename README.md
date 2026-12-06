@@ -6,7 +6,7 @@ Cliente de IA al estilo de LM Studio para tus **PC** (Windows, Linux, macOS), al
 
 ## Qué hace
 
-- 💻 **Modelos locales** con llama.cpp. Puedes buscar y descargar modelos GGUF de Hugging Face (con aviso de si caben en la RAM), cargarlos y descargarlos de memoria.
+- 💻 **Modelos locales** con llama.cpp. Puedes buscar y descargar modelos GGUF de Hugging Face (con aviso de si caben en la RAM), cargarlos y descargarlos de memoria. El selector muestra **todos los descargados** («En este equipo») con su tamaño, si caben en memoria y si están cargados; cada conversación recuerda su modelo y al volver a ella se carga si hace falta. Si el equipo tiene memoria de sobra, puedes tener **dos a la vez** (Ajustes → Modelos locales → «Modelos cargados a la vez»): si no caben los dos, se libera el que llevase más tiempo sin usarse avisando antes. Al elegir uno en una conversación vacía empieza a cargarse al momento (precarga). En cada modelo descargado puedes abrir **«Ajustes de este modelo»** (temperatura, contexto, capas en la gráfica e instrucciones propias), **«Medir velocidad»** (el selector muestra los tok/s) y **«Acelerar con modelo borrador»** (prueba un modelo pequeño de la misma familia y sólo lo activa si de verdad escribe un 10 % más rápido). Con **«Solo modelos locales»** (Ajustes → Modelos y proveedores) no se usa ningún proveedor de la nube; si falla la conexión con uno, el chat ofrece «Responder con» un modelo local.
 - ☁ **Modelos por API**: DeepSeek, Anthropic (Claude), OpenAI, Gemini, Groq, OpenRouter, y cualquier servidor compatible con OpenAI (por ejemplo Ollama o LM Studio).
 - 🎯 **Tú eliges el modelo**: en el selector del chat escoges un modelo local o uno de API para cada conversación.
 - 👤 **Perfiles de uso**: junto al modelo eliges un perfil (Correo, Programador, Investigador, Privado o los tuyos) que aplica modelo, instrucciones, temperatura, modo agente y acceso a web/correo. También puedes escribir `@nombre` al principio de un mensaje; la conversación recuerda su perfil.
@@ -18,6 +18,8 @@ Cliente de IA al estilo de LM Studio para tus **PC** (Windows, Linux, macOS), al
 - 📷 **Fotos y documentos**: adjunta fotos (o hazlas con la cámara del móvil), PDF, Word, Excel, PowerPoint u OpenDocument, y pregunta sobre ellos. Si el modelo elegido no ve imágenes (como DeepSeek), otro modelo con visión las describe automáticamente.
 - 🗜 **Conversaciones largas**: cuando no caben en el contexto, lo antiguo se resume solo, y en las tareas largas del agente se recortan las salidas viejas de las herramientas.
 - 🎨 **Generación de imágenes**: por API (OpenAI, Gemini, OpenRouter…) o en local con stable-diffusion.cpp. Escribe `/imagen descripción` o pídeselo a la IA.
+- 🎵 **Música y vídeo**: con Replicate o fal.ai (tu clave) la IA genera música y vídeos cortos; se reproducen en el chat. Música también con un comando local.
+- 🧊 **Programas del PC**: la IA usa Blender, FFmpeg, ImageMagick, LibreOffice, Inkscape… en modo sin ventana (`run_app`) para renderizar, convertir y exportar; los resultados se ven en el chat.
 - 🧠 **Memoria entre conversaciones**: recuerda datos duraderos sobre ti (preferencias, proyectos…). Cada recuerdo nuevo se ve en el chat y puedes editarlos o borrarlos en Ajustes → Memoria.
 - 🔄 **Sincronización entre equipos**: con una clave común se sincronizan conversaciones, memoria y APIs. Además, cada equipo puede usar el modelo local del otro (Ajustes → Añadir proveedor → «Otro equipo con G3»).
 - ✦ **Interfaz cuidada**: barra lateral ordenada en secciones (Chats, Proyectos, Code, Biblioteca y Automatizar) y un único Configuración con pestañas (Modelos, Conectores, Ajustes y «Comprobar todo»); compositor con todo lo añadido dentro del menú «+», chips de estado sólo cuando algo sale de su valor normal, vista previa de HTML/SVG en un panel lateral y modo claro y oscuro.
@@ -45,7 +47,7 @@ Para actualizar: `cd ~/G3 && git pull && ./install.sh`
 ### PC con Windows — instalador «G3» (recomendado)
 
 1. Descarga **`G3-Setup-<versión>.exe`** de la sección **Releases** del repositorio (o `G3-windows-portable.zip` como alternativa sin instalación).
-2. Ejecuta el instalador: se instala **solo para tu usuario** (en `%LOCALAPPDATA%\Programs\G3`, sin pedir administrador) con acceso en el menú Inicio y, si quieres, en el escritorio. Puedes marcar «Iniciar G3 con Windows» y los componentes opcionales (motor local, voz, imágenes…), que se descargan de sus fuentes oficiales; el modelo **Gemma 4 E2B** viene marcado para probar desde el primer minuto, y G3 lo carga solo al abrirse la primera vez.
+2. Ejecuta el instalador: se instala **solo para tu usuario** (en `%LOCALAPPDATA%\Programs\G3`, sin pedir administrador) con acceso en el menú Inicio y, si quieres, en el escritorio. Puedes marcar «Iniciar G3 con Windows» y los componentes opcionales (motor local, voz, imágenes…), que se descargan de sus fuentes oficiales; el modelo **Gemma 4 E2B** es opcional (unos 4 GB, sin marcar): si lo marcas se descarga y G3 lo carga al abrirse la primera vez; si no, G3 te recomienda modelos según tu equipo.
 3. La primera vez, Windows SmartScreen puede avisar porque el instalador no está firmado: pulsa *Más información → Ejecutar de todas formas*. Si el firewall pregunta, permite el acceso en **redes privadas** para poder conectar desde el móvil.
 4. Si tenías `G3G3AI.exe`, la versión nueva usa **los mismos datos y ajustes** y el instalador retira los restos de la antigua (acceso directo e inicio automático). Para actualizar, instala la versión nueva encima; también puedes dejar que la propia G3 lo haga (Ajustes → «Actualizar»).
 
@@ -53,7 +55,7 @@ Desinstalar: «Aplicaciones instaladas» de Windows → **G3** → Desinstalar (
 
 ### PC con Windows — zip portátil
 
-Descarga **`G3-windows-portable.zip`** de Releases, descomprímelo donde quieras y abre `G3.exe`. Lleva dentro todos los extras y Gemma 4 E2B. Si junto al `G3.exe` hay un archivo `portable.txt`, todo (datos, ajustes y modelos) se guarda en `datos\` al lado: nada en AppData, ideal para llevarlo en un disco.
+Descarga **`G3-windows-portable.zip`** de Releases, descomprímelo donde quieras y abre `G3.exe`. Lleva dentro todos los extras; los modelos se descargan desde la app (G3 te recomienda uno según tu equipo). Si junto al `G3.exe` hay un archivo `portable.txt`, todo (datos, ajustes y modelos) se guarda en `datos\` al lado: nada en AppData, ideal para llevarlo en un disco.
 
 Para dejarlo encendido sin ventana (y usarlo solo desde el móvil): `G3.exe --headless`. Para apagarlo: Ajustes → Apagar servidor.
 
@@ -176,6 +178,22 @@ Para ver qué recibe exactamente el modelo, arranca G3 con la variable de entorn
 - **Uso:** escribe `/imagen un gato astronauta` (o pulsa 🎨), o pide en el chat «dibújame…» y la IA usará la herramienta `generate_image`. Las imágenes aparecen en el chat y se guardan en `~/G3G3AI-imagenes`.
 - **Por API** (Ajustes → 🎨 Imágenes): elige el proveedor y el modelo. Por ejemplo, OpenAI con `gpt-image-1`, Gemini con `imagen-3.0-generate-002` u OpenRouter con `google/gemini-2.5-flash-image`.
 - **En local** (Modelos → 🎨 Generación de imágenes): instala stable-diffusion.cpp (en Windows con un botón; en Linux con `./install.sh --with-sd`), descarga un modelo de imagen GGUF (por ejemplo, SD Turbo) y pulsa 🎨 en él. En el otro equipo, cuenta con bastante espera por imagen y calidad modesta. En un PC con tarjeta gráfica va mucho mejor.
+
+### Música y vídeo
+
+En **Ajustes → Multimedia** están juntos Imágenes, Música, Vídeo y Voz (las claves de ajustes no cambian).
+- **Proveedores:** Replicate (`propietario/nombre`, p. ej. `meta/musicgen`) y fal.ai (el nombre de su web, p. ej. `fal-ai/stable-audio`), cada uno con su clave. Música también **local**: un comando tuyo con `{prompt}`, `{output}` y `{duration}` (se ejecuta sin consola, cada parte como argumento).
+- **Uso:** pídeselo a la IA («hazme una música tranquila de piano») o usa **+ → Generar música / Generar un vídeo**. El resultado aparece con reproductor y se guarda en la carpeta de imágenes (`musica\`, `videos\`) o en la que elijas.
+- **Coste:** generar vídeo suele costar dinero; G3 pide confirmación antes (salvo con «Control total», o si lo desactivas). El botón **Probar** de Multimedia genera una muestra corta.
+- El montaje de vídeo local (imágenes + audio → vídeo) lo hace la IA con FFmpeg desde «Programas del PC».
+
+### Programas del PC (Blender, FFmpeg, LibreOffice…)
+
+En el modo 🛠 Agente, la IA puede usar programas instalados en tu equipo **sin abrir ventanas** con la herramienta `run_app`: renderizar en Blender en segundo plano, convertir vídeos con FFmpeg, pasar documentos con LibreOffice (`--headless --convert-to`), exportar SVG con Inkscape…
+
+- **Detección:** G3 busca los programas en el PATH, el registro de Windows, Archivos de programa, Steam y las rutas típicas de Linux/macOS, y guarda su ruta y versión. La lista está en **Ajustes → Multimedia → Programas del PC**, con «Volver a buscar» y campos para corregir o añadir una ruta a mano (esos ajustes son de este equipo y no viajan con la sincronización).
+- **Blender:** pásale el código Python a `run_app` y la herramienta añade una plantilla base: limpia la escena (salvo que pidas lo contrario), fija unidades métricas, guarda `escena.blend` en la carpeta de trabajo y genera una vista previa PNG rápida (Eevee/Workbench) que la IA recibe como imagen para revisar y corregir su trabajo. Los errores de Python se devuelven claros.
+- **Permisos y seguridad:** `run_app` pide permiso como los comandos (`Ajustes → Permisos → Agente: ejecutar comandos`); las rutas protegidas se avisan siempre, hay tiempo máximo (10 min por defecto, ampliable para renders largos), botón de cancelar y lista de archivos producidos (imágenes y vídeos se muestran en el chat).
 
 ### Sincronizar tus equipos
 

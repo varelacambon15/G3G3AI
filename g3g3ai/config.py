@@ -113,6 +113,18 @@ DEFAULTS: dict = {
     "llama_idle_unload": 0,  # minutos sin usar antes de liberar el modelo (0 = nunca)
     "autoload_last_model": True,
     "last_model": "",
+    # Cuántos modelos locales pueden estar cargados a la vez (1 o 2). 0 = automático: 1 si el equipo
+    # tiene menos de 16 GB de RAM y 2 si tiene más. Es de este equipo: no se sincroniza.
+    "local_max_loaded": 0,
+    # Usar el segundo modelo cargado («ayudante») en tareas pequeñas: títulos, ventana rápida, equipo.
+    # Desactivado por defecto: nunca de madrugada ni por sorpresa. No se sincroniza (depende del equipo).
+    "local_helper_for_small": False,
+    # Ajustes y mediciones por archivo de modelo (temperatura, contexto, tok/s medidos…). No se sincroniza:
+    # los archivos y las mediciones son de este equipo. (Los ajustes por modelo se completan en el lote 20b.)
+    "local_model_settings": {},
+    "local_speed_tests": {},
+    # Solo modelos locales: oculta y bloquea los proveedores de la nube (sí se sincroniza).
+    "local_only": False,
     # Hugging Face (opcional, para modelos restringidos)
     "hf_token": "",
     # Archivos: carpetas a las que la interfaz y la IA pueden acceder.
@@ -139,6 +151,20 @@ DEFAULTS: dict = {
     "image_mode": "auto",       # auto | images (/images/generations) | chat (OpenRouter)
     "image_size": "1024x1024",
     "image_dir": "",            # vacío = ~/G3G3AI-imagenes
+    # Música y vídeo (ver media.py): proveedor «replicate» | «fal» | «local» (sólo música) | "" (desactivado)
+    "music_provider": "",
+    "music_model": "",          # p. ej. meta/musicgen (Replicate) o fal-ai/stable-audio (fal.ai)
+    "music_input": "",          # parámetros extra en JSON que se añaden a la petición (opcional)
+    "music_dir": "",            # vacío = <carpeta de imágenes>/musica
+    "music_command": "",        # música local: comando con {prompt} {output} {duration} (sin shell)
+    "video_provider": "",
+    "video_model": "",          # p. ej. minimax/video-01 (Replicate) o fal-ai/… (fal.ai)
+    "video_input": "",
+    "video_dir": "",            # vacío = <carpeta de imágenes>/videos
+    "video_confirm": True,      # pedir confirmación antes de generar vídeo (suele ser caro), salvo «Control total»
+    "media_timeout_min": 15,    # tiempo máximo de un trabajo de música/vídeo
+    "replicate_api_key": "",
+    "fal_api_key": "",
     "sd_path": "",              # ejecutable de stable-diffusion.cpp (vacío = autodetectar)
     "sd_model": "",             # modelo local de imagen (.gguf / .safetensors)
     "sd_steps": 4,              # 1-4 para modelos «turbo»; 20+ para modelos normales
@@ -154,6 +180,9 @@ DEFAULTS: dict = {
     # Juegos de Steam: la IA puede leer y (siempre pidiendo permiso) modificar carpetas de juegos y prefijos de Proton
     "ai_game_write": True,
     "steam_dir": "",            # vacío = autodetectar
+    # Programas del PC (Blender, FFmpeg, LibreOffice…): rutas que corrige/añade el usuario a mano en
+    # Ajustes → Multimedia. Son de ESTE equipo: no viajan con la sincronización de ajustes.
+    "pc_apps_paths": {},        # {programa: ruta del ejecutable}; vacío = lo detectado automáticamente
     # Sincronización entre equipos
     "device_id": "",
     "sync_key": "",             # clave común en todos los equipos que se sincronizan
@@ -291,9 +320,12 @@ if _GGUF_INCLUIDO:
     DEFAULTS["models_dir"] = str(_GGUF_INCLUIDO.parent)
     DEFAULTS["last_model"] = str(_GGUF_INCLUIDO)
     DEFAULTS["autoload_last_model"] = True
+elif _PORTATIL:                     # portátil sin modelo incluido: lo que descargue también va a datos\
+    DEFAULTS["models_dir"] = str(DATA_DIR / "modelos")
 
 SECRET_KEYS = {"token", "hf_token", "web_api_key", "sync_key", "github_token", "cloud_password",
-               "lock_pin_hash", "lock_pin_salt", "lock_webauthn"}
+               "lock_pin_hash", "lock_pin_salt", "lock_webauthn",
+               "replicate_api_key", "fal_api_key"}
 
 
 def parse_quick_actions(items: list | None) -> list[dict]:

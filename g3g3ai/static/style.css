@@ -229,6 +229,9 @@ input.switch:checked::after { left: 18px; }
 .msg-images img { max-width: 200px; max-height: 200px; border-radius: 14px; object-fit: cover; cursor: zoom-in; border: 1px solid var(--border); }
 .gen-images { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .gen-images img { max-width: min(100%, 440px); border-radius: 14px; border: 1px solid var(--border); }
+.gen-media { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-width: min(100%, 520px); }
+.gen-media video { width: 100%; border-radius: 14px; border: 1px solid var(--border); background: #000; }
+.gen-media audio { width: 100%; }
 .file-cards { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .file-card { display: flex; align-items: center; gap: 10px; border: 1px solid var(--border); background: var(--panel); border-radius: 12px; padding: 8px 14px 8px 10px; color: var(--text); text-decoration: none; max-width: 100%; }
 .file-card:hover { background: var(--hover); }

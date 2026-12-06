@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 DELAY = 1.5      # segundos antes de empezar: deja terminar la respuesta y no gasta una llamada si se cierra
 
@@ -86,9 +87,9 @@ def prompt(user_text: str, answer: str, existing_tags=None, language: str = "") 
 
 def cheapest(cfg, llama, chat_pid: str, chat_model: str):
     """Modelo más barato disponible para titular: (proveedor, modelo) o None."""
-    # Nunca el modelo local: llama-server tiene una sola ranura y una llamada aparte le borraría la caché de la
-    # conversación (la siguiente respuesta tendría que releerla entera). Sin modelo en la nube, el título se
-    # saca del propio mensaje (fallback_title), sin llamada.
+    # El principal local no se usa para titular (una llamada aparte le borra la caché de la conversación),
+    # pero con dos modelos cargados el segundo («ayudante») sí puede hacerlo sin molestar al chat,
+    # sólo si el usuario activó `local_helper_for_small`. Es la última opción: antes los modelos de la nube.
     fast = str(cfg.get("router_fast") or "").strip()
     if "::" in fast:
         pid, model = fast.split("::", 1)
@@ -96,6 +97,12 @@ def cheapest(cfg, llama, chat_pid: str, chat_model: str):
             return (pid, model)
     if chat_pid and chat_model and chat_pid not in ("auto", "local"):
         return (chat_pid, chat_model)
+    try:
+        helper = llama.small_slot() if hasattr(llama, "small_slot") else None
+    except Exception:  # noqa: BLE001
+        helper = None
+    if helper:
+        return ("local-helper", Path(helper.model_path or "").name or "local")
     return None
 
 

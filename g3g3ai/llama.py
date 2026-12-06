@@ -113,9 +113,77 @@ def load_timeout_seconds(model_gb: float) -> int:
     return max(300, int(max(0.0, model_gb) * 90))
 
 
+_HELP_CACHE: dict[str, str] = {}
+
+
+def llama_help_text(binary: str) -> str:
+    """Salida de `llama-server --help` (con caché); vacía si no se puede ejecutar."""
+    if binary in _HELP_CACHE:
+        return _HELP_CACHE[binary]
+    try:
+        r = subprocess.run([binary, "--help"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW, cwd=str(Path(binary).parent))
+        text = (r.stdout or b"").decode("utf-8", "replace") + "\n" + (r.stderr or b"").decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    _HELP_CACHE[binary] = text
+    return text
+
+
+def draft_flags(binary: str) -> dict:
+    """Opciones de borrador especulativo que el motor realmente tiene (según su --help).
+
+    Devuelve {"model", "max", "ngl"} con el nombre real de cada opción; vacío si no admite borrador."""
+    text = llama_help_text(binary)
+
+    def has(flag: str) -> bool:
+        return re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", text) is not None
+
+    def pick(*names: str) -> str:
+        return next((n for n in names if has(n)), "")
+
+    model = pick("--model-draft", "-md")
+    if not model:
+        return {}
+    return {"model": model, "max": pick("--draft-max", "--draft-n", "--draft"),
+            "ngl": pick("--gpu-layers-draft", "--n-gpu-layers-draft", "-ngld")}
+
+
+def find_model_file(cfg, name: str) -> str | None:
+    """Ruta de un GGUF descargado a partir de su nombre de archivo."""
+    if not name:
+        return None
+    try:
+        for p in Path(cfg["models_dir"]).rglob(Path(name).name):
+            if p.is_file():
+                return str(p)
+    except OSError:
+        pass
+    return None
+
+
+def model_settings(cfg, model_path: str) -> dict:
+    """Ajustes propios de un modelo (`local_model_settings[nombre de archivo]`)."""
+    allm = cfg.get("local_model_settings") if hasattr(cfg, "get") else None
+    if not isinstance(allm, dict):
+        return {}
+    s = allm.get(Path(model_path).name)
+    return dict(s) if isinstance(s, dict) else {}
+
+
+def draft_size(cfg, model_path: str) -> int:
+    """Bytes del modelo borrador configurado para ese modelo (0 si no hay)."""
+    p = find_model_file(cfg, str(model_settings(cfg, model_path).get("draft") or ""))
+    try:
+        return Path(p).stat().st_size if p else 0
+    except OSError:
+        return 0
+
+
 def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, gpu_layers: int,
               extra: str, mmproj: str | None, cache_reuse: bool = True, cache_ram_mib: int | None = None,
-              kv_unified: bool = False, flash_attn: str = "") -> list[str]:
+              kv_unified: bool = False, flash_attn: str = "", draft_path: str | None = None,
+              draft_opts: dict | None = None) -> list[str]:
     """Argumentos de llama-server. `extra` («Argumentos extra» del usuario) manda sobre los automáticos."""
     cmd = [
         binary, "-m", model_path,
@@ -145,12 +213,22 @@ def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, g
         cmd += ["-ub", "512"]
     if mmproj and "--mmproj" not in (extra or ""):
         cmd += ["--mmproj", mmproj]
+    # Borrador especulativo: sólo con las opciones que el motor tiene de verdad (draft_opts sale de su --help).
+    if draft_path and draft_opts and draft_opts.get("model") \
+            and not any(f in (extra or "").split() for f in ("-md", "--model-draft")):
+        cmd += [draft_opts["model"], draft_path]
+        if draft_opts.get("max"):
+            cmd += [draft_opts["max"], "16"]
+        if draft_opts.get("ngl"):
+            cmd += [draft_opts["ngl"], str(gpu_layers)]
     return cmd
 
 
 class LlamaManager:
-    def __init__(self, cfg):
+    def __init__(self, cfg, port: int | None = None, role: str = "main"):
         self.cfg = cfg
+        self.role = role  # «main»: principal (el del chat) · «helper»: segunda ranura (ayudante)
+        self.port = int(port or cfg["llama_port"])
         self.proc: subprocess.Popen | None = None
         self.model_path: str | None = None
         self.params: dict = {}
@@ -169,7 +247,7 @@ class LlamaManager:
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.cfg['llama_port']}"
+        return f"http://127.0.0.1:{self.port}"
 
     @property
     def ready(self) -> bool:
@@ -203,6 +281,7 @@ class LlamaManager:
                                              for x in ("vulkan", "metal", "rocm")) else "cpu"
         return {
             "state": self.state,
+            "port": self.port,
             "model": Path(self.model_path).name if self.model_path else None,
             "model_path": self.model_path,
             "params": self.params,
@@ -265,8 +344,17 @@ class LlamaManager:
         self.notice = None
 
     async def load(self, model_path: str, ctx: int | None = None, threads: int | None = None,
-                   gpu_layers: int | None = None, extra_args: str | None = None) -> dict:
+                   gpu_layers: int | None = None, extra_args: str | None = None,
+                   draft: str | None = None) -> dict:
+        """`draft`: None = el borrador guardado del modelo; "" = sin borrador; nombre = ese borrador."""
         model_path = str(Path(model_path).expanduser())
+        ms = model_settings(self.cfg, model_path)
+        # Ajustes propios del modelo: sólo si el llamador no fija el valor.
+        if ctx is None and ms.get("ctx") not in (None, "", "auto"):
+            ctx = ms["ctx"]
+        if gpu_layers is None and ms.get("gpu_layers") not in (None, "", "auto"):
+            gpu_layers = ms["gpu_layers"]
+        draft_name = str(ms.get("draft") or "") if draft is None else str(draft)
         if isinstance(ctx, str) and ctx.strip().lower() == "auto":
             ctx = None
         async with self._lock:
@@ -280,6 +368,7 @@ class LlamaManager:
                 same = ((ctx_want == 0 or ctx_want == int(p.get("ctx") or 0))
                         and (threads is None or int(threads) == int(p.get("threads") or 0))
                         and (gl_want is None or gl_want == int(p.get("gpu_layers") or 0))
+                        and draft_name == str(p.get("draft_req") or "")
                         and (extra_args is None or str(extra_args) == str(p.get("extra_args") or "")))
                 if same:
                     return self.status()
@@ -299,7 +388,13 @@ class LlamaManager:
             if not Path(model_path).is_file():
                 self.state, self.error = "error", f"No existe el modelo: {model_path}"
                 return self.status()
-            port = int(self.cfg["llama_port"])
+            draft_path, draft_opts = None, None
+            if draft_name:
+                draft_path = find_model_file(self.cfg, draft_name)
+                draft_opts = await asyncio.to_thread(draft_flags, binary) if draft_path else None
+                if not draft_opts:
+                    draft_path = None   # motor sin borrador o archivo ausente: se carga sin él
+            port = self.port
             free = False
             for _ in range(5):  # el puerto tarda un instante en liberarse tras cerrar el motor anterior
                 free = await asyncio.to_thread(port_is_free, port)
@@ -335,7 +430,8 @@ class LlamaManager:
                 integrated = next((g for g in gpus if not g.get("dedicated")), None)
                 vram = max((g.get("vram") or 0 for g in dedicated), default=0)
                 ctx_info = hardware.auto_ctx_info(
-                    Path(model_path).stat().st_size, gpu_layers, vram,
+                    Path(model_path).stat().st_size + (Path(draft_path).stat().st_size if draft_path else 0),
+                    gpu_layers, vram,
                     extra_args=extra or "", model_path=model_path, ram_total_bytes=hw.get("ram") or 0,
                     ram_free_bytes=hw.get("ram_free") or None,
                     shared_gpu=bool(integrated) and not dedicated)  # la integrada usa la RAM compartida
@@ -350,9 +446,10 @@ class LlamaManager:
                             extra or "", mmproj, cache_reuse=model_path not in self.no_cache_reuse,
                             cache_ram_mib=(ctx_info["cache_ram_mib"] if ctx_info and "cache_ram_mib" in ctx_info
                                            else (cache_ram_mib(ram_bytes) or None)), kv_unified=KV_UNIFIED,
-                            flash_attn=FLASH_ATTN)
+                            flash_attn=FLASH_ATTN, draft_path=draft_path, draft_opts=draft_opts)
             self.params = {"ctx": ctx, "threads": threads, "gpu_layers": gpu_layers, "extra_args": extra,
-                           "mmproj": mmproj}
+                           "mmproj": mmproj, "draft": Path(draft_path).name if draft_path else None,
+                           "draft_req": draft_name}
             if ctx_info:  # elegido automáticamente: se guarda el motivo para mostrarlo en Modelos
                 self.params.update(ctx_auto=True, ctx_reason=ctx_info.get("reason") or "")
             self.logs.clear()
@@ -371,7 +468,8 @@ class LlamaManager:
                 self.state, self.error = "error", f"No se pudo iniciar llama-server: {e}"
                 return self.status()
             threading.Thread(target=self._read_logs, args=(self.proc,), daemon=True).start()
-            self.cfg.set("last_model", model_path)
+            if self.role == "main":   # el ayudante no cambia el «último modelo» del chat
+                self.cfg.set("last_model", model_path)
 
         asyncio.create_task(self._wait_ready(self.proc))
         return self.status()
@@ -402,7 +500,7 @@ class LlamaManager:
                     if r.status_code == 200:
                         props = await self._read_props(client)
                         if props is not None and not self._props_match(props):
-                            port = int(self.cfg["llama_port"])
+                            port = self.port
                             async with self._lock:
                                 if proc is self.proc:
                                     await self._stop_locked()
@@ -535,3 +633,245 @@ class LlamaManager:
                 "seconds": round(secs, 2), "tokens": predicted,
                 "binary": self.binary,
                 "engine": "vulkan" if self.binary and "vulkan" in Path(self.binary).parent.name.lower() else "cpu"}
+
+
+# --- Dos modelos a la vez ----------------------------------------------------------------------
+def max_loaded(cfg) -> int:
+    """Cuántos modelos locales pueden estar cargados a la vez (1 o 2).
+
+    `local_max_loaded` es 1 o 2 a elección del usuario; 0 = automático: 1 en equipos con menos
+    de 16 GB de RAM y 2 en el resto. Es un ajuste de este equipo: no se sincroniza."""
+    try:
+        v = int(cfg.get("local_max_loaded") or 0)
+    except (TypeError, ValueError):
+        v = 0
+    if v in (1, 2):
+        return v
+    try:
+        from . import hardware
+        ram = hardware.ram_total()
+    except Exception:  # noqa: BLE001  sin RAM conocida, prudente: una sola
+        return 1
+    return 2 if ram >= 16 * 1024 ** 3 else 1
+
+
+def fits_together(path_a: str, path_b: str, extra_a: int = 0, extra_b: int = 0) -> bool:
+    """¿Cargan los dos modelos a la vez? Misma lógica de hardware.py: memoria libre real menos
+    el modelo ya cargado; para el segundo, primero el contexto y después la caché de prompts
+    (nunca al revés, como en el lote 15). Sin datos de memoria, no se expulsa nada por si acaso."""
+    from . import hardware
+    try:
+        hw = hardware.detect()
+    except Exception:  # noqa: BLE001
+        return True
+    try:
+        size_a = Path(path_a).stat().st_size
+    except OSError:
+        size_a = 0
+    try:
+        size_b = Path(path_b).stat().st_size
+    except OSError:
+        size_b = 0
+    size_a += extra_a   # modelos borrador cargados junto a cada uno
+    size_b += extra_b
+    info = hardware.auto_ctx_info(size_b, 0, 0, ram_free_bytes=max(0, (hw.get("ram_free") or 0) - size_a),
+                                  ram_total_bytes=hw.get("ram") or 0)
+    return float(info.get("free_gb") or 0) > 0.3   # margen pequeño para el arranque del motor
+
+
+class LlamaSlots:
+    """Dos ranuras de modelos locales: «principal» (el del chat) y «ayudante» (la segunda).
+
+    `local_max_loaded` decide cuántas pueden vivir a la vez. Al cargar un modelo:
+    - si ya está en una ranura, se reutiliza (volver a un chat no recarga nada);
+    - con 2 ranuras, ocupa la libre si los dos caben en memoria (lógica de hardware.py) y, si no
+      caben, libera el que se usó hace más tiempo (LRU) avisando con un texto claro;
+    - con 1 ranura, se comporta como siempre: el nuevo sustituye al anterior.
+    El ayudante sólo se usa en tareas pequeñas (títulos, ventana rápida…) si el usuario activa
+    `local_helper_for_small`; nunca por sorpresa. Expone la misma interfaz que LlamaManager (lo
+    que no es de ranuras se delega en la ranura activa) para no cambiar a quien la usa."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        base = int(cfg["llama_port"])
+        second = base + 1
+        for cand in range(base + 1, base + 21):   # el primer puerto libre a partir del principal
+            if port_is_free(cand):
+                second = cand
+                break
+        self.slots = [LlamaManager(cfg, role="main"),
+                      LlamaManager(cfg, port=second, role="helper")]
+        self.active_idx = 0
+        self.pair_notice: str | None = None   # aviso de expulsión LRU (sobrevive al touch de la carga)
+
+    # --- delegación en la ranura activa ---------------------------------------------------------
+    @property
+    def active(self) -> LlamaManager:
+        return self.slots[self.active_idx]
+
+    @property
+    def state(self) -> str: return self.active.state
+
+    @property
+    def ready(self) -> bool: return self.active.ready
+
+    @property
+    def model_path(self) -> str | None: return self.active.model_path
+
+    @property
+    def params(self) -> dict: return self.active.params
+
+    @property
+    def error(self) -> str | None: return self.active.error
+
+    @property
+    def notice(self) -> str | None: return self.active.notice
+
+    @property
+    def vision(self) -> bool: return self.active.vision
+
+    @property
+    def binary(self) -> str | None: return self.active.binary
+
+    @property
+    def logs(self) -> deque: return self.active.logs
+
+    @property
+    def load_progress(self) -> dict: return self.active.load_progress
+
+    @property
+    def started_at(self) -> float | None: return self.active.started_at
+
+    @property
+    def last_stats(self) -> dict: return self.active.last_stats
+
+    @last_stats.setter
+    def last_stats(self, v: dict) -> None: self.active.last_stats = v
+
+    @property
+    def base_url(self) -> str: return self.active.base_url
+
+    find_mmproj = LlamaManager.find_mmproj
+
+    @property
+    def proc(self): return self.active.proc
+
+    async def quick_bench(self, *a, **kw):
+        return await self.active.quick_bench(*a, **kw)
+
+    _FORWARD_SET = {"state", "error", "notice", "model_path", "params", "vision", "binary", "started_at",
+                    "load_progress", "proc"}
+
+    def __setattr__(self, name, value):
+        # Escribir un atributo de la ranura (p. ej. llama.error = …) lo cambia en la activa, como antes.
+        if name in LlamaSlots._FORWARD_SET and "slots" in self.__dict__:
+            setattr(self.active, name, value)
+        else:
+            object.__setattr__(self, name, value)
+
+    def __getattr__(self, name):
+        # Red de seguridad: lo que no sea de ranuras (y no esté arriba) va a la ranura activa, como antes.
+        if name.startswith("__") or name in ("slots", "active_idx"):
+            raise AttributeError(name)
+        return getattr(self.slots[self.active_idx], name)
+
+    # --- ranuras ----------------------------------------------------------------------------------
+    def slot_of(self, model_path: str | None) -> LlamaManager | None:
+        if not model_path:
+            return None
+        p = Path(model_path).expanduser()
+        return next((s for s in self.slots if s.model_path and Path(s.model_path) == p), None)
+
+    def loaded(self) -> list[LlamaManager]:
+        return [s for s in self.slots if s.state in ("ready", "loading")]
+
+    def small_slot(self) -> LlamaManager | None:
+        """La otra ranura («ayudante») si está lista y el usuario permite usarla en tareas pequeñas."""
+        if not bool(self.cfg.get("local_helper_for_small")) or max_loaded(self.cfg) < 2:
+            return None
+        other = self.slots[1 - self.active_idx]
+        return other if other.ready else None
+
+    def status(self) -> dict:
+        st = dict(self.active.status())
+        st["notice"] = self.active.notice or self.pair_notice
+        st["slots"] = [s.status() for s in self.slots]
+        st["max_loaded"] = max_loaded(self.cfg)
+        helper = self.small_slot()
+        st["helper"] = ({"model": Path(helper.model_path).name, "port": helper.port} if helper else None)
+        return st
+
+    def touch(self) -> None:
+        self.active.touch()
+
+    def _fits(self, other_path: str, model_path: str) -> bool:
+        """fits_together contando los borradores de cada modelo (sin pasar nada extra si no hay)."""
+        ea, eb = draft_size(self.cfg, other_path), draft_size(self.cfg, model_path)
+        return fits_together(other_path, model_path, extra_a=ea, extra_b=eb) if (ea or eb) \
+            else fits_together(other_path, model_path)
+
+    async def load(self, model_path: str, ctx: int | None = None, threads: int | None = None,
+                   gpu_layers: int | None = None, extra_args: str | None = None,
+                   draft: str | None = None) -> dict:
+        model_path = str(Path(model_path).expanduser())
+        notice = None
+        already = self.slot_of(model_path)
+        if already:  # volver a un chat con su modelo: nada que recargar si es el mismo archivo
+            self.active_idx = self.slots.index(already)
+            st = await already.load(model_path, ctx, threads, gpu_layers, extra_args, draft)
+            return self._status_with(st, notice)
+        if max_loaded(self.cfg) >= 2:
+            free = next((s for s in self.slots if s.state in ("stopped", "error")), None)
+            if free is None:
+                # Las dos ocupadas: se libera la que se usó hace más tiempo (LRU) y se avisa. Pero si el
+                # modelo que quedaría no cabe con el nuevo, se libera ese en su lugar (no se dejan tres a la vez).
+                victim = min(self.slots, key=lambda s: s.last_used or 0.0)
+                other = next((s for s in self.slots if s is not victim and s.state == "ready"), None)
+                if other and not self._fits(other.model_path or "", model_path):
+                    victim = other
+                name = Path(victim.model_path or "").name or "el modelo anterior"
+                await victim.unload()
+                notice = (f"Se ha liberado {name} porque no caben los dos modelos en memoria a la vez. "
+                          f"Cargando {Path(model_path).name}.")
+                free = victim
+            else:
+                occupied = next((s for s in self.slots if s is not free and s.state == "ready"), None)
+                if occupied and not self._fits(occupied.model_path or "", model_path):
+                    name = Path(occupied.model_path or "").name or "el modelo anterior"
+                    await occupied.unload()
+                    notice = (f"Se ha liberado {name} porque no caben los dos modelos en memoria a la vez. "
+                              f"Cargando {Path(model_path).name}.")
+                    free = occupied
+            target = free
+        else:
+            target = self.slots[0]
+        self.active_idx = self.slots.index(target)
+        st = await target.load(model_path, ctx, threads, gpu_layers, extra_args, draft)
+        return self._status_with(st, notice)
+
+    def _status_with(self, st: dict, notice: str | None) -> dict:
+        self.pair_notice = notice or None   # un aviso nuevo sustituye al anterior
+        if notice:
+            st = dict(st)
+            st["notice"] = notice
+        return st
+
+    async def unload(self) -> dict:
+        """Para todas las ranuras (es lo que espera «Liberar modelo» y el cierre de la app)."""
+        for s in self.slots:
+            await s.unload()
+        self.active_idx = 0
+        return self.status()
+
+    async def idle_unload(self, minutes: int) -> bool:
+        out = False
+        for s in self.slots:
+            try:
+                out = bool(await s.idle_unload(minutes)) or out
+            except Exception:  # noqa: BLE001  una ranura mal no impide revisar la otra
+                pass
+        return out
+
+    def _kill_sync(self):
+        for s in self.slots:
+            s._kill_sync()

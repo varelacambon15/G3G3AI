@@ -274,7 +274,7 @@ def test_ui_end_to_end(live):
         page.wait_for_selector("#model-picker .mp-row.hi")
         page.keyboard.press("Enter")
         assert not page.is_visible("#model-picker")
-        assert page.input_value("#model-select") == "local::local"
+        assert page.input_value("#model-select").startswith("local::")   # algún modelo de «En este equipo»
         page.keyboard.press("Control+Shift+M")
         page.wait_for_selector("#model-picker")
         page.keyboard.press("Escape")

@@ -59,8 +59,8 @@
       "nombre": "Piper + voz en español (davefx)",
       "descripcion": "Voz local para leer las respuestas en voz alta. Voz es_ES-davefx-medium con licencia MIT (permite redistribuir).",
       "tamano_mb": 180,
-      "por_defecto": true,
-      "en_portable": true,
+      "por_defecto": false,
+      "en_portable": false,
       "destino": "G3G3AI-extras/piper",
       "licencia": "MIT",
       "descargas": [
@@ -149,8 +149,8 @@
       "nombre": "Modelo de embeddings (nomic-embed-text)",
       "descripcion": "Busca en tus documentos por significado, todo local. Licencia Apache-2.0.",
       "tamano_mb": 90,
-      "por_defecto": true,
-      "en_portable": true,
+      "por_defecto": false,
+      "en_portable": false,
       "destino": "G3G3AI-extras/embeddings",
       "licencia": "Apache-2.0",
       "descargas": [
@@ -212,10 +212,10 @@
     {
       "id": "gemma",
       "nombre": "Gemma 4 E2B (modelo local)",
-      "descripcion": "Modelo ligero para probar y tareas básicas (~3,1 GB + visión). Si lo desmarcas, G3 abrirá el recomendador de modelos en el primer arranque.",
+      "descripcion": "Opcional: modelo ligero para probar y tareas básicas (unos 4 GB con su visión); sólo se descarga si se marca. Si no, G3 recomienda modelos según el equipo.",
       "tamano_mb": 4100,
-      "por_defecto": true,
-      "en_portable": true,
+      "por_defecto": false,
+      "en_portable": false,
       "destino": "modelos",
       "licencia": "Gemma (ai.google.dev/gemma/docs/gemma_4_license) · cuantización Apache-2.0 (unsloth)",
       "descargas": [

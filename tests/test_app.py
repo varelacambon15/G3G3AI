@@ -3984,9 +3984,9 @@ def test_self_update_windows_instalada_and_portable(tmp_path, monkeypatch):
     (tmp_path / "datos").mkdir()
     (tmp_path / "datos" / "g3g3ai.db").write_text("conversaciones")
     up = U.Updater(cfg={}, token_fn=lambda: "")
-    started = []
+    started, envs = [], []
     monkeypatch.setattr(up, "_exit_soon", lambda: started.append("exit"))
-    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **kw: (started.append(argv), envs.append(kw.get("env"))))
     up._install(up.check(force=True))
     assert up.state["phase"] == "restarting"
     stage = tmp_path / ".G3-nueva"
@@ -3995,8 +3995,10 @@ def test_self_update_windows_instalada_and_portable(tmp_path, monkeypatch):
     assert not (stage / "datos").exists()                        # el zip no lleva datos
     script = (tmp_path / "g3-actualizar.cmd").read_text(encoding="utf-8")
     assert "robocopy" in script and "/PURGE" not in script       # copia encima sin borrar datos\
-    assert 'rmdir /S /Q' in script and f'start "" "{exe}"' in script
+    assert 'rmdir /S /Q' in script and 'start "" "%G3_EXE%"' in script
+    assert script.isascii()                                      # cmd.exe no lee UTF-8: rutas por entorno
     assert started[0][:2] == ["cmd", "/c"] and started[-1] == "exit"
+    assert envs[-1]["G3_EXE"] == str(exe) and envs[-1]["G3_STAGE"] == str(stage)
 
 
 def test_qr_encodes_a_scannable_pairing_link():

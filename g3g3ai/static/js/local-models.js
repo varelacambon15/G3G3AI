@@ -9,6 +9,53 @@ function fitBadge(size) {
   if (ratio < 0.7) return h("span", { class: "badge warn" }, "justo");
   return h("span", { class: "badge bad" }, "demasiado grande");
 }
+// Ajustes propios de un modelo descargado (lote 20c): temperatura, contexto, gráfica e instrucciones.
+async function openModelSettings(m) {
+  const cur = m.settings || {};
+  const v = await uiForm(`Ajustes de ${m.name}`, [
+    { key: "temperature", label: "Temperatura", value: cur.temperature ?? "", placeholder: "auto",
+      help: "Más baja = respuestas más sobrias; más alta = más creativas. Vacío = la de siempre." },
+    { key: "ctx", label: "Contexto (tokens)", value: cur.ctx ?? "", placeholder: "auto",
+      help: "Cuánto texto recuerda el modelo. «auto» lo calcula según tu memoria." },
+    { key: "gpu_layers", label: "Capas en la gráfica", value: cur.gpu_layers ?? "", placeholder: "auto",
+      help: "0 = solo procesador. «auto» usa el ajuste general." },
+    { key: "system_prompt", label: "Instrucciones para este modelo", type: "textarea", rows: 4, value: cur.system_prompt || "",
+      help: "Se añaden a las instrucciones de la conversación, solo cuando uses este modelo." },
+  ], { aceptar: "Guardar" });
+  if (!v) return;
+  try {
+    const r = await api("/api/models/local/settings?" + qs({ name: m.name }), { method: "PUT", body: v });
+    toast(r.message || "Guardado"); refreshModels();
+  } catch (e) { toast(e.message, 7000); }
+}
+async function measureModelSpeed(m, btn) {
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "Midiendo…";
+  try {
+    toast("Midiendo la velocidad de " + m.name + " (puede cargarlo antes)…", 6000);
+    const r = await api("/api/models/local/speed", { method: "POST", body: { name: m.name } });
+    toast(`${m.name}: ${Number(r.tps).toFixed(1)} tok/s`, 7000); refreshModels();
+  } catch (e) { toast(e.message, 8000); btn.disabled = false; btn.textContent = old; }
+}
+async function openDraftDialog(m) {
+  let info;
+  try { info = await api("/api/models/local/draft?" + qs({ name: m.name })); } catch (e) { toast(e.message, 7000); return; }
+  if (!info.supported) { await uiAlert("El motor llama.cpp instalado no admite modelo borrador. Actualízalo en Modelos → Motor."); return; }
+  if (!info.candidates.length) {
+    await uiAlert("Para acelerar este modelo hace falta otro más pequeño de la misma familia (" + info.family + "). Descarga uno y vuelve aquí.");
+    return;
+  }
+  const v = await uiForm("Acelerar con modelo borrador", [
+    { key: "draft", label: "Modelo borrador", type: "select", value: info.current || info.candidates[0],
+      options: [["", "Sin borrador"], ...info.candidates.map((n) => [n, n])],
+      help: "Un modelo pequeño propone el texto y este lo comprueba. Se mide sin y con borrador y solo se activa si va un 10 % más rápido (tarda un par de minutos)." },
+  ], { aceptar: "Probar" });
+  if (!v) return;
+  toast("Midiendo con y sin borrador…", 8000);
+  try {
+    const r = await api("/api/models/local/draft", { method: "POST", body: { name: m.name, draft: v.draft } });
+    await uiAlert(r.message); refreshModels();
+  } catch (e) { toast(e.message, 8000); }
+}
 function renderLlamaStatus() {
   const l = S.status.llama, box = $("#llama-status"); box.innerHTML = "";
   const mem = S.status.memory;
@@ -275,6 +322,14 @@ async function refreshModels() {
       } }, "Continuar") : chat ? (loaded === m.path
         ? h("span", { class: "badge ok" }, "cargado")
         : h("button", { class: "primary small", onclick: () => loadModel(m.path) }, "Cargar")) : null,
+      chat && m.speed?.tps ? h("span", { class: "badge", title: "Medido el " + (m.speed.date || "") + (m.speed.engine ? " · " + m.speed.engine : "") },
+        `${Number(m.speed.tps).toFixed(1)} tok/s${m.speed.date ? " · " + m.speed.date : ""}`) : null,
+      chat ? h("button", { class: "ghost small", title: "Temperatura, contexto, gráfica e instrucciones solo para este modelo",
+        onclick: () => openModelSettings(m) }, "Ajustes de este modelo") : null,
+      chat ? h("button", { class: "ghost small", title: "Mide cuántas palabras por segundo escribe este modelo",
+        onclick: (ev) => measureModelSpeed(m, ev.currentTarget) }, "Medir velocidad") : null,
+      chat ? h("button", { class: "ghost small", title: "Usa un modelo pequeño de la misma familia para escribir más rápido",
+        onclick: () => openDraftDialog(m) }, m.settings?.draft ? "Borrador: sí" : "Acelerar con modelo borrador") : null,
       image ? h("button", { class: "ghost small", title: "Usar este modelo para generar imágenes en local (stable-diffusion.cpp)",
         onclick: async () => {
           const st = await api("/api/settings");

@@ -259,6 +259,14 @@ function fileCard(p) {
       h("span", { class: "fn" }, baseName(p), h("small", {}, IS_LOCAL ? "Abrir" : "Descargar"))),
     h("button", { class: "fc-more", title: "Más opciones", onclick: (e) => fileMenu(p, e.currentTarget) }, "▾"));
 }
+// Música o vídeo generado: reproductor + la tarjeta de archivo (abrir, mostrar en la carpeta…)
+function mediaPlayer(p, kind) {
+  const src = fileUrl(p);
+  return h("div", { class: "gen-media" },
+    kind === "video" ? h("video", { src, controls: true, preload: "metadata", playsinline: true })
+      : h("audio", { src, controls: true, preload: "metadata" }),
+    fileCard(p));
+}
 // Rutas que escribe la IA (`C:\…\informe.xlsx` o enlaces file:///…): clicables, con el mismo menú
 const PATH_RX = /^(?:[A-Za-z]:[\\/]|\/(?:home|Users|mnt|tmp|root)\/|~[\\/])[^<>"|?*\n]*\.[A-Za-z0-9]{1,5}$/;
 document.addEventListener("click", (e) => {

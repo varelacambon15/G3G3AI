@@ -34,7 +34,7 @@ from .files import FileAccessError, Files, ReadOnlyFiles
 from .hub import Hub
 from .logsetup import install_asyncio_exception_handler, setup_logging
 from .memory import Memory, MemoryRejected
-from .llama import LlamaManager, clear_binary_cache, default_threads, find_llama_server
+from .llama import LlamaManager, LlamaSlots, clear_binary_cache, default_threads, draft_flags, find_llama_server
 from . import router, sandbox
 from . import backup, catalog, costs, mcp_server, profiles, subagent, team
 from . import diag_export
@@ -47,7 +47,7 @@ from .profiles import profile_for
 from .undo import UndoJournal, prune_undo
 from .engine import EngineInstaller
 from . import documents as D
-from . import devtools, extras, hardware, images, ollama, project_index, projects, prompts, web
+from . import devtools, extras, hardware, images, ollama, pcapps, project_index, projects, prompts, web
 from . import activity as activity_mod, citations, personas, titling
 from .context import HistoryBuilder
 from .sync import INTERVAL as SYNC_INTERVAL, Sync, SyncError, new_key as new_sync_key
@@ -60,6 +60,7 @@ log = logging.getLogger("g3g3ai.server")
 STATIC = Path(__file__).parent / "static"
 COOKIE = "g3g3ai_token"
 LOCAL_PROVIDER = "local"
+LOCAL_HELPER = "local-helper"   # pseudo-proveedor: el segundo modelo cargado para tareas pequeñas (si hay y se permite)
 AUTO_PROVIDER = "auto"
 MAX_MESSAGE_CHARS = 200_000     # tope de un mensaje de texto: evita llenar la base y el contexto sin querer
 
@@ -331,7 +332,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     db.clear_streaming()          # marcas de «respuesta en curso» de un cierre a mitad (ya no hay nadie generando)
     files = Files(cfg)
     hub = Hub(cfg)
-    llama = LlamaManager(cfg)
+    llama = LlamaSlots(cfg)   # dos ranuras: principal (chat) y ayudante; misma interfaz que LlamaManager
     lock = LockManager(cfg)
     engines = {"llama": EngineInstaller(cfg, "llama"), "sd": EngineInstaller(cfg, "sd")}
     memory = Memory(db)
@@ -485,7 +486,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         if name == "list_models":
             if args.get("provider"):
                 try:
-                    ms = await list_models(provider_for(str(args["provider"])))
+                    ms = await list_models(provider_for(str(args["provider"]), allow_cloud=True))
                 except (ProviderError, httpx.HTTPError, HTTPException) as e:
                     return f"No se pudo listar: {getattr(e, 'detail', e)}", True
                 return "\n".join(f"{args['provider']}::{m}" for m in ms) or "(sin modelos)", False
@@ -576,6 +577,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
 
         if pid == LOCAL_PROVIDER and not llama.ready and llama.state != "loading" and not pick_local_model():
             return fail("No se ejecutó: no hay ningún modelo local descargado.")   # si lo hay, /api/chat lo carga solo
+        if pid != LOCAL_PROVIDER and cfg["local_only"]:
+            return fail("No se ejecutó: Modo solo local activo (no se usan proveedores de la nube).")
         if pid != LOCAL_PROVIDER and not provider_available(pid):
             return fail(f"No se ejecutó: el proveedor «{pid}» no está disponible o no tiene clave.")
         prompt = prompts.expand_command(db, task["prompt"])   # un encargo «/atajo …» usa su plantilla
@@ -1216,9 +1219,17 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         return {"ok": "2026" in text and "12,5" in text, "text": text}
 
     # --- Proveedores ---------------------------------------------------------------
-    def provider_for(pid: str) -> dict:
+    def provider_for(pid: str, allow_cloud: bool = False) -> dict:
+        if cfg["local_only"] and not allow_cloud and pid not in (LOCAL_PROVIDER, LOCAL_HELPER, AUTO_PROVIDER):
+            raise HTTPException(409, "Modo solo local activo: no se usan proveedores de la nube. "
+                                     "Desactívalo en Ajustes → Modelos y proveedores o elige un modelo local.")
         if pid == LOCAL_PROVIDER:
             return {"id": LOCAL_PROVIDER, "type": "openai", "base_url": llama.base_url + "/v1", "api_key": ""}
+        if pid == LOCAL_HELPER:   # ayudante: el otro modelo cargado; sin él responde el principal
+            s = llama.small_slot()
+            if s:
+                return {"id": LOCAL_HELPER, "type": "openai", "base_url": s.base_url + "/v1", "api_key": ""}
+            return provider_for(LOCAL_PROVIDER)
         p = cfg.provider(pid)
         if not p:
             raise HTTPException(404, f"Proveedor desconocido: {pid}")
@@ -1301,7 +1312,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             st = llama.status()
             return [st["model"]] if st["model"] else []
         try:
-            ms = await list_models(provider_for(pid))
+            ms = await list_models(provider_for(pid, allow_cloud=True))
         except (ProviderError, httpx.HTTPError) as e:
             raise HTTPException(502, str(e)) from e
         models_seen[pid] = ms
@@ -2369,7 +2380,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             if hit and not fresh and time.time() - hit[0] < 3600:
                 return p["id"], hit[1]
             try:
-                d = await asyncio.wait_for(model_details(provider_for(p["id"])), 20)
+                d = await asyncio.wait_for(model_details(provider_for(p["id"], allow_cloud=True)), 20)
             except Exception:  # noqa: BLE001  (un proveedor que no responde no impide ver los demás)
                 d = hit[1] if hit else {}
             model_info_cache[p["id"]] = (time.time(), d)
@@ -2385,7 +2396,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     @app.get("/api/providers/{pid}/limits")
     async def provider_limits_api(pid: str, fresh: bool = False):
         from .providers import provider_limits
-        p = provider_for(pid) if pid != LOCAL_PROVIDER else None
+        p = provider_for(pid, allow_cloud=True) if pid != LOCAL_PROVIDER else None
         if not p:
             raise HTTPException(404, "Proveedor no configurado")
         try:
@@ -2414,11 +2425,29 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         """Comprueba los umbrales ahora (la interfaz lo usa al abrir el panel de gasto)."""
         return {"new": costs.check_thresholds(cfg, db), "state": await asyncio.to_thread(costs.summary, db, cfg)}
 
+    def offline_fallback_model() -> str | None:
+        """Nombre del modelo local con el que responder si falla la nube por falta de conexión."""
+        if llama.ready:
+            return llama.status().get("model") or None
+        path = pick_local_model()
+        return Path(path).name if path else None
+
+    def local_setting(key: str):
+        """Ajuste propio del modelo local cargado ahora (None si no hay)."""
+        allm = cfg["local_model_settings"]
+        if not isinstance(allm, dict) or not llama.model_path:
+            return None
+        return (allm.get(Path(llama.model_path).name) or {}).get(key)
+
     # Base del prompt de sistema de una conversación (sin la parte que depende del modelo). La usan el chat y el
     # medidor de contexto: si no fuera la misma, el indicador diría menos de lo que de verdad se envía.
     def compose_system(conv: dict, cpid: str, ctx=None, mem_text: str = "", proj_text: str = "",
                        skills_text: str = "", model: str = "", persona_text: str = "") -> str:
         base = conv.get("system") if conv.get("system") is not None else cfg["default_system_prompt"]
+        if cpid == LOCAL_PROVIDER:   # instrucciones propias del modelo local: se AÑADEN a las de la conversación
+            extra_sys = local_setting("system_prompt")
+            if extra_sys:
+                base = f"{base}\n\n{extra_sys}" if base else str(extra_sys)
         no_agent = "" if (ctx and ctx.agent) else NO_AGENT_NOTE
         features = features_for(cpid, int((llama.params or {}).get("ctx") or cfg["llama_ctx"] or 0))
         # El modelo debe saber cuál es: si no, responde que no puede consultarlo.
@@ -2570,6 +2599,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     def provider_available(pid: str) -> bool:
         if pid == LOCAL_PROVIDER:
             return llama.ready
+        if cfg["local_only"]:
+            return False
         p = cfg.provider(pid)
         if not p or not p.get("enabled"):
             return False
@@ -2579,6 +2610,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         """Por qué un miembro no puede usar ese modelo ahora mismo (None si puede). Se avisa antes de llamar."""
         if pid == LOCAL_PROVIDER:
             return None if llama.ready else "no hay ningún modelo local cargado"
+        if cfg["local_only"]:
+            return "Modo solo local activo"
         p = cfg.provider(pid)
         if not p or not p.get("enabled"):
             return f"el proveedor «{pid}» no está activo"
@@ -2620,9 +2653,25 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         cands.sort(key=lambda m: Path(m["path"]).stat().st_mtime, reverse=True)
         return cands[0]["path"] if cands else None
 
+    def resolve_local_model(model: str) -> str | None:
+        """Ruta del modelo local pedido por el selector o guardado en la conversación (lote 20).
+        Puede venir la ruta completa o sólo el nombre del archivo; None si es «local» genérico o no existe."""
+        raw = str(model or "").strip()
+        if not raw or raw == "local":
+            return None
+        p = Path(raw).expanduser()
+        if p.is_file():
+            return str(p)
+        try:
+            hits = [m for m in hub.local_models() if not m["mmproj"] and Path(m["path"]).name == p.name]
+            return hits[0]["path"] if hits else None
+        except Exception:  # noqa: BLE001
+            return None
+
     async def ensure_local_loaded(path: str | None):
         """Carga el modelo local (si hace falta) informando del avance; devuelve un error o None."""
-        if not llama.ready and llama.state != "loading" and path:
+        slot = llama.slot_of(path) if path else None
+        if path and not (slot and slot.ready):
             await llama.load(path)
         name = Path(llama.model_path or path or "").name.removesuffix(".gguf") or "el modelo local"
         t0 = time.time()
@@ -2706,11 +2755,24 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                          "o configura un proveedor API (Ajustes → Modo Auto).")
         else:
             provider_for(pid)
-            if pid == LOCAL_PROVIDER and not llama.ready and llama.state != "loading":
-                autoload = pick_local_model()
-                if not autoload:
-                    raise HTTPException(409, "No tienes ningún modelo local descargado. En «Modelos» puedes descargar "
-                                             "el recomendado para tu equipo con un clic, o elige un modelo por API.")
+            # El modelo pedido (selector o conversación) manda sobre el último usado (lote 20).
+            # Sin modelo explícito, se usa el guardado en la conversación (como con los de la nube).
+            if pid == LOCAL_PROVIDER and (not model or model == "local"):
+                cmodel = str((conv or {}).get("model") or "")
+                if cmodel and cmodel != "local":
+                    model = cmodel
+            want_path = resolve_local_model(model) if pid == LOCAL_PROVIDER else None
+            slot = llama.slot_of(want_path) if want_path else None
+            if pid == LOCAL_PROVIDER and llama.state != "loading":
+                if slot and slot.ready:
+                    llama.active_idx = llama.slots.index(slot)  # su modelo ya está cargado: se reutiliza
+                elif not llama.ready:
+                    autoload = want_path or pick_local_model()
+                    if not autoload:
+                        raise HTTPException(409, "No tienes ningún modelo local descargado. En «Modelos» puedes descargar "
+                                                 "el recomendado para tu equipo con un clic, o elige un modelo por API.")
+                elif want_path:
+                    autoload = want_path   # hay otro modelo cargado: cargar el pedido
             candidates = [(pid, model, None)]
         if pid != AUTO_PROVIDER:
             bs = costs.budget_block(cfg, db, pid, model)
@@ -3079,7 +3141,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
 
             providers_mod.SESSION.set(cid)      # cabecera de sesión de OpenCode Go (también en títulos y resúmenes)
             yield sse({"type": "start", "conversation_id": cid})
-            if pid == LOCAL_PROVIDER and not llama.ready:   # se escribió sin modelo cargado: se carga solo
+            if pid == LOCAL_PROVIDER and (autoload or not llama.ready):   # se escribió sin modelo cargado: se carga solo
                 failed = False
                 async for ev in ensure_local_loaded(autoload):
                     failed = failed or ev["type"] == "error"
@@ -3188,8 +3250,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         if cpid == LOCAL_PROVIDER:  # ajustes propios de los modelos locales
                             run_opts = {**opts, "n_ctx": int((llama.params or {}).get("ctx") or 8192),
                                         "thinking": bool(cfg["local_thinking"])}
+                            model_temp = local_setting("temperature") if "temperature" not in body else None
+                            if model_temp is not None:
+                                run_opts["temperature"] = float(model_temp)
                             if ctx is not None and "temperature" not in body:
-                                base_temp = float(opts.get("temperature") or 0.7)
+                                base_temp = float(model_temp if model_temp is not None else (opts.get("temperature") or 0.7))
                                 if turn_profile is None:
                                     base_temp = min(base_temp, float(cfg["agent_temperature"] or 0.3))
                                 run_opts["temperature"] = base_temp
@@ -3275,8 +3340,19 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                             break
                         log.warning("Chat: fallo del proveedor %s::%s: %s", pid, model, msg[:300])
                         log_note("Error: " + msg)
+                        offline_ev = None
+                        if cpid != LOCAL_PROVIDER and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                            # Sin conexión con la nube: si hay un modelo local, la interfaz ofrece responder con él
+                            # (no se cambia solo).
+                            fb = offline_fallback_model()
+                            if fb:
+                                offline_ev = {"model": fb}
+                            msg = "No hay conexión con el proveedor" + (f" ({msg})" if msg != type(e).__name__ else "") + "."
                         if content or trace or i == len(candidates) - 1:
-                            yield sse({"type": "error", "message": msg})
+                            ev_err = {"type": "error", "message": msg}
+                            if offline_ev:
+                                ev_err["offline_fallback"] = offline_ev
+                            yield sse(ev_err)
                             break
                         yield sse({"type": "route_fallback", "message": f"{shown}: {msg}"})
             finally:
@@ -3833,6 +3909,34 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     async def devtools_install(body: dict):
         return devinst.start(str(body.get("what", "")))
 
+    # --- Programas del PC ------------------------------------------------------------
+    @app.get("/api/pcapps")
+    async def pcapps_list(refresh: bool = False):
+        apps = await asyncio.to_thread(pcapps.find, cfg, refresh)
+        return {"apps": apps, "paths": dict(cfg["pc_apps_paths"] or {})}
+
+    @app.put("/api/pcapps")
+    async def pcapps_set(body: dict):
+        recibidas = body.get("paths")
+        if not isinstance(recibidas, dict):
+            raise HTTPException(400, "paths debe ser un objeto {programa: ruta}.")
+        limpias: dict[str, str] = {}
+        for k, v in recibidas.items():
+            k = str(k).strip().lower()
+            v = str(v or "").strip()
+            if k not in pcapps.PROGRAMS:
+                continue
+            if not v:
+                continue   # vacío = quitar la ruta manual
+            p = Path(os.path.expandvars(os.path.expanduser(v)))
+            if not p.is_file():
+                raise HTTPException(400, f"La ruta de {k} no existe: {v}")
+            limpias[k] = str(p)
+        cfg.set("pc_apps_paths", limpias)
+        pcapps.invalidate()   # las rutas a mano cambian la detección: siguiente listado, escaneo nuevo
+        apps = await asyncio.to_thread(pcapps.find, cfg, True)
+        return {"paths": limpias, "apps": apps}
+
     # --- Imágenes -----------------------------------------------------------------------
     @app.get("/api/images/status")
     async def images_status():
@@ -3848,15 +3952,263 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             raise HTTPException(400, str(e)) from e
         return {"path": str(path)}
 
+    # --- Música y vídeo ------------------------------------------------------------------
+    @app.get("/api/media/status")
+    async def media_status():
+        from . import media
+        return {k: {"available": media.available(cfg, k), "provider": media.provider(cfg, k),
+                    "model": cfg[f"{k}_model"], "dir": str(media.output_dir(cfg, k))} for k in media.KINDS}
+
+    @app.post("/api/media/generate")
+    async def media_generate(body: dict):
+        """Genera música o vídeo desde Ajustes («Probar») o el menú «+». Espera al resultado."""
+        from . import media
+        kind = str(body.get("kind") or "")
+        if kind not in media.KINDS:
+            raise HTTPException(400, "kind debe ser «music» o «video».")
+        try:
+            res = await media.generate(cfg, kind, str(body.get("prompt") or ""), body.get("duration"))
+        except media.MediaError as e:
+            raise HTTPException(400, str(e)) from e
+        return res
+
     # --- Modelos locales / llama.cpp ---------------------------------------------------
     @app.get("/api/models/local")
     async def local_models():
-        return await asyncio.to_thread(hub.local_models)
+        """Lista de GGUF descargados con datos para el selector: nombre legible, si cabe en memoria
+        («Cabe»/«Justo»/«No cabe» con la lógica de hardware.py), tok/s medidos si hay y si está cargado."""
+        out = []
+        loaded_paths = {str(Path(s.model_path).resolve()) for s in llama.slots
+                        if s.model_path and s.state in ("ready", "loading")}
+        hw = hw_cache.get("hw")
+        for m in await asyncio.to_thread(hub.local_models):
+            item = dict(m)
+            stem = re.sub(r"\.gguf$", "", m["name"], flags=re.I)
+            # Nombre legible: se corta en la marca de cuantización (…-Q4_K_M.gguf → «…») y se separa con espacios.
+            pretty = re.sub(r"[-_.](?:i?q\d|f\d{1,2}|bf16).*$", "", stem, flags=re.I)
+            item["label"] = (pretty or stem).replace("_", " ").replace("-", " ").strip() or stem
+            item["loaded"] = str(Path(m["path"]).resolve()) in loaded_paths
+            speed = (cfg.get("local_speed_tests") or {}).get(m["name"], {}) \
+                if isinstance(cfg.get("local_speed_tests"), dict) else {}
+            item["tps"] = speed.get("tps")
+            item["speed"] = speed or None
+            item["settings"] = dict((cfg["local_model_settings"] or {}).get(m["name"]) or {}) \
+                if isinstance(cfg["local_model_settings"], dict) else {}
+            item["family"] = _model_family(m["name"])
+            if m["mmproj"] or m.get("partial"):
+                item["fit"] = ""            # proyectores y descargas a medias: sin insignia
+            else:
+                try:
+                    if hw is None:
+                        hw_cache["hw"] = hw = await asyncio.to_thread(hardware.detect)
+                    own = str(Path(m["path"]).resolve())
+                    loaded_size = sum(Path(p).stat().st_size for p in {s.model_path for s in llama.slots if s.model_path}
+                                      if Path(p).is_file() and str(Path(p).resolve()) != own)
+                    free = (hw.get("ram_free") or 0) - loaded_size
+                    info = hardware.auto_ctx_info(m["size"], 0, 0, ram_free_bytes=max(0, free),
+                                                  ram_total_bytes=hw.get("ram") or 0)
+                    gb = float(info.get("free_gb") or 0)
+                    item["fit"] = "No cabe" if gb <= 0 else ("Justo" if gb <= 0.3 else "Cabe")
+                    item["fit_detail"] = info.get("reason") or ""
+                except Exception:  # noqa: BLE001  sin datos de memoria, la lista no se rompe
+                    item["fit"] = ""
+            out.append(item)
+        return out
+
+
+    # --- Ajustes, velocidad y borrador por modelo local (lote 20c) ---------------------------------
+    def _downloaded_model(name: str) -> dict:
+        """Ficha del GGUF descargado con ese nombre de archivo (404 si no existe o es un proyector)."""
+        name = str(name or "").strip()
+        for m in hub.local_models():
+            if m["name"] == name and not m["mmproj"] and not m.get("partial"):
+                return m
+        raise HTTPException(404, "Ese modelo no está descargado.")
+
+    def _model_family(name: str) -> str:
+        """Familia por el prefijo del nombre («qwen3.5-9b-…» y «qwen3.5-0.8b-…» → «qwen3.5»)."""
+        stem = re.sub(r"\.gguf$", "", name, flags=re.I)
+        stem = re.sub(r"[-_.](?:i?q\d|f\d{1,2}|bf16).*$", "", stem, flags=re.I).lower()
+        out = []
+        for tok in re.split(r"[-_]", stem):
+            if re.fullmatch(r"[ea]?\d+(?:\.\d+)?[bmk]", tok) or tok in ("it", "instruct", "chat"):
+                break
+            out.append(tok)
+        return "-".join(out) or stem
+
+    def _clean_model_settings(body: dict, current: dict) -> dict:
+        """Valida los ajustes de un modelo; vacío o «auto» quita la clave. Lanza 400 con un mensaje claro."""
+        out = dict(current)
+
+        def empty(v) -> bool:
+            return v is None or (isinstance(v, str) and v.strip().lower() in ("", "auto"))
+
+        if "temperature" in body:
+            v = body["temperature"]
+            if empty(v):
+                out.pop("temperature", None)
+            else:
+                try:
+                    t = float(v)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "La temperatura debe ser un número entre 0 y 2.") from None
+                if not 0 <= t <= 2:
+                    raise HTTPException(400, "La temperatura debe estar entre 0 y 2.")
+                out["temperature"] = round(t, 2)
+        for key, lo, hi, label in (("ctx", 512, 4_194_304, "El contexto"), ("gpu_layers", 0, 999, "Las capas en la gráfica")):
+            if key in body:
+                v = body[key]
+                if empty(v):
+                    out.pop(key, None)
+                else:
+                    try:
+                        n = int(str(v).strip())
+                    except ValueError:
+                        raise HTTPException(400, f"{label} debe ser «auto» o un número entero.") from None
+                    if not lo <= n <= hi:
+                        raise HTTPException(400, f"{label} debe estar entre {lo} y {hi}.")
+                    out[key] = n
+        if "system_prompt" in body:
+            v = body["system_prompt"]
+            if v is None or not str(v).strip():
+                out.pop("system_prompt", None)
+            else:
+                if not isinstance(v, str):
+                    raise HTTPException(400, "Las instrucciones deben ser texto.")
+                if len(v) > 4000:
+                    raise HTTPException(400, "Las instrucciones del modelo son demasiado largas (máximo 4000 caracteres).")
+                out["system_prompt"] = v.strip()
+        if "draft" in body and empty(body["draft"]):
+            out.pop("draft", None)   # activar un borrador sólo se hace midiendo (POST /api/models/local/draft)
+        return out
+
+    def _save_model_settings(name: str, st: dict) -> None:
+        allm = dict(cfg["local_model_settings"] or {}) if isinstance(cfg["local_model_settings"], dict) else {}
+        if st:
+            allm[name] = st
+        else:
+            allm.pop(name, None)
+        cfg.set("local_model_settings", allm)
+
+    @app.get("/api/models/local/settings")
+    async def local_model_settings_get(name: str):
+        m = _downloaded_model(name)
+        allm = cfg["local_model_settings"] if isinstance(cfg["local_model_settings"], dict) else {}
+        loaded = any(s.model_path and Path(s.model_path).name == m["name"] and s.state in ("ready", "loading")
+                     for s in llama.slots)
+        return {"name": m["name"], "settings": dict(allm.get(m["name"]) or {}), "loaded": loaded}
+
+    @app.put("/api/models/local/settings")
+    async def local_model_settings_put(name: str, body: dict):
+        m = _downloaded_model(name)
+        allm = cfg["local_model_settings"] if isinstance(cfg["local_model_settings"], dict) else {}
+        st = _clean_model_settings(body or {}, dict(allm.get(m["name"]) or {}))
+        _save_model_settings(m["name"], st)
+        loaded = any(s.model_path and Path(s.model_path).name == m["name"] and s.state in ("ready", "loading")
+                     for s in llama.slots)
+        return {"ok": True, "name": m["name"], "settings": st, "loaded": loaded,
+                "message": ("Guardado. El contexto y la gráfica se aplican la próxima vez que se cargue el modelo."
+                            if loaded else "Guardado.")}
+
+    async def _local_ready(seconds: int = 240) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            if llama.ready:
+                return True
+            if llama.state == "error":
+                return False
+            await asyncio.sleep(0.3)
+        return llama.ready
+
+    @app.post("/api/models/local/speed")
+    async def local_model_speed(body: dict):
+        """Mide los tok/s del modelo (lo carga si hace falta) y guarda el resultado para el selector."""
+        m = _downloaded_model(body.get("name"))
+        slot = llama.slot_of(m["path"])
+        if slot and slot.ready:
+            llama.active_idx = llama.slots.index(slot)
+        else:
+            await llama.load(m["path"])
+            if not await _local_ready(240):
+                raise HTTPException(409, f"No se pudo cargar el modelo para medirlo: {llama.error or 'tardó demasiado'}")
+        bench = await llama.quick_bench(64)
+        if not bench:
+            raise HTTPException(409, "No se pudo medir: el modelo no responde.")
+        rec = {"tps": bench.get("tokens_per_second"), "prompt_tps": bench.get("prompt_per_second"),
+               "date": time.strftime("%Y-%m-%d %H:%M"), "engine": bench.get("engine") or "cpu"}
+        tests = dict(cfg["local_speed_tests"] or {}) if isinstance(cfg["local_speed_tests"], dict) else {}
+        tests[m["name"]] = rec
+        cfg.set("local_speed_tests", tests)
+        return {"ok": True, "name": m["name"], **rec}
+
+    @app.get("/api/models/local/draft")
+    async def local_model_draft_options(name: str):
+        """Modelos de la misma familia, más pequeños, que valen como borrador; y si el motor lo admite."""
+        m = _downloaded_model(name)
+        fam = _model_family(m["name"])
+        cands = [x["name"] for x in hub.local_models()
+                 if not x["mmproj"] and not x.get("partial") and x["name"] != m["name"]
+                 and x["size"] < m["size"] and _model_family(x["name"]) == fam]
+        binary = find_llama_server(cfg["llama_server_path"])
+        supported = bool(binary and await asyncio.to_thread(draft_flags, binary))
+        cur = ((cfg["local_model_settings"] or {}).get(m["name"]) or {}).get("draft") or ""
+        return {"name": m["name"], "family": fam, "candidates": cands, "supported": supported, "current": cur}
+
+    @app.post("/api/models/local/draft")
+    async def local_model_draft(body: dict):
+        """Prueba un modelo borrador: mide sin él y con él, y SÓLO lo activa si la escritura mejora un 10 % o más."""
+        m = _downloaded_model(body.get("name"))
+        draft = str(body.get("draft") or "").strip()
+        allm = cfg["local_model_settings"] if isinstance(cfg["local_model_settings"], dict) else {}
+        st = dict(allm.get(m["name"]) or {})
+        if not draft:
+            st.pop("draft", None)
+            _save_model_settings(m["name"], st)
+            return {"ok": True, "enabled": False, "message": "Borrador quitado."}
+        d = _downloaded_model(draft)
+        if _model_family(d["name"]) != _model_family(m["name"]) or d["size"] >= m["size"]:
+            raise HTTPException(400, "El borrador debe ser un modelo más pequeño de la misma familia.")
+        binary = find_llama_server(cfg["llama_server_path"])
+        if not binary or not await asyncio.to_thread(draft_flags, binary):
+            raise HTTPException(409, "El motor llama.cpp instalado no admite modelo borrador. Actualízalo en Modelos → Motor.")
+        previous = st.get("draft") or ""
+
+        async def measure(use: str) -> float | None:
+            await llama.load(m["path"], draft=use)
+            if not await _local_ready(240):
+                return None
+            r = await llama.quick_bench(64)
+            return float((r or {}).get("tokens_per_second") or 0) or None
+
+        base = await measure("")
+        with_draft = await measure(d["name"]) if base else None
+        enabled = bool(base and with_draft and with_draft >= base * 1.10)
+        if enabled:
+            st["draft"] = d["name"]
+            _save_model_settings(m["name"], st)
+            message = f"Activado: {with_draft:.1f} tok/s con borrador frente a {base:.1f} sin él."
+        else:
+            await llama.load(m["path"], draft=previous or "")   # se deja el modelo como estaba
+            if base is None or with_draft is None:
+                message = "No se pudo medir con el borrador; no se activa."
+            else:
+                message = f"No mejora ({with_draft:.1f} vs {base:.1f} tok/s); no se activa."
+        return {"ok": True, "enabled": enabled, "message": message, "base_tps": base, "draft_tps": with_draft}
+
+    @app.delete("/api/models/local/draft")
+    async def local_model_draft_delete(name: str):
+        m = _downloaded_model(name)
+        allm = cfg["local_model_settings"] if isinstance(cfg["local_model_settings"], dict) else {}
+        st = dict(allm.get(m["name"]) or {})
+        st.pop("draft", None)
+        _save_model_settings(m["name"], st)
+        return {"ok": True, "message": "Borrador quitado."}
 
     @app.delete("/api/models/local")
     async def delete_local(path: str):
-        if llama.model_path and Path(llama.model_path).resolve() == Path(path).resolve():
-            await llama.unload()
+        slot = llama.slot_of(path)
+        if slot:
+            await slot.unload()   # sólo la ranura de ese modelo: el otro cargado sigue vivo
         try:
             hub.delete_local(path)
         except ValueError as e:

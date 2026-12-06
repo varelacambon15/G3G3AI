@@ -38,8 +38,9 @@ def _logger_tail(data_dir: Path, lines: int = TAIL) -> str:
 
 def _secret_values(cfg) -> list[str]:
     vals: list[str] = []
-    for key in ("token", "hf_token", "web_api_key", "sync_key", "github_token", "cloud_password",
-                "lock_pin_hash", "lock_pin_salt", "lock_webauthn"):
+    from .config import SECRET_KEYS
+    for key in sorted(SECRET_KEYS | {"token", "hf_token", "web_api_key", "sync_key", "github_token",
+                                     "cloud_password", "lock_pin_hash", "lock_pin_salt", "lock_webauthn"}):
         v = cfg.get(key)
         if v:
             vals.append(str(v))
@@ -49,7 +50,15 @@ def _secret_values(cfg) -> list[str]:
     for peer in cfg.get("sync_peers") or []:
         if isinstance(peer, dict) and peer.get("key"):
             vals.append(str(peer["key"]))
+    # Conectores MCP: sus líneas guardan variables de entorno con tokens (NOTION_TOKEN=…, HEADER_X_API_KEY=…).
+    for line in cfg.get("mcp_servers") or []:
+        for m in _ENV_SECRET.finditer(str(line)):
+            vals.append(m.group(2))
     return sorted({v for v in vals if v and v != MASK}, key=len, reverse=True)
+
+
+# VAR=valor de un conector cuyo nombre indica un secreto (el valor acaba en espacio, coma o «]»)
+_ENV_SECRET = re.compile(r"\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)[A-Z0-9_]*)=([^\s,\]]+)")
 
 
 def _redact(text: str, secrets: list[str]) -> str:
@@ -60,6 +69,8 @@ def _redact(text: str, secrets: list[str]) -> str:
     text = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-]+", r"\1" + MASK, text)
     text = re.sub(r"(?i)\b((?:api[_-]?key|token|password|contrase[ñn]a|secret)\s*[=:]\s*)\S+",
                   r"\1" + MASK, text)
+    text = _ENV_SECRET.sub(lambda m: f"{m.group(1)}={MASK}", text)
+    text = re.sub(r"(\w+://[^:/\s@]+:)[^@\s]+@", r"\1" + MASK + "@", text)   # usuario:contraseña@ en URLs
     return text
 
 

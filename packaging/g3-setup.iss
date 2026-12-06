@@ -36,22 +36,22 @@ CloseApplications=no
 DisableDirPage=no
 
 [Components]
-Name: "gemma"; Description: "Gemma 4 E2B — modelo ligero para probar y tareas básicas (~4,1 GB + visión). Si lo desmarcas, G3 abrirá el recomendador de modelos en el primer arranque."; Types: custom; Flags: checkablealone
+Name: "gemma"; Description: "Opcional: Gemma 4 E2B, modelo local ligero para probar y tareas básicas (unos 4 GB con su visión; sólo se descarga si lo marcas). Si no, G3 te recomendará modelos según tu equipo."; Flags: checkablealone
 Name: "extras/llamacpu"; Description: "Motor llama.cpp (CPU) (~30 MB)"; Types: custom
 Name: "extras/llamavulkan"; Description: "Motor llama.cpp (Vulkan, GPU AMD/Intel/NVIDIA) (~35 MB)"; Types: custom
 Name: "extras/whisper"; Description: "whisper.cpp + modelo small: dictado y transcripción local (~260 MB)"; Types: custom
-Name: "extras/piper"; Description: "Piper + voz en español (licencia MIT, permite redistribuir) (~180 MB)"; Types: custom
+Name: "extras/piper"; Description: "Piper + voz en español (licencia MIT, permite redistribuir) (~180 MB) — aún no lo usa G3: para una próxima versión"
 Name: "extras/ffmpeg"; Description: "FFmpeg: audio y vídeo (~90 MB)"; Types: custom
 Name: "extras/node"; Description: "Node.js LTS portátil (~60 MB)"; Types: custom
 Name: "extras/chromium"; Description: "Chromium de Playwright: navegador para automatizar (~160 MB)"; Types: custom
-Name: "extras/embeddings"; Description: "Modelo de embeddings (nomic-embed-text, Apache-2.0): búsqueda semántica local (~90 MB)"; Types: custom
+Name: "extras/embeddings"; Description: "Modelo de embeddings (nomic-embed-text, Apache-2.0): búsqueda semántica local (~90 MB) — aún no lo usa G3: para una próxima versión"
 Name: "extras/sd"; Description: "stable-diffusion.cpp: imágenes locales (~25 MB)"; Types: custom
 Name: "extras/python"; Description: "Python portátil (~60 MB)"; Types: custom
 Name: "extras/git"; Description: "Git portátil (MinGit) (~40 MB)"; Types: custom
-Name: "extras/tesseract"; Description: "Tesseract OCR + español (opcional) (~75 MB)"; Types: custom
-Name: "extras/pandoc"; Description: "Pandoc: conversión de documentos (opcional) (~40 MB)"; Types: custom
+Name: "extras/tesseract"; Description: "Tesseract OCR + español (opcional) (~75 MB) — aún no lo usa G3: para una próxima versión"
+Name: "extras/pandoc"; Description: "Pandoc: conversión de documentos (opcional) (~40 MB) — aún no lo usa G3: para una próxima versión"
 Name: "extras/uv"; Description: "uv: paquetes de Python ultrarrápido (opcional) (~35 MB)"; Types: custom
-Name: "extras/kokoro"; Description: "Kokoro: voz local mejorada (opcional, Apache-2.0) (~400 MB)"; Types: custom
+Name: "extras/kokoro"; Description: "Kokoro: voz local mejorada (opcional, Apache-2.0) (~400 MB) — aún no lo usa G3: para una próxima versión"
 
 [Tasks]
 Name: "desktopicon"; Description: "Crear un acceso directo en el escritorio"; Flags: unchecked
@@ -167,10 +167,11 @@ function CerrarG3(): Boolean;
 var
   R: Integer;
 begin
-  // Cierra G3 de forma ordenada (CloseMainWindow) y, si sigue abierto, lo termina.
+  // Cierra G3 (y el G3G3AI.exe antiguo) de forma ordenada (CloseMainWindow) y, si sigue abierto, termina el
+  // árbol entero de procesos: así no queda ningún llama-server con el modelo en memoria ocupando el puerto.
   Exec(ExpandConstant('{sys}\cmd.exe'), '/C powershell -NoProfile -WindowStyle Hidden -Command ' +
-    '"Get-Process G3 -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.CloseMainWindow() }; ' +
-    'Start-Sleep 4; Get-Process G3 -ErrorAction SilentlyContinue | Stop-Process -Force"',
+    '"Get-Process G3,G3G3AI -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.CloseMainWindow() }; ' +
+    'Start-Sleep 4; Get-Process G3,G3G3AI -ErrorAction SilentlyContinue | ForEach-Object { taskkill /F /T /PID $_.Id | Out-Null }"',
     '', SW_HIDE, ewWaitUntilTerminated, R);
   Result := True;
 end;
@@ -283,6 +284,7 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
+  CerrarG3();   // G3 suele seguir en la bandeja: cerrarlo antes de borrar nada
   // Por defecto SÍ se conservan las conversaciones y los ajustes (viven fuera de la carpeta del programa)
   if MsgBox('¿Quieres conservar tus conversaciones y ajustes de G3?' + #13#10 +
             '(Sí = conservar. Los datos viven fuera de la carpeta del programa y no se tocan al desinstalar.)',

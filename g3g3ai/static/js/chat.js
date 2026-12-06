@@ -838,9 +838,13 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   for (const t of extra.teams || []) frag.append(teamProposalCard(t, extra.msgId));
   const outs = [...new Set(extra.files || [])];
   if (outs.length) frag.append(h("div", { class: "file-cards" }, outs.map(fileCard)));
-  const imgs = extra.images || [];
+  // Lo generado llega por el mismo canal: imágenes en miniatura; música y vídeo con su reproductor.
+  const gen = extra.images || [];
+  const mediaKind = (p) => /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/i.test(p) ? "audio" : /\.(mp4|webm|mov|mkv)$/i.test(p) ? "video" : "";
+  const imgs = gen.filter((p) => !mediaKind(p));
   if (imgs.length) frag.append(h("div", { class: "gen-images" }, imgs.map((p) =>
     h("a", { href: fileUrl(p), target: "_blank", title: p }, h("img", { src: fileUrl(p), alt: "imagen generada", loading: "lazy" })))));
+  for (const p of gen.filter(mediaKind)) frag.append(mediaPlayer(p, mediaKind(p)));
   return frag;
 }
 // ‹ 2/3 › para cambiar entre versiones (editar o regenerar guarda la anterior como rama)
@@ -1500,7 +1504,7 @@ function updateWaitText(root, content, reasoning, tools, extra) {
 }
 
 // Un error no debe dejar la respuesta en blanco: queda en la conversación con su causa y un botón para reintentar
-function showChatError(msg, retry = null) {
+function showChatError(msg, retry = null, offline = null) {
   $("#chat-error")?.remove();
   const pe = providerError(msg);
   const card = h("div", { id: "chat-error", class: "chat-error" },
@@ -1517,6 +1521,18 @@ function showChatError(msg, retry = null) {
           send(retry.text, retry.attachments);
         } else send("", [], true);
       } }, ico("retry"), "Reintentar"),
+      offline?.model ? h("button", { class: "primary small", title: "Sin conexión con la nube: responde con un modelo de este equipo",
+        onclick: () => {
+          card.remove();
+          if (S.streaming) return;
+          S.modelOverride = { provider: "local", model: offline.model };   // sólo para este envío; no cambia tu selección
+          if (retry) {
+            if (retry.text && input.value.trim() === retry.text.trim()) { input.value = ""; input.dispatchEvent(new Event("input")); }
+            const keep = S.attachments.filter((a) => !retry.attachments.includes(a.path));
+            if (keep.length !== S.attachments.length) { S.attachments = keep; renderAttachments(); }
+            send(retry.text, retry.attachments);
+          } else send("", [], true);
+        } }, "Responder con " + String(offline.model).replace(/\.gguf$/i, "")) : null,
       /modelo local|Modelos/i.test(msg) ? h("button", { class: "primary small", onclick: () => { card.remove(); setView("models"); } }, "Abrir Modelos") : null,
       h("button", { class: "ghost small", onclick: () => { card.remove(); retryWithNewModel(); } }, "Cambiar de modelo"),
       h("button", { class: "ghost small", onclick: () => { card.remove(); openDiagnostics(); } }, "Diagnosticar")));
@@ -1594,7 +1610,8 @@ function stopActive() {
 }
 async function send(text, attachments, isContinue = false, attach = null) {
   $("#chat-error")?.remove();
-  const { provider, model } = currentModel();
+  const { provider, model } = S.modelOverride || currentModel();
+  S.modelOverride = null;
   const box = $("#messages");
   if (!S.conv?.messages?.length) { box.innerHTML = ""; $("#view-chat").classList.remove("is-empty"); $("#welcome-ideas")?.remove(); }
   if (!attach && (text || attachments.length)) {
@@ -1670,7 +1687,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "compacted") extra.compacted = ev.messages;
       else if (ev.type === "route_fallback") extra.fallbacks.push(ev.message);
       else if (ev.type === "budget") toast(ev.pct >= 100 ? `Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000, ev.pct >= 100 ? "warn" : "info");
-      else if (ev.type === "error") errorMsg = ev.message;
+      else if (ev.type === "error") { errorMsg = ev.message; streamState.offline = ev.offline_fallback || null; }
       else if (ev.type === "done") { streamState.gotDone = true; streamState.stopped = !!ev.stopped; streamState.reconnecting(false); }
       if (S.code && (ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "todos")) {
         renderCodePanel({ tools, todos: extra.todos }); if (ev.type === "tool_result") refreshChanges();
@@ -1739,7 +1756,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
         toast(errorMsg ? `No se pudo completar la respuesta en «${title}»` : `Respuesta lista en «${title}»`, 6000);
       }
     }
-    if (errorMsg && (here || !live.conv)) showChatError(errorMsg, earlyFailure ? { text, attachments } : null);
+    if (errorMsg && (here || !live.conv)) showChatError(errorMsg, earlyFailure ? { text, attachments } : null, streamState.offline || null);
     const secs = Math.round((Date.now() - extra.t0) / 1000);
     if ((document.hidden || !document.hasFocus()) && (errorMsg || secs >= 20)) {
       systemNotify(errorMsg ? "G3: no se pudo responder" : "G3 ha respondido",

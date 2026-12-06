@@ -2,7 +2,7 @@
 # Uso: doble clic en packaging\compilar-windows.bat  (o: powershell -ExecutionPolicy Bypass -File packaging\compilar-windows.ps1)
 # Resultado en la carpeta dist:
 #   G3-Setup-<versión>.exe        instalador (Inno Setup 6.5+; si falta, avisa y genera sólo el zip)
-#   G3-windows-portable.zip       versión portátil: programa + todos los extras + Gemma 4 E2B con visión
+#   G3-windows-portable.zip       versión portátil: programa + todos los extras (Gemma 4 E2B se descarga al primer uso: GitHub no admite archivos de más de 2 GB)
 param()
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -46,7 +46,7 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\G3\G3.exe")) { throw "Falló l
 $version = (Select-String -Path "g3g3ai\__init__.py" -Pattern '__version__ = "([^"]+)"').Matches[0].Groups[1].Value
 Write-Host "Versión: $version"
 
-Paso "Descargando los extras y Gemma 4 E2B para el zip portátil"
+Paso "Descargando los extras para el zip portátil"
 if (Test-Path "dist\portable") { Remove-Item -Recurse -Force "dist\portable" }
 New-Item -ItemType Directory -Path "dist\portable" | Out-Null
 Copy-Item -Path "dist\G3\*" -Destination "dist\portable" -Recurse -Force

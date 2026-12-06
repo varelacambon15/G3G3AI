@@ -22,6 +22,19 @@ const FIELDS = [
   ["sd_steps", "Local: pasos", "number", "1–4 para modelos «turbo»; 20–30 para modelos normales."],
   ["sd_cfg", "Local: CFG", "number", "1.0 para «turbo»; ~7 para modelos normales."],
   ["sd_max_side", "Local: tamaño máximo (px)", "number", "En equipos modestos, 512 es razonable; más grande tarda mucho más."],
+  ["music_provider", "Música: proveedor", "mediaprov", "Replicate y fal.ai alojan muchos modelos de música (necesitan su clave, abajo). «Local» usa un comando tuyo. Pide a la IA «hazme una música…»."],
+  ["music_model", "Música: modelo", "text", "Replicate: propietario/nombre (p. ej. meta/musicgen) · fal.ai: como en su web (p. ej. fal-ai/stable-audio)."],
+  ["music_command", "Música local: comando", "text", "Sólo con «Local». Debe escribir el archivo en {output}; también puede usar {prompt} y {duration}. Se ejecuta sin consola de comandos."],
+  ["music_input", "Música: parámetros extra (JSON)", "text", "Opcional, p. ej. {\"model_version\": \"stereo-large\"}. Se añaden a la petición."],
+  ["music_dir", "Carpeta de música", "text", "Vacío = carpeta de imágenes\musica"],
+  ["video_provider", "Vídeo: proveedor", "mediaprov", "Generar vídeo con IA suele costar dinero y tardar minutos. El montaje local (imágenes + audio → vídeo) lo hace la IA con FFmpeg desde «Programas del PC»."],
+  ["video_model", "Vídeo: modelo", "text", "Replicate: propietario/nombre (p. ej. minimax/video-01) · fal.ai: como en su web."],
+  ["video_confirm", "Pedir confirmación antes de generar un vídeo", "checkbox", "Con «Control total» no se pregunta."],
+  ["video_input", "Vídeo: parámetros extra (JSON)", "text", "Opcional. Se añaden a la petición."],
+  ["video_dir", "Carpeta de vídeos", "text", "Vacío = carpeta de imágenes\videos"],
+  ["replicate_api_key", "Clave de Replicate", "password", "replicate.com → Account settings → API tokens."],
+  ["fal_api_key", "Clave de fal.ai", "password", "fal.ai → Dashboard → Keys."],
+  ["media_timeout_min", "Música y vídeo: tiempo máximo (min)", "number", "Si el proveedor tarda más, se cancela el trabajo."],
   ["router_mode", "Modo Auto: estrategia", "router"],
   ["router_fast", "Modo Auto: modelo rápido", "model", "Normalmente el local (gratis, privado)."],
   ["router_strong", "Modo Auto: modelo potente", "model", "Normalmente una API (DeepSeek, Claude…). Se usa para código, análisis, documentos largos y el modo agente."],
@@ -34,6 +47,8 @@ const FIELDS = [
   ["llama_threads", "Hilos (0 = auto)", "number"],
   ["llama_gpu_layers", "Capas en GPU", "number", "0 = sólo procesador. >0 usa el motor Vulkan (Intel, AMD o NVIDIA); 99 = todas las capas. También acepta «auto»."],
   ["llama_idle_unload", "Liberar el modelo tras inactividad (min)", "number", "0 = nunca. Pasado ese tiempo sin usarlo se cierra para dejar libre la memoria, avisando en Modelos."],
+  ["local_max_loaded", "Modelos locales cargados a la vez (0 = auto)", "number", "1 = uno (de toda la vida). 2 = dos a la vez: el del chat y un segundo que queda residente si caben en memoria; si no caben, se libera el que llevase más tiempo sin usarse. 0 = automático: 1 en equipos con menos de 16 GB de RAM y 2 en el resto."],
+  ["local_helper_for_small", "Usar el segundo modelo en tareas pequeñas", "checkbox", "Si tienes dos modelos cargados, el segundo (el más pequeño, normalmente) se encarga de los títulos de las conversaciones y otras tareillas, sin molestar al que responde el chat. Desactivado = nunca se usa sin pedirlo."],
   ["llama_extra_args", "Argumentos extra de llama-server", "text", "p.ej. --flash-attn on --cache-type-k q8_0"],
   ["autoload_last_model", "Cargar el último modelo al arrancar", "checkbox"],
   ["full_control", "Control total del ordenador", "checkbox", "La IA puede leer, mover y modificar archivos en cualquier carpeta y ejecutar cualquier comando (SSH, scripts, programas) sin preguntar. Salvaguardas: lo destructivo (formatear, borrar el sistema) sigue bloqueado; tocar claves, contraseñas o correo siempre te pide confirmación; los cambios de archivos se pueden deshacer. Las tareas programadas no se ven afectadas."],
@@ -66,6 +81,7 @@ const FIELDS = [
   ["voice_binary", "Ruta de whisper-cli", "text", "Vacío = autodetectar (edición completa, ~/.local/share/g3g3ai/whisper o el PATH)."],
   ["github_token", "Token de GitHub (opcional)", "password", "Permite a la IA leer issues, PR y CI, y —pidiendo permiso— crear issues y pull requests. Crea uno en github.com/settings/tokens con acceso a los repos que quieras."],
   ["agent_temperature", "Modelos locales: temperatura con herramientas", "number", "Más baja = llamadas a herramientas más fiables. 0.2–0.4 suele ir bien."],
+  ["local_only", "Solo modelos locales (sin nube)", "checkbox", "Oculta los proveedores de la nube y el servidor se niega a usarlos en chat, tareas, equipo y comparar. Si falla la conexión con un proveedor, se puede cambiar a un modelo local con un botón."],
   ["local_thinking", "Modelos locales: dejarles «pensar»", "checkbox", "Qwen3 y similares razonan antes de responder: mejor en problemas difíciles pero mucho más lento. Desactivado = respuestas directas."],
   ["agent_profile", "Exigencia del agente según el modelo", "profile", "Automático ajusta herramientas y reglas a la potencia del modelo (pequeño, mediano, grande). Fuérzalo si un modelo local rinde mejor o peor de lo esperado."],
   ["localhost_without_token", "Este mismo ordenador entra sin contraseña", "checkbox"],
@@ -328,6 +344,8 @@ async function loadSettings() {
   loadMemory();
   renderSync();
   renderDevtools();
+  renderPcApps();
+  renderMediaTest();
   renderUsage(); renderCloud();
   renderLock();
   renderMcp();
@@ -377,6 +395,11 @@ async function loadSettings() {
       for (const p of S.settings.providers.filter((p) => p.enabled && p.type !== "anthropic")) opts.push([p.id, p.name]);
       inp = selectEl(key, v || "", opts);
     }
+    else if (type === "mediaprov") {
+      const opts = [["", "Desactivado"], ["replicate", "Replicate (clave)"], ["fal", "fal.ai (clave)"]];
+      if (key === "music_provider") opts.push(["local", "Local (un comando de este equipo)"]);
+      inp = selectEl(key, v || "", opts);
+    }
     else if (type === "imgmode") inp = selectEl(key, v, [["auto", "Automático"], ["images", "/images/generations (OpenAI, Gemini…)"], ["chat", "Chat con imágenes (OpenRouter)"]]);
     else if (type === "imgsize") inp = selectEl(key, v, [["1024x1024", "Cuadrada 1024×1024"], ["1024x1536", "Vertical 1024×1536"], ["1536x1024", "Horizontal 1536×1024"], ["512x512", "Pequeña 512×512"]]);
     else if (type === "profile") inp = selectEl(key, v || "auto", [["auto", "Automático (según el modelo)"], ["small", "Modelo pequeño: pocas herramientas, un paso a la vez"], ["standard", "Mediano: método completo"], ["full", "Grande: método completo + trabajo en profundidad"]]);
@@ -411,20 +434,21 @@ const ADVANCED_KEYS = new Set(("context_budget vision_fallback memory_api image_
   "sd_steps sd_cfg sd_max_side llama_server_path llama_extra_args llama_gpu_layers llama_threads llama_idle_unload models_dir agent_max_steps " +
   "agent_workdir ai_game_write blocked_paths command_sandbox agent_profile command_allow model_prices localhost_without_token " +
   "port host llama_port hf_token agent_temperature image_model web_api_key voice_binary desktop_quick_hotkey " +
-  "desktop_actions_hotkey desktop_capture_hotkey quick_actions").split(" "));
+  "desktop_actions_hotkey desktop_capture_hotkey quick_actions music_input music_dir video_input video_dir media_timeout_min").split(" "));
 // Las 5 pestañas de Ajustes (lote 17): General · Modelos y proveedores · Permisos · Datos y dispositivos · Avanzado.
 // Cada campo va a la suya; las claves de configuración no cambian.
 const SETTINGS_SECTION = {};
 for (const [sec, keys] of Object.entries({
-  models: "context_budget vision_fallback temperature max_tokens image_provider image_model image_mode image_size image_dir sd_steps sd_cfg sd_max_side router_mode router_fast router_strong models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_idle_unload llama_extra_args autoload_last_model agent_temperature local_thinking voice_engine voice_language voice_binary hf_token",
+  models: "context_budget vision_fallback temperature max_tokens router_mode router_fast router_strong models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_idle_unload llama_extra_args autoload_last_model local_max_loaded local_helper_for_small local_only agent_temperature local_thinking hf_token",
+  media: "image_provider image_model image_mode image_size image_dir sd_steps sd_cfg sd_max_side voice_engine voice_language voice_binary music_provider music_model music_command music_input music_dir video_provider video_model video_confirm video_input video_dir replicate_api_key fal_api_key media_timeout_min",
   perms: "full_control file_roots ai_write publish_confirm ai_commands ai_email ai_mcp agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile",
   data: "monthly_budget_usd budget_monthly budget_hard_stop model_prices upload_max_mb undo_max_mb undo_max_days mail_paths mcp_servers mcp_default_model github_token web_mode web_provider web_api_key localhost_without_token port host llama_port",
   advanced: "memory_api desktop_quick_hotkey desktop_actions_hotkey desktop_capture_hotkey quick_actions",
 })) for (const k of keys.split(" ")) SETTINGS_SECTION[k] = sec;
-const SETTINGS_TITLES = { general: "General", models: "Modelos y proveedores", perms: "Permisos", data: "Datos y dispositivos", advanced: "Avanzado" };
+const SETTINGS_TITLES = { general: "General", models: "Modelos y proveedores", perms: "Permisos", data: "Datos y dispositivos", media: "Multimedia", advanced: "Avanzado" };
 // Compatibilidad: los nombres antiguos de pestaña siguen funcionando (atajos, diagnóstico, app Android…).
-const STAB_ALIAS = { providers: "models", local: "models", agent: "perms", mail: "data", access: "data",
-  profiles: "advanced", general: "general", models: "models", perms: "perms", data: "data", advanced: "advanced" };
+const STAB_ALIAS = { providers: "models", local: "models", agent: "perms", mail: "data", access: "data", multimedia: "media",
+  profiles: "advanced", general: "general", models: "models", perms: "perms", data: "data", media: "media", advanced: "advanced" };
 // Buscar entre todas las opciones (de cualquier pestaña, también las avanzadas)
 const norm = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 // Resaltado de la coincidencia dentro de los textos de las opciones (nunca dentro de controles)
@@ -543,6 +567,68 @@ async function renderDevtools(refresh = false) {
   box.append(h("div", { class: "row end" }, h("button", { class: "ghost small", onclick: () => renderDevtools(true) }, "Volver a comprobar")));
   clearTimeout(devTimer);
   if (st.status === "running" && S.view === "settings") devTimer = setTimeout(() => renderDevtools(true), 2500);
+}
+
+// --- Probar música y vídeo (Multimedia) ------------------------------------------------------------
+const MEDIA_SAMPLES = { music: ["Música", "calm lo-fi piano loop, warm and relaxed", 8], video: ["Vídeo", "a paper boat floating on a calm lake at sunset, gentle camera pan", 4] };
+async function renderMediaTest() {
+  const box = $("#media-test-box"); if (!box) return;
+  let st = {};
+  try { st = await api("/api/media/status"); } catch { box.replaceChildren(h("p", { class: "muted" }, "No se pudo leer el estado.")); return; }
+  box.replaceChildren(...Object.entries(MEDIA_SAMPLES).map(([kind, [label, prompt, secs]]) => {
+    const s = st[kind] || {};
+    const b = h("button", { class: "ghost small", disabled: !s.available,
+      title: s.available ? `${s.provider} · ${s.model || "comando local"}` : "Elige proveedor, modelo y clave abajo y guarda" },
+      s.available ? `Probar ${label.toLowerCase()} (${s.provider})` : `${label}: sin configurar`);
+    b.onclick = async () => {
+      if (kind === "video" && !(await uiConfirm("Generar un vídeo de prueba suele costar dinero en el proveedor. ¿Seguir?"))) return;
+      const out = $("#media-test-out");
+      b.disabled = true; out.replaceChildren(h("p", { class: "muted" }, `Generando ${label.toLowerCase()}… puede tardar unos minutos.`));
+      try {
+        const r = await api("/api/media/generate", { method: "POST", body: { kind, prompt, duration: secs } });
+        out.replaceChildren(mediaPlayer(r.path, kind === "music" ? "audio" : "video"));
+      } catch (e) { out.replaceChildren(h("p", { class: "muted" }, "Error: " + e.message)); }
+      b.disabled = false;
+    };
+    return b;
+  }));
+}
+
+// --- Programas del PC (Multimedia) ---------------------------------------------------------------
+async function renderPcApps(refresh = false) {
+  const box = $("#pcapps-box"); if (!box) return;
+  let d;
+  try { d = await api("/api/pcapps" + (refresh ? "?refresh=true" : "")); }
+  catch (e) { box.textContent = e.message; return; }
+  box.innerHTML = "";
+  const manuales = d.paths || {};
+  const ul = h("ul", { class: "list" });
+  for (const app of d.apps) {
+    const ruta = app.path || manuales[app.id] || "";
+    const inp = h("input", { type: "text", class: "grow", value: ruta, "data-app": app.id,
+      placeholder: app.path ? "" : "No detectado: escribe aquí la ruta completa del ejecutable", "aria-label": "Ruta de " + app.name });
+    ul.append(h("li", {},
+      h("span", { class: "name", title: app.desc || "" }, app.name),
+      h("span", { class: "badge " + (app.path ? "ok" : "") },
+        app.path ? [ico("check"), " " + (app.version ? "v" + app.version : "detectado")] : "no detectado"),
+      inp));
+  }
+  box.append(ul,
+    h("div", { class: "row end" },
+      h("button", { class: "ghost small", onclick: () => { box.innerHTML = ""; box.append(h("p", { class: "muted" }, "Buscando programas…")); renderPcApps(true); } }, ico("retry"), "Volver a buscar"),
+      h("button", { class: "primary small", onclick: savePcApps }, "Guardar rutas")),
+    h("p", { class: "hint" }, "La IA usa estos programas en segundo plano para renderizar, convertir o exportar (p. ej. Blender con «run_app»). El resultado se muestra en el chat. Las rutas que escribas aquí se guardan en este equipo y no viajan a tus otros dispositivos."));
+}
+
+async function savePcApps() {
+  const paths = {};
+  $$("#pcapps-box input[data-app]").forEach((i) => { paths[i.dataset.app] = i.value.trim(); });
+  try {
+    const d = await api("/api/pcapps", { method: "PUT", body: { paths } });
+    S.settings.pc_apps_paths = d.paths;
+    await renderPcApps();
+    toast("Rutas guardadas");
+  } catch (e) { toast(e.message, 6000); }
 }
 
 // --- Sincronización entre equipos -------------------------------------------------------------
@@ -798,7 +884,7 @@ async function saveSettings(quiet = false) {
     const el = f.elements[key] || document.querySelector(`#router-box [name="${key}"]`);
     if (!el) continue;   // campos que esta plataforma no pinta (p. ej. bandeja fuera de Windows): no se envían
     if (type === "checkbox") out[key] = el.checked;
-    else if (["perm", "router", "model", "sandbox", "profile", "webmode", "webprov", "voiceeng", "imgprov", "imgmode", "imgsize"].includes(type)) out[key] = el.value;
+    else if (["perm", "router", "model", "sandbox", "profile", "webmode", "webprov", "voiceeng", "imgprov", "imgmode", "imgsize", "mediaprov"].includes(type)) out[key] = el.value;
     else if (type === "number") out[key] = el.value === "" ? 0 : Number(el.value);
     else if (type === "lines") out[key] = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
     else out[key] = el.value;

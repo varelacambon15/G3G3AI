@@ -28,6 +28,24 @@ $("#image-btn").addEventListener("click", () => {
   if (!input.value.startsWith("/imagen ")) input.value = "/imagen " + input.value;
   input.focus(); toast("Describe la imagen y pulsa Enviar (o pídeselo a la IA en el chat)", 3000);
 });
+// Música y vídeo: sólo se ofrecen si hay proveedor; si no, un acceso a Ajustes → Multimedia.
+async function refreshMediaButtons() {
+  let st = {};
+  try { st = await api("/api/media/status"); } catch { return; }
+  const any = !!(st.music?.available || st.video?.available);
+  $("#music-btn")?.classList.toggle("hidden", !st.music?.available);
+  $("#video-btn")?.classList.toggle("hidden", !st.video?.available);
+  $("#media-setup-btn")?.classList.toggle("hidden", any);
+}
+$("#plus-btn")?.addEventListener("click", () => refreshMediaButtons());
+for (const [id, text, hint] of [["music-btn", "Genera una música: ", "Describe la música (estilo, instrumentos, duración) y pulsa Enviar"],
+  ["video-btn", "Genera un vídeo: ", "Describe el vídeo (escena, movimiento, estilo) y pulsa Enviar"]]) {
+  $("#" + id)?.addEventListener("click", () => {
+    if (!input.value.startsWith(text)) input.value = text + input.value;
+    input.focus(); toast(hint, 3000);
+  });
+}
+$("#media-setup-btn")?.addEventListener("click", () => { setView("settings"); setTimeout(() => showSettingsTab("media"), 300); });
 const composer = $(".composer");
 composer.addEventListener("dragover", (e) => { e.preventDefault(); composer.classList.add("drop"); });
 composer.addEventListener("dragleave", () => composer.classList.remove("drop"));

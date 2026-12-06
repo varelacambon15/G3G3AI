@@ -232,7 +232,12 @@ class Updater:
         argline = " ".join(f'"{a}"' for a in args)
         argline_sh = " ".join(shlex.quote(a) for a in args)
         pid = os.getpid()
-        flags = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED_PROCESS | NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        # NEW_PROCESS_GROUP | CREATE_NO_WINDOW. Sin DETACHED_PROCESS: con él «timeout» falla y la espera gira sin pausa.
+        flags = 0x00000200 | 0x08000000
+        # cmd.exe lee los .cmd con la página de códigos de la consola, no en UTF-8: las rutas (p. ej. una carpeta de
+        # usuario con acentos) viajan por variables de entorno y el script sólo lleva texto ASCII.
+        env = {**os.environ, "G3_PID": str(pid), "G3_EXE": str(exe), "G3_EXE_NAME": exe.name,
+               "G3_DIR": str(exe.parent), "G3_NEW": str(new), "G3_ARGS": argline}
         modo = update_mode()
         if modo == "macos":
             stage = exe.parent / ".G3-actualizacion"
@@ -255,11 +260,11 @@ class Updater:
             script.write_text(
                 "@echo off\r\n"
                 ":wait\r\n"
-                f'tasklist /FI "PID eq {pid}" /NH | find /I "{exe.name}" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
-                f'start "" /wait "{new}" /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART\r\n'
-                f'del /F /Q "{new}" >nul 2>&1\r\n'
-                '(goto) 2>nul & del "%~f0"\r\n', encoding="utf-8")
-            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True)
+                'tasklist /FI "PID eq %G3_PID%" /NH | find /I "%G3_EXE_NAME%" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
+                'start "" /wait "%G3_NEW%" /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART\r\n'
+                'del /F /Q "%G3_NEW%" >nul 2>&1\r\n'
+                '(goto) 2>nul & del "%~f0"\r\n', encoding="ascii")
+            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True, env=env)
         elif sys.platform == "win32":
             # Portátil: descomprime el zip nuevo a una carpeta oculta y, al cerrarse la app,
             # lo copia encima conservando datos\ (el zip no la incluye).
@@ -271,18 +276,19 @@ class Updater:
                 z.extractall(stage)
             new.unlink(missing_ok=True)
             script = exe.parent / "g3-actualizar.cmd"
+            env["G3_STAGE"] = str(stage)
             script.write_text(
                 "@echo off\r\n"
                 ":wait\r\n"
-                f'tasklist /FI "PID eq {pid}" /NH | find /I "{exe.name}" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
-                f'robocopy "{stage}" "{exe.parent}" /E /NFL /NDL /NJH /NJS /NP\r\n'
+                'tasklist /FI "PID eq %G3_PID%" /NH | find /I "%G3_EXE_NAME%" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
+                'robocopy "%G3_STAGE%" "%G3_DIR%" /E /NFL /NDL /NJH /NJS /NP\r\n'
                 "if errorlevel 8 goto fin\r\n"
-                f'rmdir /S /Q "{stage}" >nul 2>&1\r\n'
-                f'start "" "{exe}" {argline}\r\n'
+                'rmdir /S /Q "%G3_STAGE%" >nul 2>&1\r\n'
                 ":fin\r\n"
+                'start "" "%G3_EXE%" %G3_ARGS%\r\n'          # se reabre G3 también si la copia falló
                 "timeout /t 3 /nobreak >nul\r\n"
-                '(goto) 2>nul & del "%~f0"\r\n', encoding="utf-8")
-            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True)
+                '(goto) 2>nul & del "%~f0"\r\n', encoding="ascii")
+            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True, env=env)
         else:
             # Portátil Linux: se cambia la carpeta entera conservando datos/
             import tarfile

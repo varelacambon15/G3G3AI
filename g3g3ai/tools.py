@@ -40,7 +40,8 @@ SCRATCH_EXT = {".py", ".js", ".ts", ".ps1", ".bat", ".cmd", ".sh", ".json", ".lo
 TOOL_RESULT_PREVIEW = 800
 # Los informes de delegación se guardan enteros en el historial: el chat los muestra en una tarjeta desplegable.
 # El navegador también: su snapshot entero cabe en la tarjeta y es lo que el usuario quiere comprobar.
-LONG_PREVIEW_TOOLS = {"team_delegate", "delegate", "delegate_edit", "browser"}
+LONG_PREVIEW_TOOLS = {"team_delegate", "delegate", "delegate_edit", "browser", "run_app"}
+MEDIA_TOOLS = {"generate_music": "music", "generate_video": "video"}
 LONG_RESULT_PREVIEW = 20_000
 APPROVAL_TIMEOUT = 900      # segundos: si nadie responde una aprobación, se cancela sola (margen para responder desde el móvil)
 COMMAND_TIMEOUT = 600       # segundos por defecto para un comando (máximo admitido 7200)
@@ -76,7 +77,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FILE_TOOLS = {"list_dir", "read_file", "search_files", "grep_files"}
 WRITE_TOOLS = {"write_file", "edit_file", "create_document", "mail_save_attachments"}
 PARALLEL_TOOLS = {"team_delegate", "delegate", "delegate_edit", "list_dir", "read_file", "search_files", "grep_files", "web_search", "fetch_url"}
-COMMAND_TOOLS = {"run_command", "build_exe"}
+COMMAND_TOOLS = {"run_command", "run_app", "build_exe"}
 WEB_TOOLS = {"web_search", "fetch_url"}
 MEMORY_TOOLS = {"memory_save", "memory_delete"}
 # Un aviso fuerte que empieza por esto obliga a preguntar SIEMPRE: tocar rutas protegidas (claves, contraseñas,
@@ -365,6 +366,30 @@ ALL_SPECS = {
                                              "permiso; con «Automático» (por defecto) se ejecuta sin preguntar, salvo "
                                              "que toque rutas protegidas o esté en la lista de comandos bloqueados."}},
                             ["command"])),
+    "run_app": ("Ejecuta un programa instalado en este equipo en MODO SIN VENTANA (Blender, FFmpeg, ImageMagick, "
+                "Inkscape, GIMP, LibreOffice, Krita, Audacity, Godot). Con Blender pasa tu código en «script» y la "
+                "herramienta le antepone la plantilla base (limpia la escena, unidades métricas, guarda escena.blend y "
+                "hace una vista previa PNG rápida que te llega como imagen para que revises y corrijas). Para el resto, "
+                "escribe antes los archivos que necesites con write_file y pásalos en «args» (p. ej. FFmpeg, "
+                "LibreOffice --headless --convert-to, Inkscape --export-filename). Los archivos que produzca (imágenes, "
+                "vídeos, modelos…) se muestran al usuario. pc_apps lista lo detectado con su ruta y versión.",
+                _schema({"app": {"type": "string", "description":
+                                 "Programa (blender, ffmpeg, imagemagick, inkscape, gimp, libreoffice, krita, audacity, "
+                                 "godot) o «pc_apps» para listar los detectados"},
+                         "args": {"type": "string", "description":
+                                  "Argumentos para el programa, p. ej. \"--background --python escena.py\" o "
+                                  "\"-i entrada.png salida.jpg\""},
+                         "script": {"type": "string", "description":
+                                    "Sólo Blender: código Python de la tarea (sin import bpy ni render final: los añade "
+                                    "la plantilla). Se guarda en la carpeta de trabajo y se ejecuta con --background --python"},
+                         "keep_scene": {"type": "boolean", "description":
+                                        "Sólo Blender: true para conservar la escena actual (por defecto la vacía)"},
+                         "preview": {"type": "boolean", "description":
+                                     "Sólo Blender: false si tu tarea ya hace su propio render final (por defecto se "
+                                     "genera una vista previa rápida PNG)"},
+                         "cwd": {"type": "string", "description": "Carpeta de trabajo (opcional; por defecto la de la conversación)"},
+                         "timeout": {"type": "integer", "description": "Segundos, por defecto 600 (máximo 7200)"}},
+                        ["app"])),
     "build_exe": ("Compila un script de Python a un único ejecutable (.exe en Windows, binario en Linux) con PyInstaller. "
                   "Escribe antes el script con write_file en una carpeta modificable. El ejecutable se ofrece al usuario "
                   "para descargar.",
@@ -422,6 +447,18 @@ ALL_SPECS = {
                        "La imagen se muestra al usuario automáticamente.",
                        _schema({"prompt": {"type": "string", "description": "Descripción detallada de la imagen"},
                                 "size": {"type": "string", "description": "Opcional, p.ej. 1024x1024 o 1024x1536"}},
+                               ["prompt"])),
+    "generate_music": ("Genera una pieza de música o audio a partir de una descripción (estilo, instrumentos, "
+                       "tempo, ambiente; en inglés suele ir mejor). Tarda de segundos a minutos; el resultado se "
+                       "muestra al usuario con un reproductor.",
+                       _schema({"prompt": {"type": "string", "description": "Descripción de la música"},
+                                "duration": {"type": "number", "description": "Segundos (opcional)"}},
+                               ["prompt"])),
+    "generate_video": ("Genera un vídeo corto a partir de una descripción detallada (escena, movimiento, estilo, "
+                       "cámara). Suele ser caro y tardar minutos: úsalo sólo si el usuario lo pide. El vídeo se "
+                       "muestra al usuario con un reproductor.",
+                       _schema({"prompt": {"type": "string", "description": "Descripción del vídeo"},
+                                "duration": {"type": "number", "description": "Segundos (opcional)"}},
                                ["prompt"])),
     "github": ("Consulta y gestiona GitHub (issues, pull requests, CI, versiones y archivos de un repositorio). Lectura: "
                "repo, issues, issue, prs, pr, checks, file, search_code, runs (ejecuciones de CI), run (sus trabajos y el paso "
@@ -812,6 +849,10 @@ class ToolContext:
                 from .devtools import devenv_python
                 if devenv_python(self.cfg):
                     out.append("build_exe")
+            if not plan and self.mode("run_app") != "off" and (not self.auto_all or self.sandboxed):
+                from . import pcapps
+                if pcapps.detected(self.cfg):
+                    out.append("run_app")
             if self._steam_present():
                 out += ["steam_games", "game_diagnostics"]
             if self.local_chat:
@@ -852,6 +893,9 @@ class ToolContext:
             out += ["memory_save", "memory_delete"]
         if self.image_gen is not None and not plan:
             out.append("generate_image")
+        if not plan:
+            from . import media
+            out += [n for n, k in MEDIA_TOOLS.items() if media.available(self.cfg, k)]
         if self.compact_specs and self.profile != "full":
             out = self._relevant(out)
         if self.profile == "small":  # modelos pequeños: pocas herramientas, para que acierten al elegir
@@ -909,6 +953,13 @@ class ToolContext:
                     env.append("Para crear un programa ejecutable escribe el script de Python y compílalo con build_exe "
                                + ("(genera un .exe de Windows)." if sys.platform == "win32" else
                                   "(en este equipo genera un binario de Linux; los .exe de Windows se crean en un PC con Windows)."))
+            if "run_app" in names:
+                env.append("Programas del PC con run_app (nunca abras ventanas): llama pc_apps para ver la lista. Con Blender "
+                           "pasa el código en «script» y la herramienta añade la plantilla base y la vista previa PNG; renderiza "
+                           "la vista previa tras cada cambio y revisa la imagen que te llega para corregir. Exporta a GLB/FBX/OBJ "
+                           "con los operadores de exportación (bpy.ops.export_scene.gltf / export_scene.fbx / wm.obj_export u "
+                           "export_scene.obj según la versión); no uses operadores que necesiten la interfaz. Si la salida "
+                           "muestra ERROR de Python, corrige el script y repite.")
             if "mail_search" in names:
                 env.append("Puedes buscar en el correo del usuario con mail_search y leer mensajes con mail_read (solo lectura). "
                            "Cita siempre remitente, fecha y asunto de lo que menciones, no inventes mensajes y, si no hay resultados, "
@@ -958,6 +1009,13 @@ class ToolContext:
             parts.append(SAVE_GUIDE)
         if self.image_gen is not None and self.perm_mode != "plan":
             parts.append("Puedes crear imágenes con generate_image cuando el usuario lo pida.")
+        if self.perm_mode != "plan":
+            from . import media
+            extra = [n for n, k in MEDIA_TOOLS.items() if media.available(self.cfg, k)]
+            if extra:
+                parts.append("Puedes crear " + " y ".join("música" if n == "generate_music" else "vídeo"
+                                                          for n in extra)
+                             + " con " + " / ".join(extra) + " cuando el usuario lo pida.")
         if self.web:
             today = time.strftime("%Y-%m-%d")
             date_note = "" if self.agent else f"Hoy es {today}. "   # el entorno del agente ya incluye la fecha
@@ -1068,11 +1126,11 @@ class ToolContext:
         con «Control total» (sin él, resolve() ya las deniega). Es heurístico: un script puede leer lo que quiera
         sin que se vea en su línea de comandos."""
         refs: list[str] = []
-        if name == "run_command":
-            cmd = str(args.get("command") or "")
+        if name in ("run_command", "run_app"):
+            cmd = str(args.get("command") or args.get("args") or "")
             hard = self.files.hard_refs(cmd)
             if hard:
-                return ("Bloqueado por seguridad: el comando toca la configuración o la base de datos de G3 "
+                return ("Bloqueado por seguridad: la acción toca la configuración o la base de datos de G3 "
                         f"({', '.join(hard[:3])}). No se puede ejecutar: la IA tiene app_settings para los ajustes."), []
             refs += self.files.protected_refs(cmd)
         if name.startswith("mcp__"):
@@ -1142,6 +1200,14 @@ class ToolContext:
                         return "Error: " + err, [], []
                 if self.files.is_game_path(p) and not any(is_under(p, r) for r in self.files.write_roots):
                     return None, ["modifica archivos de un juego (se guarda una copia de seguridad del original)"], []
+            if name == "generate_video":
+                if self.perm_mode == "plan":
+                    return "Error: en modo Plan no se generan vídeos; propónlo.", [], []
+                if self.cfg["video_confirm"] and not self.full_control:
+                    model = self.cfg["video_model"] or "?"
+                    return None, [f"genera un vídeo con {self.cfg['video_provider']} ({model}): "
+                                  "suele costar dinero (desde céntimos hasta varios euros) y tarda minutos"], []
+                return None, [], []
             if name == "app_settings":
                 if args.get("action") != "set":
                     return None, [], []
@@ -1226,6 +1292,32 @@ class ToolContext:
                     reasons = reasons + ["se ejecuta FUERA del aislamiento: puede modificar cualquier archivo de tu usuario"]
                 soft = [] if self.sandboxed else [
                     "sin aislamiento: el comando puede modificar cualquier archivo de tu usuario"]
+                return None, reasons, soft
+            if name == "run_app":
+                from . import pcapps as PA
+                app = str(args.get("app") or "").strip().lower()
+                if not app:
+                    return "Error: falta el programa (app).", [], []
+                if args.get("script") and app != "blender":
+                    return "Error: «script» sólo se usa con blender; para el resto, escribe tus archivos con write_file y pásalos en «args».", [], []
+                if app != "pc_apps":
+                    ruta, fuente = PA.resolve_app(self.cfg, app)
+                    if not ruta:
+                        return (f"Error: «{app}» no está detectado en este equipo. Prueba app=\"pc_apps\" para ver la lista; "
+                                "si falta, el usuario puede añadir su ruta en Ajustes → Multimedia → Programas del PC."), [], []
+                # Los argumentos acaban en una línea de órdenes (shell): misma lista de bloqueos que run_command.
+                level, reasons = sandbox.assess(str(args.get("args") or ""))
+                if level == "block":
+                    return (f"Bloqueado por seguridad: los argumentos intentan {reasons[0]}. "
+                            "No se puede ejecutar desde G3."), [], []
+                hard = self.files.hard_refs(str(args.get("script") or ""))
+                if hard:
+                    return ("Bloqueado por seguridad: el script toca la configuración o la base de datos de G3 "
+                            f"({', '.join(hard[:3])})."), [], []
+                if args.get("cwd"):
+                    self.files.resolve(args["cwd"], "ai_write")   # el programa escribirá ahí: debe ser modificable
+                soft = [] if self.sandboxed else [
+                    f"ejecuta {app} sin aislamiento: puede modificar archivos de tu usuario"]
                 return None, reasons, soft
         except FileAccessError as e:
             return f"Error: {e}", [], []
@@ -1425,6 +1517,8 @@ class ToolContext:
                     return f"Error al generar la imagen: {e}"
                 self.generated.append(str(path))
                 return f"Imagen generada y mostrada al usuario. Guardada en {path}"
+            if name in MEDIA_TOOLS:
+                return await self._generate_media(MEDIA_TOOLS[name], args)
             return await asyncio.to_thread(self._run_sync, name, args)
         except (FileAccessError, DocumentError, web.WebError) as e:
             return f"Error: {e}"
@@ -1434,6 +1528,20 @@ class ToolContext:
             return f"Error: argumento no válido ({e})"
         except OSError as e:
             return f"Error: {e}"
+
+    async def _generate_media(self, kind: str, a: dict) -> str:
+        from . import media
+        label = "Música" if kind == "music" else "Vídeo"
+        try:
+            res = await media.generate(self.cfg, kind, str(a.get("prompt", "")), a.get("duration"),
+                                       progress=self.live, cancel=self.cancel)
+        except media.Cancelled:
+            return f"Cancelado: no se generó el {label.lower()}." if kind == "video" else "Cancelado: no se generó la música."
+        except media.MediaError as e:
+            return f"Error al generar {'la música' if kind == 'music' else 'el vídeo'}: {e}"
+        self.generated.append(res["path"])
+        secs = f" (tardó {res['seconds']:.0f} s en el proveedor)" if res.get("seconds") else ""
+        return f"{label} generado y mostrado al usuario con un reproductor{secs}. Guardado en {res['path']}"
 
     def _run_sync(self, name: str, a: dict) -> str:
         f = self.files
@@ -1637,6 +1745,8 @@ class ToolContext:
             return f"Editado {p} ({len(edits)} cambio{'s' if len(edits) > 1 else ''}, {delta:+d} líneas)"
         if name == "run_command":
             return self._run_command(a)
+        if name == "run_app":
+            return self._run_app(a)
         if name == "build_exe":
             return self._build_exe(a)
         return f"Error: herramienta desconocida {name}"
@@ -2016,6 +2126,159 @@ class ToolContext:
         return f"Código de salida{tag}: {proc.returncode}\n{out}{extra}"
 
 
+    # Extensiones que run_app reconoce como imágenes/vídeos producidos y límites de la salida.
+    APP_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+    APP_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov"}
+    APP_MAX_LINES = 150      # últimas líneas que se devuelven del programa (los errores se incluyen enteros)
+    APP_MAX_FILES = 40       # archivos producidos que se listan como máximo
+
+    def _run_app(self, a: dict) -> str:
+        """run_app: programa del PC en modo sin ventana. Igual que _run_command (salida en vivo,
+        cancelación, tiempo máximo) pero el comando sale del registro de programas detectados y
+        además devuelve los archivos producidos; las imágenes van al chat y, si hay visión, al modelo."""
+        from . import pcapps
+        app = str(a.get("app") or "").strip().lower()
+        if app == "pc_apps":
+            apps = pcapps.find(self.cfg)
+            ok = [x for x in apps if x["path"]]
+            sin = [x["name"] for x in apps if not x["path"]]
+            lines = ["Programas del PC detectados:"] + \
+                    [f"- {x['name']}: {x['path']} (versión {x['version']}, vía {x['source']})" for x in ok]
+            if sin:
+                lines.append("No detectados: " + ", ".join(sin) +
+                             " (el usuario puede añadir su ruta en Ajustes → Multimedia → Programas del PC).")
+            return "\n".join(lines)
+        ruta, _fuente = pcapps.resolve_app(self.cfg, app)
+        if not ruta:
+            return (f"Error: «{app}» no está detectado en este equipo. Usa app=\"pc_apps\" para listar lo detectado; "
+                    "el usuario puede añadir la ruta en Ajustes → Multimedia → Programas del PC.")
+        cwd = self.files.resolve(a["cwd"], "ai_write") if a.get("cwd") else self.workdir()
+        timeout = min(int(a.get("timeout") or COMMAND_TIMEOUT), 7200)
+        args = str(a.get("args") or "").strip()
+        script = str(a.get("script") or "").strip()
+        if script:
+            if app != "blender":
+                return "Error: «script» sólo se usa con blender; para el resto, escribe tus archivos con write_file y pásalos en «args»."
+            sp = cwd / "tarea_blender.py"
+            sp.write_text(pcapps.blender_script(script, bool(a.get("keep_scene")), a.get("preview") is not False, str(cwd)),
+                          "utf-8", errors="replace")
+            args = f'--background --python "{sp}"' + (f" {args}" if args else "")
+        if not args:
+            return "Error: faltan los argumentos (args) para el programa."
+        comando = f'"{ruta}" {args}'
+        from . import extras
+        env = extras.command_env() or dict(os.environ)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        kw = dict(cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                  creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+        if sys.platform != "win32":
+            kw["start_new_session"] = True
+        sandboxed = self.sandboxed   # run_app no admite «unsandboxed»
+        if sandboxed:
+            home = Path.home()
+            caches = [home / ".cache", home / ".npm"]
+            hidden = self.files.blocked_dirs_and_files()
+            argv = sandbox.wrap(comando, cwd, self.files.write_roots + [self.workdir()],
+                                hidden + [c for c in caches if c.is_dir()])
+            proc = subprocess.Popen(argv, **kw)
+        else:
+            proc = subprocess.Popen(comando, shell=True, **kw)
+        chunks: list[str] = []
+
+        def reader():
+            assert proc.stdout
+            for raw in proc.stdout:
+                line = _decode_output(raw).replace("\r\n", "\n")
+                chunks.append(line)
+                if self.live:
+                    self.live(line)
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        t_epoch = time.time()                 # para comparar con los mtimes de los archivos producidos
+        deadline = time.monotonic() + timeout
+        reason = None
+        while proc.poll() is None:
+            if self.cancel.is_set():
+                reason = "Cancelado por el usuario."
+            elif time.monotonic() > deadline:
+                reason = f"Tiempo agotado ({timeout}s)."
+            if reason:
+                _kill_tree(proc)
+                break
+            time.sleep(0.05)
+        t.join(timeout=2)
+        out = "".join(chunks)
+        producidos = self._files_produced(cwd, t_epoch)
+        resumen = self._summarize_produced(producidos)
+        if reason:
+            resultado = f"{reason}\n{_app_output(out, self.APP_MAX_LINES)}\n{resumen}"
+        elif "G3_ERROR_PYTHON" in out or _PY_ERROR_RE.search(out):
+            resultado = f"ERROR de Python en el script:\n{_app_output(out, self.APP_MAX_LINES)}\n{resumen}"
+        else:
+            salida = _app_output(out, self.APP_MAX_LINES)
+            if not salida.strip():
+                salida = "(el programa no imprimió nada)"
+            resultado = f"Código de salida: {proc.returncode}\n{salida}\n{resumen}"
+        # Imágenes producidas: al chat (siempre) y al modelo como imagen adjunta (si ve imágenes).
+        # Sin visión basta el resumen, que ya incluye nombre, dimensiones y tamaño.
+        imgs = [p for p in producidos if p.suffix.lower() in self.APP_IMAGE_EXTS][:4]
+        for p in imgs:
+            self.generated.append(str(p))
+        if imgs and self.vision:
+            try:
+                self.tool_image = _image_data(imgs[0])
+            except (OSError, ValueError):
+                pass
+        return resultado
+
+    def _files_produced(self, cwd: Path, desde: float) -> list[Path]:
+        """Archivos creados o modificados durante la ejecución (la carpeta de trabajo y sus subcarpetas)."""
+        out: list[Path] = []
+        bases = [cwd]
+        try:
+            bases += [d for d in cwd.iterdir() if d.is_dir()]
+        except OSError:
+            pass
+        for base in bases:
+            try:
+                for f in base.iterdir():
+                    if not f.is_file() or f.name == "tarea_blender.py":
+                        continue
+                    try:
+                        if f.stat().st_mtime >= desde - 0.5:
+                            out.append(f)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        def _mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+        return sorted(out, key=_mtime, reverse=True)[:self.APP_MAX_FILES]
+
+    def _summarize_produced(self, archivos: list[Path]) -> str:
+        if not archivos:
+            return "Archivos producidos: ninguno."
+        partes = []
+        for f in archivos:
+            tipo = ""
+            try:
+                tam = f.stat().st_size / 1024
+            except OSError:
+                tam = 0
+            if f.suffix.lower() in self.APP_IMAGE_EXTS:
+                dims = image_dimensions(f)
+                tipo = f" (imagen, {dims[0]}x{dims[1]})" if dims else " (imagen)"
+            elif f.suffix.lower() in self.APP_VIDEO_EXTS:
+                tipo = " (vídeo)"
+            partes.append(f"- {f}{tipo} ({tam:.0f} kB)")
+        self.files_out.extend(str(f) for f in archivos[:10])
+        return f"Archivos producidos ({len(archivos)}):\n" + "\n".join(partes)
+
+
 def _save_output_log(text: str) -> Path:
     """Guarda la salida COMPLETA de un comando en DATA_DIR/outputs/<fecha>-<id>.log y borra los que tengan
     más de OUTPUT_KEEP_DAYS días. Devuelve la ruta, que se incluye en el resultado del comando."""
@@ -2062,6 +2325,68 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         pass
+
+
+# Marcas de error de Python en la salida de un programa (Blender imprime los tracebacks así)
+_PY_ERROR_RE = re.compile(r"Traceback \(most recent call last\)|ModuleNotFoundError|ImportError|SyntaxError|"
+                          r"AttributeError: |NameError: |TypeError: |IndexError: |KeyError: ", re.I)
+
+
+def _app_output(out: str, max_lines: int = 150) -> str:
+    """Salida limitada para el modelo: últimas N líneas; si hay errores de Python, se conservan
+    también sus primeras líneas (el principio del traceback es lo que explica la causa)."""
+    if len(out) > OUTPUT_LIMIT:
+        out = out[-OUTPUT_LIMIT:]
+    lines = out.splitlines()
+    errores = [i for i, l in enumerate(lines) if _PY_ERROR_RE.search(l) or "G3_ERROR_PYTHON" in l]
+    if errores and errores[0] < len(lines) - max_lines:
+        inicio = max(0, errores[0] - 2)
+        return "[...]\n" + "\n".join(lines[inicio:inicio + 60]) + "\n[...]\n" + "\n".join(lines[-max_lines:])
+    return "\n".join(lines[-max_lines:])
+
+
+def image_dimensions(path: Path) -> tuple[int, int] | None:
+    """Ancho y alto de un PNG o JPEG leyendo la cabecera (para describir la imagen sin visión)."""
+    try:
+        with open(path, "rb") as f:
+            cab = f.read(33)
+        if cab[:8] == b"\x89PNG\r\n\x1a\n" and cab[12:16] == b"IHDR":
+            import struct
+            w, h = struct.unpack(">II", cab[16:24])
+            return w, h
+        if cab[:3] == b"\xff\xd8\xff":     # JPEG: busca el marcador SOF0..SOF3
+            import struct
+            with open(path, "rb") as f:
+                f.seek(2)
+                while True:
+                    b = f.read(1)
+                    if not b:
+                        break
+                    if b != b"\xff":
+                        continue
+                    m = f.read(1)
+                    if 0xC0 <= m[0] <= 0xC3:
+                        f.read(3)
+                        h, w = struct.unpack(">HH", f.read(4))
+                        return w, h
+                    if m[0] in (0xD8, 0x01) or 0xD0 <= m[0] <= 0xD7:
+                        continue
+                    (lon,) = struct.unpack(">H", f.read(2))
+                    f.seek(lon - 2, 1)
+    except (OSError, ValueError, struct.error):  # noqa: F821
+        return None
+    return None
+
+
+def _image_data(path: Path) -> tuple[str, str]:
+    """(tipo MIME, base64) de un archivo de imagen, para adjuntársela al modelo con visión."""
+    import base64
+    mimes = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".webp": "image/webp", ".gif": "image/gif"}
+    mime = mimes.get(path.suffix.lower())
+    if not mime:
+        raise ValueError("formato no adjuntable: " + path.suffix)
+    return mime, base64.b64encode(path.read_bytes()).decode("ascii")
 
 
 def repair_json(raw: str):
@@ -2249,8 +2574,8 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 if answer not in ("yes", "always", "rule"):
                     result = ("El usuario no respondió a la aprobación en 15 minutos; no se ejecutó." if timed_out
                               else "El usuario ha denegado esta acción. Pregunta o propón otra alternativa.")
-    if result is None and name == "run_command":
-        # La salida del comando se emite mientras se ejecuta; si la conversación se cancela, se mata el comando.
+    if result is None and name in ("run_command", "run_app", *MEDIA_TOOLS):
+        # La salida del comando/programa se emite mientras se ejecuta; si la conversación se cancela, se mata.
         import queue
         q: queue.Queue = queue.Queue()
         ctx.live, ctx.cancel = q.put, threading.Event()
@@ -2329,7 +2654,7 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
         ctx.state.setdefault("used_tools", set()).add(name)
     if name in WRITE_TOOLS and name != "mail_save_attachments" and not result.startswith(("Error", "El usuario")):
         ctx.dirty = True
-    elif name == "run_command" and not result.startswith(("Error", "El usuario", "Bloqueado")):
+    elif name in ("run_command", "run_app") and not result.startswith(("Error", "El usuario", "Bloqueado")):
         ctx.dirty = False
     if ctx.result_limit and len(result) > ctx.result_limit:  # el contexto local es pequeño: no lo llenes de una sola salida
         keep = ctx.result_limit

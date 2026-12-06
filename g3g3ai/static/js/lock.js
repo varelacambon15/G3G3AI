@@ -12,6 +12,16 @@ const unb64u = (text) => {
 
 async function showLockScreen() {
   const el = $("#lock-screen"); if (!el) return;
+  // Si la interfaz ya tenía datos (conversaciones, contraseña de la API), se recarga: el arranque se detiene en
+  // checkLock() y nada queda en memoria detrás de la capa. La marca evita un bucle de recargas.
+  const hasData = typeof S !== "undefined" && !!(S.convId || S.conv || S.status?.token);
+  if (hasData && sessionStorage.getItem("g3-lock-reload") !== "1") {
+    sessionStorage.setItem("g3-lock-reload", "1");
+    $$("dialog[open]").forEach((d) => d.close());
+    location.reload();
+    return;
+  }
+  sessionStorage.removeItem("g3-lock-reload");
   try { LOCK.state = await api("/api/lock/state"); } catch { LOCK.state = LOCK.state || {}; }
   el.classList.remove("hidden");
   document.body.classList.add("locked");
@@ -95,6 +105,7 @@ function lockActivityTick() {
   const st = LOCK.state || {};
   const minutes = Number(st.after_minutes || 0);
   if (!st.enabled || st.locked || !minutes) return;
+  if (document.hidden) return;   // una pestaña en segundo plano no bloquea la app mientras se usa otra (el servidor cuenta todas)
   if (Date.now() - LOCK.lastActivity > minutes * 60000) {
     api("/api/lock/lock", { method: "POST" }).catch(() => {});
     showLockScreen();
