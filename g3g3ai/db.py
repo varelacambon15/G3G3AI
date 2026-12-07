@@ -313,7 +313,9 @@ class DB:
         )
         return self.get_conversation(cid)
 
-    def get_conversation(self, cid: str) -> dict | None:
+    def get_conversation(self, cid: str, wire: bool = False) -> dict | None:
+        """`wire`: incluir `meta.wire` (mensajes exactos de los pasos de un turno local, hasta cientos de KB por respuesta).
+        Sólo lo necesita el constructor del historial; la interfaz y las demás rutas no lo reciben."""
         row = self._q("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
         if not row:
             return None
@@ -324,6 +326,11 @@ class DB:
         conv["messages"] = [
             {**dict(m), "meta": json.loads(m["meta"]) if m["meta"] else None} for m in msgs
         ]
+        if not wire:
+            for m in conv["messages"]:
+                if m["meta"] and "wire" in m["meta"]:
+                    m["meta"].pop("wire", None)
+                    m["meta"]["has_wire"] = True
         conv["branches"] = self.branch_info(cid, conv["messages"])
         return conv
 

@@ -1,7 +1,13 @@
 // G3 · Modelos locales, Ollama, buscador de Hugging Face y explorador de archivos.
 // Parte 6/8 de la interfaz: se cargan en orden y comparten el ámbito global.
 // --- Modelos -----------------------------------------------------------------------------
-function fitBadge(size) {
+// Etiqueta «cabe» de un modelo local: la calcula el servidor (hardware.model_fit, una sola regla para la lista local,
+// el buscador y el recomendador). Sin ese dato (p. ej. Ollama) se usa la proporción sobre la RAM total.
+function fitBadge(size, m) {
+  if (m?.fit) {
+    const cls = { fits: "ok", tight: "warn", slow_moe: "warn", too_big: "bad" }[m.fit_code] || "warn";
+    return h("span", { class: "badge " + cls, title: m.fit_detail || "" }, m.fit);
+  }
   const total = S.status?.memory?.total || 0;
   if (!total) return null;
   const ratio = size / total;
@@ -28,12 +34,17 @@ async function openModelSettings(m) {
     toast(r.message || "Guardado"); refreshModels();
   } catch (e) { toast(e.message, 7000); }
 }
+// «responde a X tok/s · lee a Y tok/s» (escritura y lectura de contexto medidas).
+function speedText(s) {
+  const read = s.prefill_tps || s.prompt_tps;
+  return `responde a ${Number(s.tps).toFixed(1)} tok/s` + (read ? ` · lee a ${Number(read).toFixed(1)} tok/s` : "");
+}
 async function measureModelSpeed(m, btn) {
   btn.disabled = true; const old = btn.textContent; btn.textContent = "Midiendo…";
   try {
     toast("Midiendo la velocidad de " + m.name + " (puede cargarlo antes)…", 6000);
     const r = await api("/api/models/local/speed", { method: "POST", body: { name: m.name } });
-    toast(`${m.name}: ${Number(r.tps).toFixed(1)} tok/s`, 7000); refreshModels();
+    toast(`${m.name}: ${speedText(r)}`, 9000); refreshModels();
   } catch (e) { toast(e.message, 8000); btn.disabled = false; btn.textContent = old; }
 }
 async function openDraftDialog(m) {
@@ -82,6 +93,10 @@ function renderLlamaStatus() {
     box.append(h("p", { class: "muted small-text" }, (prog?.text || "Cargando el modelo…") + ` · ${pct} %`));
   }
   if (l.notice) box.append(h("p", { class: "muted" }, l.notice));
+  if (l.memory_warning) {   // poca RAM con el modelo cargado: aviso visible con sugerencias, sin bloquear nada
+    box.append(h("div", { class: "notice warn", role: "status" }, h("b", {}, "Poca memoria libre. "), l.memory_warning.message,
+      h("ul", {}, ...(l.memory_warning.suggestions || []).map((t) => h("li", {}, t)))));
+  }
   if (l.error) box.append(h("pre", { class: "logs error" }, l.error));
   if (!l.binary) box.append(engineBox());
   if (mem?.total) box.append(h("p", { class: "muted" }, `RAM disponible: ${fmtSize(mem.available)} de ${fmtSize(mem.total)}`));
@@ -148,7 +163,7 @@ async function quickModel(pk, btn) {
   const label = btn.textContent; btn.disabled = true;
   const load = async (path) => {
     btn.textContent = "Cargando…";
-    await api("/api/llama/load", { method: "POST", body: { path } });
+    await api("/api/llama/load", { method: "POST", body: { path, exclusive: true } });
     S.ms = null; await loadProviders(); refreshStatus(); refreshModels();
     const sel = $("#model-select"); if ([...sel.options].some((o) => o.value === "local::local")) { sel.value = "local::local"; sel.dispatchEvent(new Event("change")); }
     toast(`${pk.name} se está cargando. Ya puedes escribir en el chat.`, 5000);
@@ -308,10 +323,13 @@ async function refreshModels() {
     : "no es de chat";
   const drawModel = (m) => {
     const kind = kindOf(m);
-    const chat = kind === "chat" && !m.partial, image = kind === "imagen";
+    const chat = kind === "chat" && !m.partial && !m.incomplete, image = kind === "imagen";
     return h("li", {},
-      h("div", { class: "name" }, m.name, h("div", { class: "sub" }, [m.repo, m.quant, fmtSize(m.size)].filter(Boolean).join(" · "))),
-      m.partial ? h("span", { class: "badge warn", title: "La descarga se interrumpió; puedes continuarla" }, "a medias") : chat ? fitBadge(m.size) : h("span", { class: "badge" }, otherBadge(kind, m.name)),
+      h("div", { class: "name" }, m.name, h("div", { class: "sub" }, [m.repo, m.quant, fmtSize(m.size)].filter(Boolean).join(" · ")),
+        m.incomplete ? h("div", { class: "sub" }, m.incomplete) : null),
+      m.partial ? h("span", { class: "badge warn", title: "La descarga se interrumpió; puedes continuarla" }, "a medias")
+        : m.incomplete ? h("span", { class: "badge bad", title: m.incomplete }, "incompleto")
+        : chat ? fitBadge(m.size, m) : h("span", { class: "badge" }, otherBadge(kind, m.name)),
       m.vision ? h("span", { class: "badge ok", title: "Tiene proyector de visión: podrá ver imágenes" }, ico("eye"), " visión") : null,
       m.partial ? h("button", { class: "primary small", onclick: async (ev) => {
         ev.target.disabled = true;
@@ -323,7 +341,7 @@ async function refreshModels() {
         ? h("span", { class: "badge ok" }, "cargado")
         : h("button", { class: "primary small", onclick: () => loadModel(m.path) }, "Cargar")) : null,
       chat && m.speed?.tps ? h("span", { class: "badge", title: "Medido el " + (m.speed.date || "") + (m.speed.engine ? " · " + m.speed.engine : "") },
-        `${Number(m.speed.tps).toFixed(1)} tok/s${m.speed.date ? " · " + m.speed.date : ""}`) : null,
+        speedText(m.speed)) : null,
       chat ? h("button", { class: "ghost small", title: "Temperatura, contexto, gráfica e instrucciones solo para este modelo",
         onclick: () => openModelSettings(m) }, "Ajustes de este modelo") : null,
       chat ? h("button", { class: "ghost small", title: "Mide cuántas palabras por segundo escribe este modelo",
@@ -358,7 +376,7 @@ async function refreshModels() {
   if (!HUB.started) { HUB.started = true; hubCatalogInfo(); hubSearch(""); }
 }
 async function loadModel(path) {
-  const body = { path, ctx: +$("#p-ctx").value || null, threads: +$("#p-threads").value || null, gpu_layers: +$("#p-ngl").value || 0 };
+  const body = { path, ctx: +$("#p-ctx").value || null, threads: +$("#p-threads").value || null, gpu_layers: +$("#p-ngl").value || 0, exclusive: true };
   await api("/api/llama/load", { method: "POST", body });
   toast("Cargando modelo…");
   await refreshModels();
@@ -406,7 +424,11 @@ async function hubCatalogInfo() {
   } catch { /* sin red se queda la copia incluida */ }
   return null;
 }
-function fitInfo(gb) {
+function fitInfo(gb, fit) {
+  if (fit?.label) {   // lo calcula el servidor con la misma regla que la lista local (MoE, tabla n-gram…)
+    const cls = { fits: "ok", tight: "warn", slow_moe: "warn", too_big: "bad" }[fit.code] || "warn";
+    return h("span", { class: "badge " + cls, title: `~${gb} GB de ${HUB.budget} GB disponibles` }, fit.label.toLowerCase());
+  }
   if (!gb || !HUB.budget) return null;
   if (gb <= HUB.budget * 0.75) return h("span", { class: "badge ok", title: `~${gb} GB de ${HUB.budget} GB disponibles` }, "cabe bien");
   if (gb <= HUB.budget) return h("span", { class: "badge warn", title: `~${gb} GB de ${HUB.budget} GB disponibles` }, "justo");
@@ -554,7 +576,7 @@ function renderHub() {
           r.caps.map((c) => h("span", { class: "badge" }, CAP_BADGE[c] || c)),
           r.license ? h("span", { class: "badge", title: "Licencia" }, r.license) : null,
           r.est_gb ? h("span", { class: "badge", title: "Tamaño aproximado en Q4_K_M" }, `~${r.est_gb} GB`) : null,
-          fitInfo(r.est_gb),
+          fitInfo(r.file_gb || r.est_gb, r.fit),
           r.downloaded ? h("span", { class: "badge ok" }, ico("check"), " descargado") : null),
         h("div", { class: "sub" }, `${fmtNum(r.downloads)} descargas · ${fmtNum(r.likes)} favoritos`
           + (r.released ? ` · publicado ${ago(r.released)}` : r.updated ? ` · actualizado ${ago(r.updated)}` : ""))),
@@ -572,14 +594,14 @@ async function toggleRepo(r, box, btn) {
   if (!box.classList.contains("hidden")) { box.classList.add("hidden"); btn.textContent = "Ver archivos"; return; }
   box.classList.remove("hidden"); btn.textContent = "Ocultar"; box.innerHTML = "Cargando archivos…";
   try {
-    const groups = await api("/api/hub/files?" + qs({ repo }));
+    const groups = await api("/api/hub/files?" + qs({ repo, budget_gb: HUB.budget || "" }));
     box.innerHTML = "";
     const projs = groups.filter((g) => g.mmproj);
     const proj = projs.find((g) => /f16/i.test(g.name)) || projs[0];
     const models = groups.filter((g) => !g.mmproj);
     // Recomendado: Q4_K_M si cabe; si no, la mejor calidad que quepa
     const budget = HUB.budget ? HUB.budget * 1024 ** 3 : null;
-    const fits = (g) => !budget || g.size <= budget;
+    const fits = (g) => !budget || (g.fit ? g.fit.code === "fits" : g.size <= budget);
     let best = models.find((g) => g.quant === "Q4_K_M" && fits(g));
     if (!best) best = [...models].filter(fits).sort((a, b) => b.level - a.level || b.size - a.size)[0];
     if (proj) box.append(h("p", { class: "muted" }, "Tiene visión: al descargar un modelo se añade también su proyector (" + proj.name + ")."));
@@ -591,7 +613,10 @@ async function toggleRepo(r, box, btn) {
         h("div", { class: "name" },
           h("b", {}, g.quant || g.name), g === best ? h("span", { class: "badge ok" }, ico("star"), " recomendado para este ordenador") : null,
           h("div", { class: "sub" }, [g.quality, fmtSize(g.size), g.files.length > 1 ? `${g.files.length} partes` : "", g.name].filter(Boolean).join(" · "))),
-        fitInfo(gb),
+        fitInfo(g.size_effective_gb || gb, g.fit),
+        g.incomplete ? h("span", { class: "badge bad", title: (g.incomplete_hint || "").trim() }, "incompleto: " + g.incomplete.replace(/^incompleto:\s*/, "")) : null,
+        g.missing_parts?.length && !g.incomplete ? h("span", { class: "badge warn", title: "El repositorio no incluye todas las partes en esta carpeta" },
+          "falta la parte " + g.missing_parts.join(", ")) : null,
         g.downloaded ? h("span", { class: "badge ok" }, ico("check"), " descargado")
           : h("button", { class: g === best ? "primary small" : "ghost small", onclick: async (e) => {
             const b = e.target; b.disabled = true;

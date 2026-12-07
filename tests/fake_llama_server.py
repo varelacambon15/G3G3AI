@@ -49,8 +49,16 @@ class H(BaseHTTPRequestHandler):
         log = os.environ.get("FAKE_LLAMA_LOG")
         if log and self.path.endswith("/chat/completions"):
             with open(log, "a", encoding="utf-8") as f:  # una línea por petición, en orden
-                f.write(json.dumps({"messages": req.get("messages"), "tools": req.get("tools")},
+                f.write(json.dumps({"messages": req.get("messages"), "tools": req.get("tools"),
+                                    "chat_template_kwargs": req.get("chat_template_kwargs")},
                                    ensure_ascii=False) + "\n")
+        # «Medir velocidad» (quick_bench): respuesta JSON con timings; la lectura (prefill) cuenta ~4 caracteres por token.
+        content0 = str(req["messages"][-1].get("content")) if req.get("messages") else ""
+        if "[prueba de velocidad de lectura]" in content0 or "Escribe una frase corta sobre el mar." in content0:
+            n_prompt = max(1, len(content0) // 4)
+            return self.json_reply({"choices": [{"message": {"role": "assistant", "content": "El mar."}}],
+                                    "timings": {"prompt_n": n_prompt, "prompt_per_second": 250.0 if n_prompt > 500 else 50.0,
+                                                "predicted_n": 5, "predicted_per_second": 12.5}})
         if self.path.endswith("/images/generations"):
             return self.json_reply({"data": [{"b64_json": PNG_B64}]})
         if req.get("modalities"):
@@ -99,6 +107,11 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n"); return
         if last["role"] == "user" and "qué hiciste" in str(last["content"]):  # repite lo que ve en el historial
             logs = [m["content"] for m in msgs if m["role"] == "assistant" and "<registro_de_herramientas>" in str(m["content"])]
+            if not logs:   # modelo local: el historial lleva los mensajes exactos del turno (tool_calls + resultados)
+                calls = [tc["function"]["name"] for m in msgs for tc in (m.get("tool_calls") or [])]
+                results = [str(m["content"]) for m in msgs if m["role"] == "tool"]
+                if calls:
+                    logs = ["<registro_de_herramientas>\n" + ",".join(calls) + " " + (results[-1][:200] if results else "")]
             sysmsg = msgs[0]["content"] if msgs[0]["role"] == "system" else ""
             self.chunk({"choices": [{"delta": {"content": "REGISTRO:" + (logs[-1].split("<registro_de_herramientas>")[1][:200] if logs else "ninguno")
                                                + "|PLAN:" + ("sí" if "Plan actual de la tarea" in sysmsg else "no")
@@ -361,8 +374,12 @@ class H(BaseHTTPRequestHandler):
         self.chunk({"choices": [{"delta": {"reasoning_content": "pensando"}}]})
         for w in text.split(" "):
             self.chunk({"choices": [{"delta": {"content": w + " "}}]})
-        self.chunk({"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": {"predicted_per_second": 12.5, "predicted_n": 7, "prompt_n": 3, "prompt_ms": 1500.0, "predicted_ms": 560.0, "prompt_per_second": 2.0}})
+        self.chunk({"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": {"predicted_per_second": 12.5, "predicted_n": 7, "prompt_n": 3, "prompt_ms": 1500.0, "predicted_ms": 560.0, "prompt_per_second": 2.0, "cache_n": int(os.environ.get("FAKE_CACHE_N", "0") or 0)}})
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-ThreadingHTTPServer((args.host, args.port), H).serve_forever()
+_server = ThreadingHTTPServer((args.host, args.port), H)   # el puerto queda reservado desde ya
+if os.environ.get("FAKE_LLAMA_START_DELAY"):   # carga lenta simulada (pruebas del selector del chat)
+    import time as _t0
+    _t0.sleep(float(os.environ["FAKE_LLAMA_START_DELAY"]))
+_server.serve_forever()

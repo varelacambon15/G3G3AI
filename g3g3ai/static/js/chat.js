@@ -897,9 +897,11 @@ function messageEl(m, pos = -1) {
       branchNav(pos),
       m.meta?.finish ? h("button", { class: "act continue", title: "La respuesta quedó incompleta",
         onclick: () => { if (!S.streaming) send("Continúa exactamente donde lo dejaste.", []); } }, ico("play"), "Continuar") : null,
+      m.meta?.thinking ? h("span", { title: "Este mensaje respondió razonando («Pensar»)" }, "pensó") : null,
       h("span", { class: "meta-model", title: (m.meta?.provider === "local" ? "Modelo local" : "API") + (m.meta?.route ? " · " + m.meta.route : "") }, m.meta?.model || ""),
       st.tokens_per_second ? h("span", {}, `${st.tokens_per_second.toFixed(1)} tok/s`) : null,
       st.prompt_ms >= 100 ? h("span", { title: readingDetail(st) + " · Total leyendo en esta conversación: " + (readingTotalMs() / 1000).toFixed(1) + " s" }, `leído en ${(st.prompt_ms / 1000).toFixed(1)} s`) : null,
+      st.cache_n > 0 ? h("span", { title: cacheDetail(st) }, `reaprovechó ${fmtK(st.cache_n)}`) : null,
       m.meta?.usage ? h("span", { title: "Tokens de entrada/salida de toda la respuesta (incluidas las herramientas)" }, `↑${m.meta.usage.in} ↓${m.meta.usage.out}` + (m.meta.usage.cost ? ` · ~$${m.meta.usage.cost.toFixed(m.meta.usage.cost < 0.01 ? 4 : 3)}` : "")) : null));
   }
   return el;
@@ -1400,6 +1402,14 @@ function readingDetail(st) {
   const sec = (st.prompt_ms / 1000).toFixed(1);
   return `Lectura del contexto: ${fmtNum(st.prompt_tokens || 0)} tokens en ${sec} s` + (st.prompt_tokens_per_second ? ` (${st.prompt_tokens_per_second.toFixed(1)} tok/s)` : "");
 }
+// Lo que el servidor local reaprovechó de su caché (stats.cache_n) en vez de volver a leerlo
+function fmtK(n) {
+  n = Number(n) || 0;
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)} k` : String(n);
+}
+function cacheDetail(st) {
+  return `Reaprovechado de la caché: ${fmtNum(st.cache_n || 0)} tokens`;
+}
 function readingTotalMs() {
   return (S.conv?.messages || []).reduce((t, x) => t + (Number(x.meta?.stats?.prompt_ms) || 0), 0);
 }
@@ -1411,6 +1421,7 @@ function showGenLog(m) {
     u.in || u.out ? `Tokens: ↑${u.in || 0} ↓${u.out || 0}` + (u.cost ? ` · ~$${u.cost.toFixed(4)}` : "") : "",
     st.tokens_per_second ? `Velocidad: ${st.tokens_per_second.toFixed(1)} tok/s` : "",
     st.prompt_ms >= 100 ? readingDetail(st) : "",
+    st.cache_n > 0 ? cacheDetail(st) : "",
     st.prompt_ms >= 100 ? `Total leyendo en esta conversación: ${(readingTotalMs() / 1000).toFixed(1)} s` : "",
     ...(meta.log || []).map((l) => `${l.t.toFixed(1)} s  ${l.text}`)].filter(Boolean).join("\n");
   const dlg = h("dialog", { class: "export-dialog log-dialog" },
@@ -1418,6 +1429,7 @@ function showGenLog(m) {
     h("p", { class: "muted" }, `${meta.model || ""} · ${meta.elapsed ?? "?"} s` + (u.in || u.out ? ` · ↑${u.in || 0} ↓${u.out || 0} tokens` : "")
       + (st.tokens_per_second ? ` · ${st.tokens_per_second.toFixed(1)} tok/s` : "")),
     st.prompt_ms >= 100 ? h("p", { class: "muted" }, readingDetail(st) + " · Total leyendo en esta conversación: " + (readingTotalMs() / 1000).toFixed(1) + " s") : null,
+    st.cache_n > 0 ? h("p", { class: "muted" }, cacheDetail(st)) : null,
     h("table", { class: "log-table" }, rows),
     h("div", { class: "row end" },
       h("button", { class: "ghost", onclick: () => copyText(text, "Registro copiado: pégalo donde quieras para revisarlo") }, ico("copy"), "Copiar"),
@@ -1621,6 +1633,32 @@ function stopActive() {
   if (cid && ctrl.cid !== "__attach") api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" }).catch(() => {});
   ctrl.abort();
 }
+// Botón «Pensar»: razonamiento SÓLO para el próximo mensaje (al enviarlo se apaga). El estado inicial es el
+// ajuste general (`local_thinking`); pulsarlo lo fuerza para el siguiente envío, sin cambiar el ajuste.
+// Sólo se ve con modelo local (los de API no tienen el interruptor de razonamiento).
+S.thinkOnce = null;   // null = seguir el ajuste general; true/false = forzado para el próximo mensaje
+function thinkGeneral() { return !!S.settings?.local_thinking; }
+function syncThinkBtn() {
+  const b = $("#think-btn"); if (!b) return;
+  const { provider } = S.modelOverride || currentModel();
+  const local = provider === "local";
+  b.classList.toggle("hidden", !local);
+  const on = local && (S.thinkOnce === null ? thinkGeneral() : S.thinkOnce);
+  b.classList.toggle("on", on);
+  b.setAttribute("aria-pressed", on ? "true" : "false");
+  b.title = "Pensar antes de responder (más lento, mejor en problemas difíciles)"
+    + (on === thinkGeneral() ? "" : " · sólo este mensaje");
+}
+$("#think-btn").addEventListener("click", () => {
+  S.thinkOnce = S.thinkOnce === null ? !thinkGeneral() : !S.thinkOnce;
+  syncThinkBtn();
+});
+if (!S.settings) api("/api/settings").then((st) => { S.settings = st; syncThinkBtn(); }).catch(() => {});
+syncThinkBtn();
+// «think» sólo viaja en el cuerpo cuando difiere del ajuste general (el servidor ya aplica el ajuste por defecto)
+function thinkBody() {
+  return S.thinkOnce !== null && S.thinkOnce !== thinkGeneral() ? { think: S.thinkOnce } : {};
+}
 // Pre-lectura del adjunto (sólo modelo local): mientras escribes, el modelo ya procesa el adjunto para que, al enviar,
 // sólo quede tu texto. Sin avisos ni errores visibles; se repite (con 500 ms de espera) cuando cambian los adjuntos.
 let prewarmTimer = 0;
@@ -1634,7 +1672,8 @@ function schedulePrewarm() {
       if (!S.convId && !S.prewarmKey) S.prewarmKey = Math.random().toString(36).slice(2, 12);
       const body = { conversation_id: S.convId, attachments: S.attachments.map((a) => a.path), provider, model,
         use_tools: $("#tools-toggle").checked, mode: $("#mode-select").value,
-        profile: typeof profileValue === "function" ? profileValue() : null, prewarm_key: S.convId ? null : S.prewarmKey };
+        profile: typeof profileValue === "function" ? profileValue() : null, prewarm_key: S.convId ? null : S.prewarmKey,
+        ...thinkBody() };
       if (S.workdir !== undefined) body.workdir = S.workdir;
       if (S.system !== undefined) body.system = S.system;
       if (!S.convId && S.projectId) body.project_id = S.projectId;
@@ -1735,10 +1774,13 @@ async function send(text, attachments, isContinue = false, attach = null) {
       if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), content.length > 30000 ? 120 : 0);
     },
   };
+  const thinkSent = S.thinkOnce;   // para devolvérselo al botón si el envío falla antes de empezar
   try {
     const body = { conversation_id: S.convId, message: text, attachments, provider, model,
       use_tools: $("#tools-toggle").checked, continue: isContinue,
-      mode: $("#mode-select").value };
+      mode: $("#mode-select").value, ...thinkBody() };
+    S.thinkOnce = null;   // «Pensar» era sólo para este mensaje: se apaga al enviarlo
+    syncThinkBtn();
     body.profile = typeof profileValue === "function" ? profileValue() : null;
     if (S.workdir !== undefined) body.workdir = S.workdir;
     if (S.system !== undefined) body.system = S.system;
@@ -1781,6 +1823,8 @@ async function send(text, attachments, isContinue = false, attach = null) {
       if (text && !input.value.trim()) { input.value = text; input.dispatchEvent(new Event("input")); }
       for (const p of attachments) if (!S.attachments.some((a) => a.path === p)) S.attachments.push({ path: p, name: baseName(p) });
       if (attachments.length) renderAttachments();
+      if (thinkSent !== null) S.thinkOnce = thinkSent;   // tampoco llegó a salir: el botón vuelve a su estado
+      syncThinkBtn();
       syncSendButton();
     }
     if (!here && live.temp && live.conv) discardTemp(live.conv);   // temporal que terminó fuera de la vista: se borra

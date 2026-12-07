@@ -52,9 +52,8 @@ Orden: 20b → 22 → 23 → 25 → 26 → 27 (Android independiente) → 24 (co
    - **Elegir modelo local en el chat = cargarlo** (pedido el 2026-12-07): al seleccionar un modelo local en el
      selector del chat, si no está cargado se carga solo (con progreso visible) y se liberan los demás modelos
      locales. Comprobar antes qué hace hoy (llama.py ya libera uno si no caben dos).
-     - **Varios modelos a la vez: por decidir con el usuario.** Ideas: modo «uno solo» por defecto y un ajuste
-       para mantener fijo un segundo modelo (p. ej. el medio para correo/adjuntos en Automatizar) mientras se
-       chatea con otro, siempre que quepan en RAM.
+     - **Decidido por el usuario (2026-12-07):** al elegir otro modelo local se libera siempre el que estaba
+       cargado (uno solo a la vez), y el modelo cargado sale el PRIMERO en el selector del chat.
    - **Equipo de modelos del usuario** (elegido el 2026-12-07, para recomendaciones y pruebas): Qwen4 35B-A3B ISTA
      GSQ-RCO IQ3_XXS (máxima calidad; tabla n-gram como 2.º archivo), Inkling 2 Mini ISTA GSQ-RCO IQ3_S (diario),
      LFM2.5-8B-A1B UD-Q6_K_XL + DSpark (medio: correo, adjuntos, consultas), Ministral 3 3B Reasoning Q8_0
@@ -133,7 +132,7 @@ arquitectura antes de repartir (cambio grande e irreversible):
    cada versión, con resultado comparable (mejoró / empeoró).
 6. **Informe de fallos con un clic:** prepara el diagnóstico (ya sin claves) listo para enviar.
 7. **Cifrado de las conversaciones en el disco**, ligado al PIN o a Windows Hello.
-8. **Notas propias de G3** (pedido el 2026-12-07: «que cuente con una base de datos de notas, que le vaya diciendo
+8. **Notas propias de G3 — o trabajar con Joplin directamente** (el usuario deja abiertas las dos opciones; decidir al llegar al lote) (pedido el 2026-12-07: «que cuente con una base de datos de notas, que le vaya diciendo
    "anota esto" y lo guarde y agrupe donde corresponde»; antes pidió Joplin, ahora prefiere esto). Distinto de la
    memoria: la memoria son datos sobre el usuario que van en cada mensaje; las notas son su contenido y se buscan
    sólo cuando hacen falta.
@@ -147,6 +146,10 @@ arquitectura antes de repartir (cambio grande e irreversible):
      pide permiso (es lo que se pidió), borrar o reorganizar en bloque sí.
    - Se sincroniza con el móvil como las conversaciones; exportar a Markdown. Importar desde Joplin (exportación
      JEX/Markdown) como opción, para traer las notas que ya existen.
+   - **Alternativa: Joplin directo.** Joplin de escritorio trae una API local (Opciones → Web Clipper,
+     `http://localhost:41184`, token pegado una vez en Ajustes → Conectores). Mismas herramientas (anotar, buscar,
+     leer, mover) pero sobre las libretas de Joplin; las notas viven en Joplin y su sincronización. Pega: sólo
+     funciona con Joplin abierto en el PC y la búsqueda por significado necesitaría un índice propio.
 
 ## Lote 24 — Consolidación (antes de la definitiva)
 1. Arreglos de seguridad pendientes de la auditoría externa: contador de intentos del PIN persistente (5), cierre

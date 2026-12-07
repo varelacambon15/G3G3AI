@@ -36,6 +36,28 @@ _KV_FLAGS_V = ("--cache-type-v", "-ctv")
 _binary_cache: dict[tuple, str | None] = {}
 
 
+# Texto de relleno para medir la lectura de contexto (prefill): prosa corriente, sin repeticiones triviales.
+PREFILL_TEXT = ("El mar estaba tranquilo aquella tarde y los barcos pesqueros volvían despacio hacia el puerto mientras "
+                "las gaviotas los seguían. En la orilla, un grupo de niños construía un castillo de arena y discutía "
+                "sobre dónde poner la muralla; más allá, un hombre mayor recogía redes y contaba historias de "
+                "tormentas pasadas. ")
+
+
+class ModelIncompleteError(ValueError):
+    """Modelo dividido al que le falta alguna parte: se avisa antes de liberar nada ni lanzar llama-server."""
+
+
+def check_model_complete(model_path: str, repo: str = "") -> None:
+    """Lanza `ModelIncompleteError` con un texto claro si falta alguna parte `-0000N-of-0000M` del modelo."""
+    from . import hardware
+    msg = hardware.missing_parts_message(model_path)
+    if msg:
+        if not repo:   # la carpeta de descargas lleva el repositorio («autor__modelo»)
+            repo = Path(model_path).parent.name.replace("__", "/")
+        raise ModelIncompleteError(
+            f"No se puede cargar {Path(model_path).name}: {msg}." + hardware.ista_ngram_hint(repo, model_path))
+
+
 def clear_binary_cache() -> None:
     """Invalida la ruta cacheada del motor (al instalar o cambiar de variante)."""
     _binary_cache.clear()
@@ -175,6 +197,27 @@ def draft_flags(binary: str) -> dict:
     return out
 
 
+def checkpoint_flags(binary: str, extra: str = "") -> list[str]:
+    """Puntos de control de la caché (modelos híbridos/recurrentes): con memoria recurrente el servidor no puede
+    rebobinar la caché, así que guarda «instantáneas» del estado; con más instantáneas, un prompt que difiere sólo
+    al final (o un poco antes) se reaprovecha casi entero en lugar de releerse. Sólo con las opciones que el motor
+    tiene de verdad (según su --help) y salvo que los argumentos extra del usuario ya las fijen."""
+    text = llama_help_text(binary)
+    words = (extra or "").split()
+    out: list[str] = []
+    if re.search(r"(?<![\w-])--ctx-checkpoints(?![\w-])", text) \
+            and not any(w.split("=")[0] in ("--ctx-checkpoints", "--swa-checkpoints", "-ctxcp") for w in words):
+        out += ["--ctx-checkpoints", "32"]
+    # Instantánea cada cierto tramo del prompt durante su lectura (el nombre cambia según la versión del motor):
+    # «n-tokens» cuenta tokens; «nb» cuenta lotes (de 512 tokens con el -ub que se usa aquí).
+    if not any(w.split("=")[0].startswith("--checkpoint-every") for w in words):
+        if re.search(r"(?<![\w-])--checkpoint-every-n-tokens(?![\w-])", text):
+            out += ["--checkpoint-every-n-tokens", "2048"]
+        elif re.search(r"(?<![\w-])--checkpoint-every-nb(?![\w-])", text):
+            out += ["--checkpoint-every-nb", "4"]
+    return out
+
+
 def is_dspark(path: str | None) -> bool:
     """Borrador DSpark (LiquidAI): no es un modelo completo sino un acoplado que comparte las palabras y la salida
     del modelo principal; llama-server sólo lo carga con `--spec-type draft-dspark`."""
@@ -254,6 +297,7 @@ def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, g
         cmd += ["-ub", "512"]
     if mmproj and "--mmproj" not in (extra or ""):
         cmd += ["--mmproj", mmproj]
+    cmd += checkpoint_flags(binary, extra)
     # Borrador especulativo: sólo con las opciones que el motor tiene de verdad (draft_opts sale de su --help).
     dspark = is_dspark(draft_path)
     if dspark and not (draft_opts or {}).get("spec_type"):
@@ -397,6 +441,7 @@ class LlamaManager:
                    draft: str | None = None) -> dict:
         """`draft`: None = el borrador guardado del modelo; "" = sin borrador; nombre = ese borrador."""
         model_path = str(Path(model_path).expanduser())
+        check_model_complete(model_path)   # antes de parar nada: un modelo incompleto no debe tumbar el que está cargado
         ms = model_settings(self.cfg, model_path)
         # Ajustes propios del modelo: sólo si el llamador no fija el valor.
         if ctx is None and ms.get("ctx") not in (None, "", "auto"):
@@ -423,6 +468,8 @@ class LlamaManager:
                         and (extra_args is None or str(extra_args) == str(p.get("extra_args") or "")))
                 if same:
                     return self.status()
+            if self._mem_snap is None:   # carga directa (sin ranuras): RAM antes de liberar el modelo anterior
+                self._mem_snap = self._snapshot_mem([self])
             await self._stop_locked()
             gpu_layers_want = gpu_layers if gpu_layers is not None else self.cfg["llama_gpu_layers"]
             try:
@@ -490,12 +537,20 @@ class LlamaManager:
                 dedicated = [g for g in gpus if g.get("dedicated") and g.get("vram")]
                 integrated = next((g for g in gpus if not g.get("dedicated")), None)
                 vram = max((g.get("vram") or 0 for g in dedicated), default=0)
+                ram_free = hw.get("ram_free") or None
+                snap, self._mem_snap = self._mem_snap, None
+                if snap and ram_free is not None:
+                    # El modelo anterior se acaba de liberar y Windows tarda en devolver la RAM: se cuenta la que se libera.
+                    before, freed = snap[0], sum(b for sl, b in snap[1] if sl is self or sl.state in ("stopped", "error"))
+                    ram_free = min(hw.get("ram") or (before + freed), max(ram_free, before + freed))
+                # Tamaño EFECTIVO: la tabla n-gram de un modelo dividido no cuenta entera (hardware.effective_model_bytes).
                 ctx_info = hardware.auto_ctx_info(
-                    Path(model_path).stat().st_size + (Path(draft_path).stat().st_size if draft_path else 0),
+                    hardware.effective_model_bytes(model_path) + (Path(draft_path).stat().st_size if draft_path else 0),
                     gpu_layers, vram,
                     extra_args=extra_eff, model_path=model_path, ram_total_bytes=hw.get("ram") or 0,
-                    ram_free_bytes=hw.get("ram_free") or None,
-                    shared_gpu=bool(integrated) and not dedicated)  # la integrada usa la RAM compartida
+                    ram_free_bytes=ram_free,
+                    shared_gpu=bool(integrated) and not dedicated,   # la integrada usa la RAM compartida
+                    min_tokens=16384 if kv_q8 else 4096)             # modelos con herramientas: nunca 4096 si cabe en 8 bits
                 ctx = int(ctx_info["tokens"])
             mmproj = self.find_mmproj(model_path) if "mmproj" not in Path(model_path).name.lower() else None
             from . import hardware
@@ -668,6 +723,19 @@ class LlamaManager:
         self.error = None  # un fallo anterior no debe quedarse pegado en la tarjeta tras liberar
         self.load_progress = {}
 
+    _mem_snap = None   # (RAM libre antes de liberar, [(ranura, bytes efectivos de su modelo)]) para el contexto automático
+
+    @staticmethod
+    def _snapshot_mem(slots) -> tuple:
+        from . import hardware
+        try:
+            before = hardware._ram_available()
+        except Exception:  # noqa: BLE001
+            before = 0
+        sizes = [(s, hardware.effective_model_bytes(s.model_path)) for s in slots
+                 if s.model_path and s.state in ("ready", "loading")]
+        return (before, sizes)
+
     def _kill_sync(self):
         if self.proc and self.proc.poll() is None:
             self._kill_tree(self.proc)
@@ -690,8 +758,11 @@ class LlamaManager:
             self.notice = f"Modelo liberado tras {minutes} min sin usarse para dejar libre la memoria."
         return True
 
-    async def quick_bench(self, n_predict: int = 32) -> dict | None:
-        """Generación corta para medir tok/s del motor cargado (prueba CPU frente a Vulkan)."""
+    async def quick_bench(self, n_predict: int = 32, prefill_tokens: int = 0) -> dict | None:
+        """Generación corta para medir tok/s del motor cargado (prueba CPU frente a Vulkan).
+
+        Con `prefill_tokens` (p. ej. 2000) mide además la lectura de contexto: un prompt largo sin caché y una sola
+        palabra de salida; el resultado va en `prefill_per_second` (None si no se pudo medir)."""
         if not self.ready:
             return None
         payload = {"messages": [{"role": "user", "content": "Escribe una frase corta sobre el mar."}],
@@ -706,11 +777,36 @@ class LlamaManager:
         usage = data.get("usage") or {}
         predicted = timing.get("predicted_n") or usage.get("completion_tokens") or n_predict
         tps = timing.get("predicted_per_second") or (predicted / secs)
-        return {"tokens_per_second": round(float(tps), 2),
-                "prompt_per_second": timing.get("prompt_per_second"),
-                "seconds": round(secs, 2), "tokens": predicted,
-                "binary": self.binary,
-                "engine": "vulkan" if self.binary and "vulkan" in Path(self.binary).parent.name.lower() else "cpu"}
+        out = {"tokens_per_second": round(float(tps), 2),
+               "prompt_per_second": timing.get("prompt_per_second"),
+               "seconds": round(secs, 2), "tokens": predicted,
+               "binary": self.binary,
+               "engine": "vulkan" if self.binary and "vulkan" in Path(self.binary).parent.name.lower() else "cpu"}
+        if prefill_tokens:
+            out["prefill_per_second"] = await self._bench_prefill(prefill_tokens)
+        return out
+
+    async def _bench_prefill(self, tokens: int) -> float | None:
+        """Velocidad de lectura de contexto (tokens/s) con un prompt de ~`tokens` tokens y sin caché de prompt."""
+        text = PREFILL_TEXT * max(1, round(tokens * 4 / len(PREFILL_TEXT)))   # ≈4 caracteres por token
+        payload = {"messages": [{"role": "user", "content": "[prueba de velocidad de lectura]\n" + text}],
+                   "max_tokens": 1, "temperature": 0, "cache_prompt": False}
+        t0 = time.time()
+        try:
+            async with httpx.AsyncClient(timeout=900, trust_env=False) as c:
+                r = await c.post(self.base_url + "/v1/chat/completions", json=payload)
+                r.raise_for_status()
+                data = r.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        timing = data.get("timings") or {}
+        n = timing.get("prompt_n") or (data.get("usage") or {}).get("prompt_tokens")
+        tps = timing.get("prompt_per_second")
+        if not tps and n and timing.get("prompt_ms"):
+            tps = float(n) / (float(timing["prompt_ms"]) / 1000)
+        if not tps and n:
+            tps = float(n) / max(0.001, time.time() - t0)
+        return round(float(tps), 1) if tps else None
 
 
 # --- Dos modelos a la vez ----------------------------------------------------------------------
@@ -742,14 +838,8 @@ def fits_together(path_a: str, path_b: str, extra_a: int = 0, extra_b: int = 0) 
         hw = hardware.detect()
     except Exception:  # noqa: BLE001
         return True
-    try:
-        size_a = Path(path_a).stat().st_size
-    except OSError:
-        size_a = 0
-    try:
-        size_b = Path(path_b).stat().st_size
-    except OSError:
-        size_b = 0
+    size_a = hardware.effective_model_bytes(path_a)   # tamaño efectivo (tabla n-gram reducida)
+    size_b = hardware.effective_model_bytes(path_b)
     size_a += extra_a   # modelos borrador cargados junto a cada uno
     size_b += extra_b
     info = hardware.auto_ctx_info(size_b, 0, 0, ram_free_bytes=max(0, (hw.get("ram_free") or 0) - size_a),
@@ -890,10 +980,33 @@ class LlamaSlots:
 
     async def load(self, model_path: str, ctx: int | None = None, threads: int | None = None,
                    gpu_layers: int | None = None, extra_args: str | None = None,
-                   draft: str | None = None) -> dict:
+                   draft: str | None = None, exclusive: bool = False) -> dict:
+        """`exclusive`: sólo lo usan el selector del chat y Configuración → Modelos: libera siempre los demás
+        modelos locales (uno a la vez), aunque cupieran dos. Sin él (tareas, Automatizar, envíos) manda `local_max_loaded`."""
         model_path = str(Path(model_path).expanduser())
+        check_model_complete(model_path)   # ANTES de liberar ningún modelo cargado y sin lanzar llama-server
+        snap = LlamaManager._snapshot_mem(self.slots)   # RAM antes de liberar nada (contexto automático)
+        for s in self.slots:
+            s._mem_snap = snap
         notice = None
         already = self.slot_of(model_path)
+        if exclusive:
+            freed = []
+            for s in self.slots:
+                if s is already or s.state == "stopped":
+                    continue
+                if s.model_path:
+                    freed.append(Path(s.model_path).name.removesuffix(".gguf"))
+                await s.unload()
+            if freed:
+                notice = f"Se ha liberado {', '.join(freed)} para cargar {Path(model_path).name.removesuffix('.gguf')} (un modelo local a la vez)."
+            if already is None:
+                self.active_idx = 0
+                st = await self.slots[0].load(model_path, ctx, threads, gpu_layers, extra_args, draft)
+                return self._status_with(st, notice)
+            if already.state == "loading":   # ya se está cargando: no se reinicia
+                self.active_idx = self.slots.index(already)
+                return self._status_with(already.status(), notice)
         if already:  # volver a un chat con su modelo: nada que recargar si es el mismo archivo
             self.active_idx = self.slots.index(already)
             st = await already.load(model_path, ctx, threads, gpu_layers, extra_args, draft)

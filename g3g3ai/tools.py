@@ -294,6 +294,8 @@ ALL_SPECS = {
     "manage_models": ("Gestiona los modelos de IA del usuario: recomienda, busca, lista, descarga, carga, usa o borra modelos. "
                       "Ejemplos: recommend con goal «quiero programar»; search con filters {«caps»: [«vision»]}; list; "
                       "download {repo, file}; load {model}; use {model, scope: «conversation»|«default»|«helper»}; delete {model}. "
+                      "list devuelve los datos reales de cada modelo (tamaño efectivo, si cabe, visión, velocidades medidas, contexto): "
+                      "úsalos, no deduzcas velocidades ni capacidades. "
                       "En modos que preguntan, descargar/cargar/usar/borrar piden confirmación; en Control total se hace solo "
                       "(solo pide confirmación una descarga que dejaría menos de 5 GB libres).",
                       _schema({"action": {"type": "string", "enum": ["recommend", "search", "list", "download",
@@ -637,6 +639,10 @@ class ToolContext:
         self.profile = "standard"  # small | standard | full (ver profiles.py)
         self.compact_specs = False  # herramientas con descripciones cortas (modelos locales)
         self.focus = ""             # texto reciente del usuario: decide qué herramientas opcionales se ofrecen
+        # Conjunto fijo de herramientas (modelo local): no depende del texto del mensaje, para que el principio del prompt
+        # (sistema + herramientas) sea idéntico en todos los turnos y conversaciones y la caché de prefijo se reaproveche.
+        self.fixed_tools = False
+        self.plan_in_system = True  # False (local): el plan de la tarea no va en el sistema (cambiaría el prefijo cacheado)
         self.result_limit: int | None = None  # caracteres máximos por resultado (se fija en modelos locales)
         self.todos_dirty = False
         self.dirty = False  # se han modificado archivos y aún no se ha ejecutado nada para comprobarlo
@@ -970,7 +976,7 @@ class ToolContext:
         if not plan:
             from . import media
             out += [n for n, k in MEDIA_TOOLS.items() if media.available(self.cfg, k)]
-        if self.compact_specs and self.profile != "full":
+        if self.compact_specs and self.profile != "full" and not self.fixed_tools:
             out = self._relevant(out)
         if self.profile == "small":  # modelos pequeños: pocas herramientas, para que acierten al elegir
             out = [n for n in out if n in profiles.SMALL_TOOLS or n.startswith("mcp__")]
@@ -1114,7 +1120,7 @@ class ToolContext:
                          "Los miembros leen las mismas carpetas que tú, en solo lectura: no copies archivos a la carpeta de "
                          "trabajo para que los lean; dales la ruta y ya la ven.")
         todos = self.state.get("todos") or []  # lo más cambiante, al final: el resto del prompt se reutiliza de la caché
-        if self.agent and todos:
+        if self.agent and todos and self.plan_in_system:
             mark = {"completed": "[x]", "in_progress": "[~]", "pending": "[ ]"}
             parts.append("## Plan actual de la tarea\n" + "\n".join(f"- {mark.get(t['status'], '[ ]')} {t['content']}" for t in todos))
         return "\n\n".join(parts)
@@ -2447,7 +2453,7 @@ class ToolContext:
             if action == "search":
                 return await self._models_search(args)
             if action == "list":
-                return self._models_list()
+                return self._models_list(await self._hw())
             if action == "download":
                 return await self._models_download(args)
             if action in ("load", "unload"):
@@ -2550,24 +2556,66 @@ class ToolContext:
         self.cards.extend(cards[:self.CARD_LIMITS[0]])
         return "\n".join(lines)
 
-    def _models_list(self) -> str:
+    def _model_facts(self, m: dict, hw: dict | None, loaded_ctx: int | None = None) -> str:
+        """Datos REALES de un modelo local para la IA: tamaño efectivo, si cabe, visión, velocidades medidas y contexto.
+        Se calculan con la misma regla que la lista de la interfaz (hardware.model_fit); la IA no debe inventarlos."""
+        from . import hardware as H
+        gb = (m.get("size") or 0) / 1024 ** 3
+        parts = [f"{gb:.1f} GB en disco"]
+        if m.get("incomplete"):
+            return f"{parts[0]}; {str(m['incomplete'])[:400]} (no se puede cargar hasta bajar la parte que falta)"
+        if m.get("partial"):
+            return f"{parts[0]}; descarga a medias"
+        eff = (m.get("size_effective") or m.get("size") or 0) / 1024 ** 3
+        if abs(eff - gb) >= 0.1:
+            parts.append(f"{eff:.1f} GB efectivos en memoria (la tabla de consulta apenas ocupa RAM)")
+        fit = None
+        if hw:
+            try:
+                fit = H.model_fit(m.get("size_effective") or m.get("size") or 0, hw.get("ram_free") or 0,
+                                  hw.get("ram") or 0, moe_ratio=H.local_moe_ratio(m["path"]))
+            except Exception:  # noqa: BLE001
+                fit = None
+        if fit:
+            parts.append(f"en este equipo: {fit['label'].lower()}")
+        parts.append("visión: " + ("sí (tiene proyector mmproj)" if m.get("vision") else "no (sin proyector mmproj)"))
+        ms = (self.cfg.get("local_model_settings") or {}).get(m["name"]) if isinstance(
+            self.cfg.get("local_model_settings"), dict) else None
+        ctx = loaded_ctx or (ms or {}).get("ctx") or (fit or {}).get("ctx")
+        if ctx:
+            origen = "cargado" if loaded_ctx else ("ajuste del modelo" if (ms or {}).get("ctx") else "automático estimado")
+            parts.append(f"contexto: {int(ctx):,} tokens ({origen})".replace(",", "."))
+        speeds = self.cfg.get("local_speed_tests") if isinstance(self.cfg.get("local_speed_tests"), dict) else {}
+        spd = (speeds or {}).get(m["name"]) or {}
+        if spd.get("tps"):
+            txt = f"responde a {float(spd['tps']):.1f} tok/s"
+            read = spd.get("prefill_tps") or spd.get("prompt_tps")
+            if read:
+                txt += f", lee a {float(read):.1f} tok/s"
+            parts.append(f"velocidad medida el {spd.get('date') or 'fecha desconocida'}: {txt}")
+        else:
+            parts.append("velocidad: sin medir (no la deduzcas; se mide con «Medir velocidad» en Modelos)")
+        return "; ".join(parts)
+
+    def _models_list(self, hw: dict | None = None) -> str:
         hub = self.models_hub
-        loaded = {Path(s.model_path).name for s in (self.models_llama.slots if self.models_llama else [])
-                  if s.model_path and s.state in ("ready", "loading")}
+        slots = [s for s in (self.models_llama.slots if self.models_llama else [])
+                 if s.model_path and s.state in ("ready", "loading")]
+        loaded = {Path(s.model_path).name for s in slots}
+        loaded_ctx = {Path(s.model_path).name: int((s.params or {}).get("ctx") or 0) or None for s in slots}
         speeds = self.cfg.get("local_speed_tests") or {} if isinstance(self.cfg.get("local_speed_tests"), dict) else {}
         models = hub.local_models()
-        lines = [f"Descargados {len(models)} modelo(s) local(es):"]
+        lines = [f"Descargados {len(models)} modelo(s) local(es). Estos son los datos reales de G3: úsalos tal cual; "
+                 "no deduzcas velocidades ni capacidades (visión, contexto) que no aparezcan aquí:"]
         cards = []
         for m in models:
             if m["mmproj"]:
                 continue
-            gb = (m.get("size") or 0) / 1024 ** 3
             spd = speeds.get(m["name"]) or {}
             tps = spd.get("tps")
-            lines.append(f"- {m['name']}: {gb:.1f} GB"
-                         + (", cargado" if m["name"] in loaded else "")
-                         + (f", {tps:.1f} tok/s medidos" if tps else ""))
-            if len(cards) < self.CARD_LIMITS[0] and not m.get("partial"):
+            lines.append(f"- {m['name']}: " + self._model_facts(m, hw, loaded_ctx.get(m["name"]))
+                         + ("; CARGADO ahora" if m["name"] in loaded else ""))
+            if len(cards) < self.CARD_LIMITS[0] and not m.get("partial") and not m.get("incomplete"):
                 cards.append(self._local_card(m, loaded=m["name"] in loaded, tps=tps))
         running = [d for d in hub.downloads.values() if d.get("status") in ("pending", "downloading", "retrying")]
         if running:
@@ -2620,6 +2668,8 @@ class ToolContext:
             return "Error: sólo los modelos locales (.gguf) se cargan o liberan; los de la nube se eligen con use."
         if m["mmproj"] or m.get("partial"):
             return "Error: ese archivo no es un modelo completo."
+        if m.get("incomplete") and action == "load":   # antes de liberar nada
+            return f"Error: {m['name']} está {m['incomplete']}"
         ll = self.models_llama
         if ll is None:
             return "Error: no hay motor de modelos locales instalado (instálalo en la pestaña Modelos)."

@@ -245,7 +245,7 @@ _GGUF_SCALAR = {0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2), 4: ("<I"
 _GGUF_STRING, _GGUF_ARRAY = 8, 9
 _GGUF_WANTED = (".block_count", ".attention.head_count_kv", ".attention.key_length", ".attention.value_length",
                 ".embedding_length", ".attention.head_count", ".context_length", ".full_attention_interval",
-                ".parameter_count")
+                ".parameter_count", ".expert_count", ".expert_used_count")
 
 # Bytes por elemento de caché KV según su cuantización (q8_0 = 34 bytes por bloque de 32).
 _CACHE_ELEM = {"f16": 2.0, "bf16": 2.0, "f32": 4.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32,
@@ -333,8 +333,246 @@ def gguf_metadata(path: str | Path) -> dict | None:
            "head_count": get("attention.head_count"), "embedding_length": get("embedding_length"),
            "key_length": get("attention.key_length"), "value_length": get("attention.value_length"),
            "context_length": get("context_length"), "full_attention_interval": get("full_attention_interval"),
-           "parameter_count": get("parameter_count")}
+           "parameter_count": get("parameter_count"), "expert_count": get("expert_count"),
+           "expert_used_count": get("expert_used_count")}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
+# --- Tamaño efectivo de un modelo, partes divididas y etiqueta «cabe» ---------------------------------
+# UNA sola cuenta para la lista local, el buscador y el recomendador (no duplicar reglas en cada sitio).
+SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+# Una parte que sólo trae tablas de consulta por filas (n-gram, embedding por capa/token) la deja llama.cpp
+# mapeada en memoria y sólo lee una fila por token: en RAM real pesa muy poco. Se cuenta esta fracción de su
+# tamaño (medido en el portátil: Qwen4 35B ISTA, parte de 21,8 GB, usa ~18-20 GB en total con el modelo de 15,5).
+LOOKUP_TABLE_RAM_FRACTION = 0.05
+_LOOKUP_TENSOR_RE = re.compile(r"ngram|n_gram|per_layer_token|token_embd|embed", re.I)
+_tensor_cache: dict = {}
+
+
+def gguf_tensor_names(path: str | Path, limit: int = 200_000) -> list[str] | None:
+    """Nombres de los tensores de un GGUF (sólo la cabecera, sin leer los datos). None si no se puede leer."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            version = struct.unpack("<I", f.read(4))[0]
+            if version not in (1, 2, 3):
+                return None
+            wide = version >= 2
+            n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
+            if n_tensors > limit or n_kv > 1_000_000:
+                return None
+            for _ in range(int(n_kv)):
+                _gguf_str(f, wide)
+                vtype = struct.unpack("<I", f.read(4))[0]
+                _gguf_skip(f, vtype, wide)
+            names = []
+            for _ in range(int(n_tensors)):
+                names.append(_gguf_str(f, wide))
+                n_dims = struct.unpack("<I", f.read(4))[0]
+                if n_dims > 8:
+                    return None
+                f.read(8 * n_dims if version >= 2 else 4 * n_dims)   # dimensiones
+                f.read(4 + 8)                                          # tipo + desplazamiento
+            return names
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def is_lookup_table_part(path: str | Path) -> bool:
+    """¿Es esta parte una tabla de consulta (todos sus tensores son de embedding/n-gram/por capa y token)?"""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if key not in _tensor_cache:
+        names = gguf_tensor_names(p)
+        _tensor_cache[key] = bool(names) and all(_LOOKUP_TENSOR_RE.search(n) for n in names)
+        if len(_tensor_cache) > 256:
+            _tensor_cache.pop(next(iter(_tensor_cache)))
+    return _tensor_cache[key]
+
+
+def lookup_table_by_name(name: str) -> bool:
+    """Para archivos que aún no están en disco (buscador): la tabla n-gram se reconoce por su carpeta o nombre."""
+    return bool(re.search(r"ngram|n_gram|per[-_]layer", str(name).replace("\\", "/"), re.I))
+
+
+def split_info(path: str | Path) -> dict | None:
+    """Datos de un modelo dividido (`…-00001-of-00003.gguf`): partes esperadas, las que faltan y las que hay.
+    None si el archivo no es una parte numerada."""
+    p = Path(path)
+    m = SPLIT_RE.match(p.name)
+    if not m:
+        return None
+    base, total = m.group(1), int(m.group(3))
+    parts = [p.with_name(f"{base}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, total + 1)]
+    missing = [i for i, q in enumerate(parts, 1) if not q.is_file()]
+    return {"base": base, "total": total, "parts": parts, "missing": missing,
+            "present": [q for q in parts if q.is_file()]}
+
+
+def missing_parts_message(path: str | Path) -> str | None:
+    """«incompleto: falta la parte 2 de 2» si al modelo dividido le falta alguna parte; None si está completo."""
+    info = split_info(path)
+    if not info or not info["missing"]:
+        return None
+    falta = ", ".join(str(i) for i in info["missing"])
+    plural = len(info["missing"]) > 1
+    return f"incompleto: falta{'n las partes' if plural else ' la parte'} {falta} de {info['total']}"
+
+
+def ista_ngram_hint(repo: str, path: str | Path) -> str:
+    """Qué archivo bajar cuando falta la parte 2 de un Qwen4 de ISTA-DASLab (es la tabla `ngram/` del repo)."""
+    info = split_info(path)
+    if not info or "ista-daslab" not in str(repo).lower() or 2 not in info["missing"]:
+        return ""
+    return (f" En el repositorio {repo} esa parte es la tabla de la carpeta «ngram/» (el archivo «…Q8_0.gguf»): "
+            f"descárgala y guárdala junto al modelo con el nombre «{info['parts'][1].name}».")
+
+
+def effective_model_bytes(path: str | Path, size_hint: int = 0) -> int:
+    """Memoria realista del modelo: suma de sus partes, contando sólo `LOOKUP_TABLE_RAM_FRACTION` de las que son
+    tablas de consulta. Sin partes numeradas es el tamaño del archivo (o `size_hint`)."""
+    info = split_info(path)
+    if not info:
+        try:
+            return Path(path).stat().st_size
+        except OSError:
+            return int(size_hint or 0)
+    total = 0.0
+    for q in info["present"]:
+        sz = q.stat().st_size
+        total += sz * LOOKUP_TABLE_RAM_FRACTION if is_lookup_table_part(q) else sz
+    return int(total)
+
+
+def moe_active_ratio(name: str, meta: dict | None = None) -> float | None:
+    """Fracción de los pesos que usa cada token en un MoE (activos/totales); None si no es un MoE conocido.
+    Se lee del nombre («35B-A3B») y, si no, del número de expertos del GGUF (con un mínimo para lo compartido)."""
+    m = re.search(r"(\d+(?:\.\d+)?)b[-_]a(\d+(?:\.\d+)?)b", str(name), re.I)
+    if m and float(m.group(1)) > 0:
+        r = float(m.group(2)) / float(m.group(1))
+        return min(1.0, max(0.05, r)) if r < 1 else None
+    if meta and meta.get("expert_count") and meta.get("expert_used_count"):
+        r = float(meta["expert_used_count"]) / float(meta["expert_count"])
+        return min(1.0, max(0.08, r * 1.5)) if r < 1 else None
+    return None
+
+
+_moe_cache: dict = {}
+
+
+def local_moe_ratio(path: str | Path) -> float | None:
+    """`moe_active_ratio` de un modelo en disco (nombre primero; si no, expertos del GGUF), con caché por archivo."""
+    p = Path(path)
+    try:
+        key = (str(p), p.stat().st_mtime_ns)
+    except OSError:
+        return moe_active_ratio(p.name)
+    if key not in _moe_cache:
+        r = moe_active_ratio(p.name)
+        if r is None and "expert" not in p.name.lower():
+            r = moe_active_ratio(p.name, gguf_metadata(p))
+        _moe_cache[key] = r
+    return _moe_cache[key]
+
+
+FIT_SLOW_MOE_LABEL = "Funciona; lento con documentos largos"
+_FIT_LABELS = {"fits": "Cabe", "tight": "Justo", "slow_moe": FIT_SLOW_MOE_LABEL, "too_big": "No cabe"}
+
+
+def _fit_code(headroom_gb: float, active_headroom_gb: float | None) -> str:
+    """Clasifica por holgura (GB libres tras el modelo): sobra, justo, MoE que sólo cabe por sus activos, no cabe."""
+    if headroom_gb > 0.3:
+        return "fits"
+    if headroom_gb > 0:
+        return "tight"
+    if active_headroom_gb is not None and active_headroom_gb > 0:
+        return "slow_moe"
+    return "too_big"
+
+
+def model_fit(size_bytes: int, ram_free_bytes: int | None = None, ram_total_bytes: int | None = None,
+              moe_ratio: float | None = None, extra_args: str = "") -> dict:
+    """¿Cabe un modelo (de ese tamaño efectivo) en la memoria libre? Es la regla única de la lista local.
+
+    Devuelve `code` (fits|tight|slow_moe|too_big), `label` (Cabe/Justo/«Funciona; lento con documentos largos»/
+    No cabe), `fits` (¿se puede usar?), `free_gb` y `detail`. Un MoE que no cabe entero pero cuyos pesos activos sí
+    funciona (el sistema paginará los expertos al leer documentos largos): de ahí la etiqueta."""
+    info = auto_ctx_info(int(size_bytes), 0, 0, ram_free_bytes=ram_free_bytes, ram_total_bytes=ram_total_bytes,
+                         extra_args=extra_args)
+    free = float(info.get("free_gb") or 0)
+    active_free = None
+    if free <= 0 and moe_ratio and moe_ratio < 1:
+        active = auto_ctx_info(int(size_bytes * moe_ratio), 0, 0, ram_free_bytes=ram_free_bytes,
+                               ram_total_bytes=ram_total_bytes, extra_args=extra_args)
+        active_free = float(active.get("free_gb") or 0)
+    code = _fit_code(free, active_free)
+    detail = info.get("reason") or ""
+    if code == "slow_moe":
+        detail = ("No cabe entero en la memoria libre, pero en cada palabra sólo se usa una parte (MoE): funciona, "
+                  "aunque leer documentos largos será lento.")
+    return {"code": code, "label": _FIT_LABELS[code], "fits": code != "too_big", "free_gb": round(free, 1),
+            "detail": detail, "ctx": info.get("tokens")}
+
+
+LOW_RAM_WARN_GB = 4.0   # por debajo de esta RAM disponible con un modelo cargado, el sistema empieza a paginar
+
+
+def low_memory_warning(ram_free_bytes: int, params: dict | None = None, model_gb: float = 0.0) -> dict | None:
+    """Aviso (sin bloquear nada) si, con el modelo ya cargado, quedan menos de `LOW_RAM_WARN_GB` de RAM disponible.
+
+    Devuelve `{free_gb, message, suggestions}` con sugerencias concretas según lo que ya está activado, o None."""
+    params = params or {}
+    small_ctx = bool(params.get("ctx_auto")) and 0 < int(params.get("ctx") or 0) < 16384
+    if not ram_free_bytes and not small_ctx:   # 0 = no se pudo medir: sin dato no se avisa
+        return None
+    free = ram_free_bytes / GB
+    if free >= LOW_RAM_WARN_GB and not small_ctx:
+        return None
+    extra = str(params.get("extra_args") or "")
+    ctx = int(params.get("ctx") or 0)
+    tips = []
+    if ctx > 8192:
+        tips.append(f"Baja el contexto (ahora {ctx:,} tokens) en «Ajustes de este modelo»: cada token ocupa memoria.".replace(",", "."))
+    if not re.search(r"(?:--cache-type-k|-ctk)\s+q8_0", extra):
+        tips.append("Activa la memoria comprimida de 8 bits (caché KV q8_0) en Ajustes → llama.cpp: ahorra memoria con "
+                    "casi ninguna pérdida.")
+    tips.append("Cierra el navegador y otros programas pesados para liberar RAM.")
+    tips.append("Si sigue yendo lento, usa un modelo más ligero (por ejemplo uno de 8B o un MoE más pequeño).")
+    msg = (f"Quedan {f'{free:.1f}'.replace('.', ',')} GB de memoria libre con este modelo cargado: "
+           "Windows empezará a usar el disco y todo irá más lento, sobre todo al leer documentos largos.")
+    if small_ctx:
+        msg = (f"El contexto automático se ha quedado en {int(params['ctx']):,} tokens porque no hay memoria para más con "
+               "este modelo; con tareas largas y herramientas se llenará enseguida. ".replace(",", ".") + msg)
+        if free >= LOW_RAM_WARN_GB:
+            msg = msg.split(" Quedan ")[0]
+    return {"free_gb": round(free, 1), "message": msg, "suggestions": tips}
+
+
+def fits_budget_gb(gb: float, budget_gb: float, moe_ratio: float | None = None) -> dict:
+    """La misma regla pero en GB sobre un presupuesto de memoria (buscador y recomendador, donde sólo se conoce el
+    tamaño del archivo). Las partes de tabla de consulta se cuentan ya reducidas con `effective_remote_gb`."""
+    head = float(budget_gb) - float(gb)
+    if head > -0.01:     # el presupuesto ya trae su margen: cabe o no cabe
+        code = "fits"
+    elif moe_ratio and moe_ratio < 1 and float(budget_gb) - float(gb) * moe_ratio > 0:
+        code = "slow_moe"
+    else:
+        code = "too_big"
+    return {"code": code, "label": _FIT_LABELS[code], "fits": code != "too_big"}
+
+
+def effective_remote_gb(files: list[tuple[str, int]] | list[dict]) -> float:
+    """GB efectivos de un modelo aún no descargado: `[(ruta, bytes)]` con la tabla n-gram contada reducida."""
+    total = 0.0
+    for f in files:
+        path, size = (f["path"], f["size"]) if isinstance(f, dict) else f
+        total += size * (LOOKUP_TABLE_RAM_FRACTION if lookup_table_by_name(path) else 1.0)
+    return total / GB
 
 
 def _cache_elem_size(extra_args: str, which: str) -> float:
@@ -381,12 +619,16 @@ def _nfmt(n: int) -> str:
 
 def auto_ctx_info(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_free_bytes: int | None = None,
                   extra_args: str = "", model_path: str | Path | None = None,
-                  ram_total_bytes: int | None = None, shared_gpu: bool = False) -> dict:
+                  ram_total_bytes: int | None = None, shared_gpu: bool = False, min_tokens: int = 4096) -> dict:
     """Contexto automático y su explicación (tokens, memoria libre, si lo limita el modelo).
 
     Con metadatos GGUF se calcula la caché KV real por token. Con gráfica dedicada se usa su VRAM; con
     gráfica integrada (memoria compartida) o sin gráfica se usa la RAM libre real (o el 75 % del total si no se
-    conoce) y se descuentan el modelo, el sistema y la caché de prompts en RAM (`--cache-ram`)."""
+    conoce) y se descuentan el modelo, el sistema y la caché de prompts en RAM (`--cache-ram`).
+
+    `model_bytes` debe ser el tamaño EFECTIVO (`effective_model_bytes`: la tabla n-gram de un modelo dividido pesa
+    ~5 %). `min_tokens` es el contexto mínimo que se intenta dar (16384 para modelos locales con herramientas, con
+    la caché KV en 8 bits): si faltan menos de 1,5 GB para llegar, se consume ese margen en vez de caer a 4096."""
     gb = 1024 ** 3
     model = model_bytes / gb
     meta = gguf_metadata(model_path) if model_path else None
@@ -411,6 +653,9 @@ def auto_ctx_info(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_fr
         if ctx_model:
             cap = min(cap, int(ctx_model))
         raw = int(max(free, 0) * gb / per_token)
+        relieved = False
+        if min_tokens > 4096 and raw < min_tokens and int(max(free + 1.5, 0) * gb / per_token) >= min_tokens:
+            raw, relieved = min_tokens, True    # cabe tocando el margen del sistema: mejor eso que 4096
         tokens = max(4096, min(cap, raw) // 1024 * 1024)
         if free > 0:
             free_txt = f"{free:.1f}".replace(".", ",")
@@ -431,8 +676,12 @@ def auto_ctx_info(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_fr
             reason += f" · límite del modelo ({_nfmt(int(ctx_model))})"
         elif capped:
             reason += f" · máximo que aplica G3 ({_nfmt(cap)})"
+        below = tokens < min_tokens and min_tokens > 4096
+        if below:
+            reason += f" · poca memoria: no llega a los {_nfmt(min_tokens)} tokens recomendados"
         return {"tokens": tokens, "reason": reason, "free_gb": round(free, 1), "per_token": per_token,
-                "capped": capped, "source": "gguf", "cache_ram_mib": cache_mib}
+                "capped": capped, "source": "gguf", "cache_ram_mib": cache_mib, "below_min": below,
+                "margin_used": relieved}
     # Sin metadatos: estimación por tamaño (≈0,03 MB de caché por GB de modelo en f16; la mitad con q8).
     if gpu_layers and vram_bytes:
         free = vram_bytes / gb - model - 0.8
@@ -581,7 +830,11 @@ def _gb(n: int) -> float:
 
 def _catalog_fits(m: dict, budget_gb: float, ram_total: float, capabilities, max_gb) -> bool:
     """¿Cabe este modelo en el presupuesto y cumple las capacidades y el tope pedidos?"""
-    if float(m.get("gb") or 0) > budget_gb + 0.01:
+    params, active = float(m.get("params") or 0), float(m.get("active") or 0)
+    ratio = active / params if m.get("moe") and params and 0 < active < params else None
+    # Regla única de «cabe» (la misma del buscador y la lista local); para recomendar se exige que quepa de verdad:
+    # un MoE que sólo funciona gracias a sus pesos activos (lento con documentos largos) no se recomienda.
+    if fits_budget_gb(float(m.get("gb") or 0), budget_gb, ratio)["code"] != "fits":
         return False
     if ram_total and float(m.get("min_ram_gb") or 0) > ram_total + 0.01:
         return False

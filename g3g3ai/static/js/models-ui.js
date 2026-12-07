@@ -107,10 +107,19 @@ async function refreshStatus() {
     const l = S.status.llama, pill = $("#status-pill");
     pill.className = "pill " + l.state;
     const prog = l.state === "loading" && l.progress?.pct ? ` ${l.progress.pct} %` : "";
-    pill.textContent = { ready: "● " + l.model, loading: `◌ cargando…${prog}`, error: "✕ error", stopped: "○ sin modelo local" }[l.state];
+    const loadingName = l.state === "loading" && l.model ? " " + l.model.replace(/\.gguf$/i, "") : "";
+    pill.textContent = { ready: "● " + l.model, loading: `◌ cargando${loadingName}…${prog}`, error: "✕ error", stopped: "○ sin modelo local" }[l.state];
     pill.title = l.error || l.model_path || "";
     if (S.view === "models") renderLlamaStatus();
     updateModelBtn();
+    // El modelo local cargado sale el primero del selector: se reordena al cambiar el estado, sin recargar la página.
+    const sig = loadedSignature();
+    if (MS.catalog.length && MS.loadedSig !== undefined && sig !== MS.loadedSig) {
+      MS.loadedSig = sig;
+      renderModelSelect();
+      $("#model-picker input")?.dispatchEvent(new Event("input"));
+    }
+    MS.loadedSig = sig;
   } catch { /* */ }
 }
 
@@ -142,11 +151,13 @@ async function localModelInfo() {
 // Los ocultos no salen, salvo el valor ya elegido (para no perderlo al editarlo).
 function modelMenuGroups(prev) {
   const groups = [];
-  const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
+  const cargado = MS.catalog.filter(isLoadedModel);   // el local cargado va el primero, antes que favoritos y APIs
+  if (cargado.length) groups.push(["Cargado ahora", cargado]);
+  const favs = MS.catalog.filter((m) => MS.favs.includes(m.value) && !cargado.includes(m));
   if (favs.length) groups.push(["Favoritos", favs]);
   const byGroup = new Map();
   for (const m of MS.catalog) {
-    if (MS.favs.includes(m.value)) continue;
+    if (MS.favs.includes(m.value) || cargado.includes(m)) continue;
     if (MS.hidden.includes(m.value) && m.value !== prev) continue;
     if (!byGroup.has(m.group)) byGroup.set(m.group, []);
     byGroup.get(m.group).push(m);
@@ -213,15 +224,27 @@ async function loadProviders() {
   renderModelSelect(prev, empty);
   renderTaskModelSelect();
 }
+// ¿Está este modelo local cargado (o cargándose) ahora mismo? Se mira el estado vivo de las ranuras.
+function isLoadedModel(m) {
+  if (!m || m.pid !== "local") return false;
+  const slots = (S.status?.llama?.slots || []).filter((x) => x.state === "ready" || x.state === "loading");
+  if (!S.status?.llama?.slots) return !!m.loaded;
+  if (m.path) return slots.some((x) => x.model === m.path.split(/[\\/]/).pop());
+  const lm = S.status.llama.model;   // entrada genérica «local::local»
+  return !!lm && slots.length > 0 && m.label === lm;
+}
+const loadedSignature = () => (S.status?.llama?.slots || [])
+  .filter((x) => x.state === "ready" || x.state === "loading").map((x) => `${x.model}:${x.state}`).sort().join("|");
 // Insignia de los modelos locales en el selector: cargado · si cabe · velocidad medida (lote 20).
 function localNote(m) {
   if (m.pid !== "local") return "";
   const bits = [];
-  if (m.loaded) bits.push("Cargado");
+  if (isLoadedModel(m)) bits.push(S.loadWatch?.value === m.value ? `Cargando${loadPct()}` : "Cargado");
   if (m.fit) bits.push(m.fit);
   if (m.tps) bits.push(`${Math.round(m.tps)} tok/s`);
   return bits.join(" · ");
 }
+const loadPct = () => { const p = S.status?.llama?.progress?.pct; return p ? ` ${p} %` : "…"; };
 const fmtGB = (b) => b ? `${(b / 1024 ** 3).toFixed(1).replace(".", ",")} GB` : "";
 function renderModelSelect(prev, empty = []) {
   const sel = $("#model-select");
@@ -232,7 +255,8 @@ function renderModelSelect(prev, empty = []) {
     for (const m of items) {
       // En «Favoritos» se añade siempre el proveedor; en el resto sólo si el nombre se repite.
       const label = group === "Favoritos" ? `${m.label.replace(/^(💻|☁) /, "")} · ${m.group}` : m.label;
-      g.append(h("option", { value: m.value, disabled: m.disabled || null }, label + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
+      g.append(h("option", { value: m.value, disabled: m.disabled || null },
+        label + (isLoadedModel(m) ? " · cargado" : "") + (MS.hidden.includes(m.value) ? " (oculto)" : "")));
     }
     sel.append(g);
   }
@@ -275,7 +299,8 @@ function updateModelBtn() {
   const b = $("#model-btn"); if (!b) return;
   const auto = $("#auto-toggle").checked;
   const m = MS.catalog.find((x) => x.value === $("#model-select").value);
-  b.querySelector(".mb-name").textContent = auto ? "Auto (local ↔ API)" : shortModel(m);
+  const loading = !auto && S.loadWatch && S.loadWatch.value === m?.value ? ` · cargando${loadPct()}` : "";
+  b.querySelector(".mb-name").textContent = auto ? "Auto (local ↔ API)" : shortModel(m) + loading;
   b.title = auto ? "En modo Auto el modelo se elige solo; desactívalo en el menú «+» para elegir" : (m ? `${m.label} · ${m.group} — Ctrl+Mayús+M` : "Elegir modelo");
   b.disabled = auto;
 }
@@ -283,6 +308,7 @@ function pickModel(value) {
   const item = MS.catalog.find((x) => x.value === value);
   if (item?.disabled) { toast(item.note || "Ese modelo no está disponible", 5000); return; }
   const retry = !!S.retryAfterModel;
+  const prevValue = $("#model-select").value;
   S.retryAfterModel = false;
   setTimeout(() => refreshUsage(), 0);
   const sel = $("#model-select");
@@ -291,19 +317,38 @@ function pickModel(value) {
   const rec = [value, ...store.get("recent_models", []).filter((x) => x !== value)].slice(0, 5);
   store.set("recent_models", rec);
   updateModelBtn(); closeModelPicker();
-  // Precarga (lote 20): en una conversación vacía, empezar a cargar el modelo nada más elegirlo,
-  // sin esperar al primer mensaje. Si ya está cargándose o cargado, no se toca nada.
-  if (item?.pid === "local" && item.path && !S.streaming) {
-    const st = S.status?.llama;
-    const busy = st?.state === "loading" ||
-      (st?.slots || []).some((x) => x.model === item.path.split(/[\\/]/).pop() && x.state !== "stopped");
-    if ((!S.convId || !S.conv?.messages?.length) && !busy) {
-      api("/api/llama/load", { method: "POST", body: { path: item.path } })
-        .then(() => { refreshStatus(); toast(`Cargando ${shortModel(item)}… puedes escribir ya el mensaje`); })
-        .catch((e) => toast(e.message || "No se pudo empezar a cargar el modelo"));
-    }
-  }
+  // Elegir un modelo local no cargado = cargarlo ya (lote 22): se libera el que hubiera cargado (uno solo a la vez).
+  // Elegir uno de API no toca el local. Si se está respondiendo con el local, la carga espera al siguiente envío.
+  if (item?.pid !== "local") S.loadWatch = null;
+  else if (item.path && !S.streaming && !isLoadedModel(item)) loadLocalFromPicker(item, prevValue);
+  else if (isLoadedModel(item) && S.loadWatch && S.loadWatch.value !== value) S.loadWatch = null;
   if (retry && !S.streaming) setTimeout(() => send("", [], true), 0);   // desde la tarjeta de error: reintentar con el nuevo
+}
+async function loadLocalFromPicker(item, prevValue) {
+  const file = item.path.split(/[\\/]/).pop(), name = shortModel(item);
+  const watch = S.loadWatch = { value: item.value, file };
+  const fail = (msg) => {
+    if (S.loadWatch !== watch) return;
+    S.loadWatch = null;
+    toast(`No se pudo cargar ${name}: ${String(msg || "error desconocido").slice(0, 300)}`, 9000);
+    const prev = MS.catalog.find((m) => m.value === prevValue);
+    // Vuelve al modelo anterior si sigue disponible (uno de API, o un local que siga cargado).
+    if (prev && !prev.disabled && (prev.pid !== "local" || isLoadedModel(prev))) {
+      const sel = $("#model-select"); sel.value = prevValue; sel.dispatchEvent(new Event("change"));
+    }
+    renderModelSelect(); updateModelBtn();
+  };
+  try { await api("/api/llama/load", { method: "POST", body: { path: item.path, exclusive: true } }); }
+  catch (e) { fail(e.message); return; }
+  toast(`Cargando ${name}… puedes escribir ya el mensaje`);
+  while (S.loadWatch === watch) {
+    await refreshStatus();
+    if (S.loadWatch !== watch) return;
+    const slot = (S.status?.llama?.slots || []).find((x) => x.model === file);
+    if (slot?.state === "ready") { S.loadWatch = null; toast(`${name}: listo`); updateModelBtn(); renderModelSelect(); return; }
+    if (!slot || slot.state === "error" || slot.state === "stopped") { fail(slot?.error || S.status?.llama?.error); return; }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 }
 function closeModelPicker() { const c = $("#mp-card"); if (c) c.remove(); $("#model-picker")?.remove(); document.removeEventListener("pointerup", pickerOutside, true); S.retryAfterModel = false; }
 function pickerOutside(e) { if (!e.target.closest("#model-picker") && !e.target.closest("#model-btn")) closeModelPicker(); }
@@ -344,10 +389,11 @@ function openModelPicker() {
     const section = (title, items) => { if (items.length) list.append(h("div", { class: "mp-sec" }, title), ...items.map(row)); };
     if (q) section("Resultados", MS.catalog.filter(match).slice(0, 80));
     else {
-      const favs = MS.catalog.filter((m) => MS.favs.includes(m.value));
-      const rec = store.get("recent_models", []).map((v) => MS.catalog.find((m) => m.value === v)).filter((m) => m && !MS.favs.includes(m.value));
-      section("Favoritos", favs); section("Recientes", rec);
-      const seen = new Set([...favs, ...rec].map((m) => m.value));
+      const cargado = MS.catalog.filter(isLoadedModel);
+      const favs = MS.catalog.filter((m) => MS.favs.includes(m.value) && !cargado.includes(m));
+      const rec = store.get("recent_models", []).map((v) => MS.catalog.find((m) => m.value === v)).filter((m) => m && !MS.favs.includes(m.value) && !cargado.includes(m));
+      section("Cargado ahora", cargado); section("Favoritos", favs); section("Recientes", rec);
+      const seen = new Set([...cargado, ...favs, ...rec].map((m) => m.value));
       const groups = new Map();
       for (const m of MS.catalog) {
         if (seen.has(m.value) || MS.hidden.includes(m.value)) continue;
@@ -394,6 +440,7 @@ document.addEventListener("keydown", (e) => {
 
 function updateFavButton() {
   updateModelBtn();
+  if (typeof syncThinkBtn === "function") syncThinkBtn();   // el botón «Pensar» depende del modelo (sólo local)
   const v = $("#model-select").value, on = MS.favs.includes(v);
   const b = $("#fav-btn");
   b.replaceChildren(ico("star")); b.classList.toggle("on", on);

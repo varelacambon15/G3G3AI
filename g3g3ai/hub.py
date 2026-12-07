@@ -12,10 +12,11 @@ from pathlib import Path
 
 import httpx
 
+from . import hardware
 from .config import DATA_DIR
 
 HF = "https://huggingface.co"
-SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+SPLIT_RE = hardware.SPLIT_RE   # una sola definición de «parte N de M»
 log = logging.getLogger("g3g3ai.hub")
 DOWNLOAD_DIR = DATA_DIR / "downloads"
 RETRY_DELAYS = (5, 15, 45)
@@ -191,6 +192,25 @@ def _size_bucket(params) -> str:
     return "xs" if p <= 2 else ""
 
 
+def _moe_ratio(r: dict) -> float | None:
+    """Fracción de pesos activos de un resultado del buscador (MoE), o None."""
+    try:
+        if r.get("moe") and r.get("params") and r.get("active") and float(r["active"]) < float(r["params"]):
+            return float(r["active"]) / float(r["params"])
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def with_fit(r: dict, budget_gb: float | None) -> dict:
+    """Añade al resultado la etiqueta «cabe» (misma regla que la lista local y el recomendador)."""
+    gb = r.get("file_gb") or r.get("est_gb")
+    if gb and budget_gb:
+        fit = hardware.fits_budget_gb(float(gb), float(budget_gb), _moe_ratio(r))
+        r["fit"] = {"code": fit["code"], "label": fit["label"]}
+    return r
+
+
 def matches_filters(r: dict, filters: dict, budget_gb: float | None = None) -> bool:
     """¿Pasa este resultado los filtros que la API de Hugging Face no puede aplicar?
 
@@ -214,7 +234,8 @@ def matches_filters(r: dict, filters: dict, budget_gb: float | None = None) -> b
             return False
     except (TypeError, ValueError):
         return False
-    if f.get("fits") and (gb is None or not budget_gb or float(gb) > float(budget_gb)):
+    if f.get("fits") and (gb is None or not budget_gb or not hardware.fits_budget_gb(
+            float(gb), float(budget_gb), _moe_ratio(r))["fits"]):
         return False
     caps = f.get("capabilities") or f.get("caps") or []
     if isinstance(caps, str):
@@ -384,7 +405,7 @@ class Hub:
                 if models_only:
                     r["file_gb"] = round(min(g["size"] for g in models_only) / 1024 ** 3, 2)
                     r["quants"] = sorted({g.get("quant") for g in models_only if g.get("quant")})
-        results = [r for r in out if matches_filters(r, f, budget)]
+        results = [with_fit(r, budget) for r in out if matches_filters(r, f, budget)]
         quant = str(f.get("quant") or "")
         if quant:
             wanted = {"Q4_K_M": lambda q: q == "Q4_K_M", "Q5Q6": lambda q: q.startswith(("Q5", "Q6")),
@@ -423,21 +444,41 @@ class Hub:
             g = groups.setdefault(key, {"name": key, "files": [], "size": 0, "quant": quant_of(key)})
             g["files"].append(path)
             g["size"] += size
+            g.setdefault("file_sizes", {})[path] = size
+            if m:
+                g["split_total"] = int(m.group(3))
         out = sorted(groups.values(), key=lambda g: g["size"])
         for g in out:
             g["files"].sort()
+            total = g.get("split_total") or 0
+            have = {int(SPLIT_RE.match(f).group(2)) for f in g["files"] if SPLIT_RE.match(f)}
+            # Modelo dividido al que el repositorio le deja una parte fuera (p. ej. ISTA-DASLab: la 2.ª es la tabla ngram/)
+            g["missing_parts"] = [i for i in range(1, total + 1) if i not in have] if total else []
             g["mmproj"] = "mmproj" in g["name"].lower()
             g["quality"], g["level"] = quant_info(g["quant"]) if not g["mmproj"] else ("Proyector de visión", 0)
         return out
 
-    async def files(self, repo: str) -> list[dict]:
-        """Cuantizaciones del repositorio (con caché remota de una hora; «descargado» se recalcula)."""
+    async def files(self, repo: str, budget_gb: float | None = None) -> list[dict]:
+        """Cuantizaciones del repositorio (con caché remota de una hora; «descargado» se recalcula).
+        Con `budget_gb` cada una trae `fit` (misma regla que la lista local, con la tabla n-gram contada reducida)."""
         remote = await self._files_cached(repo)
+        info = analyze(repo)
         dest = self.models_dir / repo.replace("/", "__")
         out = []
         for g in remote:
             g = {**g, "files": list(g["files"])}
-            g["downloaded"] = all((dest / Path(f).name).exists() for f in g["files"])
+            if budget_gb and not g.get("mmproj"):
+                sizes = g.get("file_sizes") or {}
+                eff = hardware.effective_remote_gb([{"path": f, "size": sizes.get(f, g["size"] / max(1, len(g["files"])))}
+                                                    for f in g["files"]])
+                g["size_effective_gb"] = round(eff, 2)
+                fit = hardware.fits_budget_gb(eff, float(budget_gb), _moe_ratio(info))
+                g["fit"] = {"code": fit["code"], "label": fit["label"]}
+            g["downloaded"] = all((dest / Path(f).name).exists() for f in g["files"]) and not g.get("missing_parts")
+            if g.get("missing_parts") and all((dest / Path(f).name).exists() for f in g["files"]):
+                first = dest / Path(g["files"][0]).name
+                g["incomplete"] = (hardware.missing_parts_message(first) or "")
+                g["incomplete_hint"] = hardware.ista_ngram_hint(repo, first)
             g["partial"] = (not g["downloaded"] and
                             any((dest / (Path(f).name + ".part")).exists() for f in g["files"]))
             out.append(g)
@@ -685,21 +726,35 @@ class Hub:
         if self._local_cache and self._local_cache[0] == sig and now - self._local_cache[1] < 5:
             return [dict(m) for m in self._local_cache[2]]
         out = []
+        seen_split: set[tuple[str, str]] = set()
         for p in sorted(self.models_dir.rglob("*.gguf")):
             m = SPLIT_RE.match(p.name)
-            if m and m.group(2) != "00001":
-                continue  # sólo mostramos la primera parte de modelos divididos
+            first = p
+            if m:
+                key = (str(p.parent), m.group(1) + m.group(3))
+                if key in seen_split:
+                    continue    # una sola ficha por modelo dividido (con la 1.ª parte como ruta, esté o no en disco)
+                seen_split.add(key)
+                first = p.with_name(f"{m.group(1)}-00001-of-{m.group(3)}.gguf")
             size = p.stat().st_size
+            incomplete = None
             if m:
                 size = sum(x.stat().st_size for x in p.parent.glob(f"{m.group(1)}-*-of-{m.group(3)}.gguf"))
+                incomplete = hardware.missing_parts_message(first)
+                if incomplete and any(p.parent.glob(f"{m.group(1)}-*-of-{m.group(3)}.gguf.part")):
+                    incomplete = None   # la parte que falta se está bajando: se verá como descarga a medias
             rel = p.relative_to(self.models_dir)
+            repo = rel.parts[0].replace("__", "/") if len(rel.parts) > 1 else ""
             is_mmproj = "mmproj" in p.name.lower()
+            if incomplete:
+                incomplete += hardware.ista_ngram_hint(repo, first)
+            eff = hardware.effective_model_bytes(first, size) if (m and not incomplete) else size
             out.append({
-                "name": p.name, "path": str(p), "size": size,
-                "repo": rel.parts[0].replace("__", "/") if len(rel.parts) > 1 else "",
+                "name": first.name, "path": str(first), "size": size, "size_effective": eff,
+                "repo": repo,
                 "quant": quant_of(p.name), "mmproj": is_mmproj,
                 "vision": not is_mmproj and any(p.parent.glob("*mmproj*.gguf")),
-                "partial": False,
+                "partial": False, "incomplete": incomplete,
             })
         for part in sorted(self.models_dir.rglob("*.gguf.part")):
             target = part.with_name(part.name[:-5])
@@ -710,7 +765,7 @@ class Hub:
                 "name": target.name, "path": str(target), "size": part.stat().st_size,
                 "repo": rel.parts[0].replace("__", "/") if len(rel.parts) > 1 else "",
                 "quant": quant_of(target.name), "mmproj": "mmproj" in target.name.lower(),
-                "vision": False, "partial": True,
+                "vision": False, "partial": True, "incomplete": None, "size_effective": part.stat().st_size,
             })
         self._local_cache = (sig, now, [dict(m) for m in out])
         return out

@@ -34,7 +34,7 @@ from .files import FileAccessError, Files, ReadOnlyFiles
 from .hub import Hub
 from .logsetup import install_asyncio_exception_handler, setup_logging
 from .memory import Memory, MemoryRejected
-from .llama import LlamaManager, LlamaSlots, clear_binary_cache, default_threads, draft_flags, find_llama_server
+from .llama import LlamaManager, LlamaSlots, ModelIncompleteError, clear_binary_cache, default_threads, draft_flags, find_llama_server
 from . import router, sandbox
 from . import backup, catalog, costs, mcp_server, profiles, subagent, team
 from . import diag_export
@@ -48,8 +48,8 @@ from .undo import UndoJournal, prune_undo
 from .engine import EngineInstaller
 from . import documents as D
 from . import devtools, extras, hardware, images, ollama, pcapps, project_index, projects, prompts, web
-from . import activity as activity_mod, citations, personas, titling
-from .context import HistoryBuilder
+from . import activity as activity_mod, citations, personas, thinking, titling
+from .context import HistoryBuilder, wire_hash
 from .sync import INTERVAL as SYNC_INTERVAL, Sync, SyncError, new_key as new_sync_key
 from . import providers as providers_mod
 from .providers import ProviderError, chat_stream, complete, complete_messages, list_models
@@ -417,7 +417,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             pass
         last = cfg["last_model"]
         if cfg["autoload_last_model"] and last and Path(last).is_file():
-            await llama.load(last)
+            try:
+                await llama.load(last)
+            except ModelIncompleteError:
+                pass   # modelo dividido sin todas sus partes: arranca sin él (la lista de modelos lo explica)
         sync.start()
         cloud.start()
         # Instancia única por carpeta de datos: dos procesos con el mismo DATA_DIR duplicarían tareas.
@@ -1068,7 +1071,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             "config_warning": cfg.warning or None,
             "extras": extras.summary(),
             "ocr": ocr_ok(),
-            "llama": llama.status(),
+            "llama": llama_status_view(),
             "last_model": {"path": last_model, "size": last_size} if last_model else None,
             "memory": meminfo(),
             "cpu_count": os.cpu_count(),
@@ -2488,6 +2491,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             shown = (llama.status()["model"] or "") if provider == LOCAL_PROVIDER else model
             ctx.profile = profile_for(provider, shown, provider == LOCAL_PROVIDER, cfg["agent_profile"] or "auto")
             ctx.compact_specs = provider == LOCAL_PROVIDER
+            ctx.fixed_tools = ctx.compact_specs     # local: conjunto fijo de herramientas (igual que en el chat)
+            ctx.plan_in_system = not ctx.compact_specs
         system = compose_system(conv, provider, ctx=ctx, model=model)
         return builder.usage(conv, provider, int(cfg["max_tokens"] or 2048), system, ctx=ctx)
 
@@ -2706,8 +2711,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     async def ensure_local_loaded(path: str | None):
         """Carga el modelo local (si hace falta) informando del avance; devuelve un error o None."""
         slot = llama.slot_of(path) if path else None
-        if path and not (slot and slot.ready):
-            await llama.load(path)
+        if path and not (slot and (slot.ready or slot.state == "loading")):   # ya cargándose: sólo se espera
+            try:
+                await llama.load(path)
+            except ModelIncompleteError as e:   # el modelo cargado no se toca
+                yield {"type": "error", "message": str(e)}
+                return
         name = Path(llama.model_path or path or "").name.removesuffix(".gguf") or "el modelo local"
         t0 = time.time()
         while llama.state == "loading":
@@ -2719,12 +2728,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     async def prewarm_send(p: dict, model: str, msgs: list[dict], run_opts: dict, ctx) -> None:
         """Manda a llama-server el prompt ya armado con max_tokens=1 y cache_prompt (sin herramientas ni streaming): sólo
         sirve para que lo procese y lo deje en su caché. El cuerpo replica el de providers._openai_chat para el modelo local."""
-        msgs = list(msgs)
-        try:   # el mismo recorte que hace el turno real antes de enviar (si no, el prefijo podría diferir)
-            providers_mod._trim_openai(msgs, providers_mod._budget(run_opts), keep_steps=providers_mod.LOCAL_KEEP_STEPS,
-                                       target=providers_mod.LOCAL_TRIM_TO)
-        except AttributeError:
-            pass
+        msgs = list(msgs)   # el turno real tampoco recorta nada de lo ya enviado: el prefijo es el mismo
         payload = {"model": model, "messages": msgs, "stream": False, "max_tokens": 1, "cache_prompt": True,
                    "temperature": run_opts.get("temperature")}
         if not run_opts.get("thinking"):
@@ -2817,6 +2821,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             direct_image = m_img.group(2).strip()
         use_web = bool(body.get("use_web"))   # clientes antiguos, MCP o tareas: fuerza la búsqueda web
         perm_mode = body.get("mode") if body.get("mode") in ("normal", "plan", "edits") else "normal"
+        # «Pensar» por mensaje: el cuerpo (`think`, botón del compositor) o una frase expresa del texto
+        # («piénsalo bien», «razona paso a paso»…) sobrescriben el ajuste general SÓLO en este turno;
+        # el ajuste `local_thinking` no se toca. None = seguir el ajuste general.
+        think_opt: bool | None = None if "think" not in body else bool(body["think"])
+        if think_opt is None and thinking.wants(text):
+            think_opt = True
 
         # Perfil de uso: `@nombre` al principio del mensaje o el selector del cuadro de texto. Si no se indica,
         # se usa el que recuerda la conversación.
@@ -2828,7 +2838,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         requested = body.get("profile") or (mention_profile or {}).get("id")
         explicit_profile = personas.find(profiles_list, requested) if requested else None
 
-        conv = db.get_conversation(cid) if cid else None
+        conv = db.get_conversation(cid, wire=True) if cid else None
         turn_profile = explicit_profile or personas.effective(profiles_list, conv)
         pcfg = personas.settings(turn_profile)
         profile_web = pcfg.get("web") if pcfg else None
@@ -2938,12 +2948,13 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 db.update_conversation(cid, system=body.get("system"))
             if "workdir" in body:
                 db.update_conversation(cid, workdir=(body.get("workdir") or None))
-            conv = db.get_conversation(cid)
-            # Las herramientas opcionales que activó la pre-lectura del adjunto (chat nuevo: aún no había id) se
-            # heredan, para que el turno real ofrezca las MISMAS herramientas y el prefijo en caché siga valiendo.
+            conv = db.get_conversation(cid, wire=True)
+            # El sistema que armó la pre-lectura del adjunto (chat nuevo: aún no había id) se hereda, para que el turno
+            # real envíe EXACTAMENTE el mismo principio de prompt y el prefijo en caché siga valiendo. (Las herramientas
+            # del modelo local ya no dependen del mensaje, así que no hay grupos que heredar.)
             pre_state = session_state.pop("prewarm:" + str(body.get("prewarm_key")), None) if body.get("prewarm_key") else None
-            if pre_state and pre_state.get("sticky_tools"):
-                state_for(cid, conv).setdefault("sticky_tools", set()).update(pre_state["sticky_tools"])
+            if pre_state and pre_state.get("frozen_system"):
+                state_for(cid, conv).setdefault("frozen_system", pre_state["frozen_system"])
         if cid and cid not in session_allow and not prewarm:
             # «Permitir siempre aquí» persistido en la conversación: se recupera tras un reinicio (B2)
             session_allow[cid] = set(db.conv_allow(cid))
@@ -3011,14 +3022,14 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             tc.cloud = chosen_pid != LOCAL_PROVIDER
             tc.vision = builder.supports_vision(chosen_pid)   # la captura del navegador se le enseña si ve imágenes
             tc.compact_specs = chosen_pid == LOCAL_PROVIDER
+            # Modelo local: las herramientas y el sistema van al principio del prompt y su caché de prefijo no puede
+            # rebobinar (memoria híbrida/recurrente): el conjunto de herramientas es FIJO (no depende del texto del
+            # mensaje) y el plan de la tarea no va en el sistema (cambia a cada paso).
+            tc.fixed_tools = tc.compact_specs
+            tc.plan_in_system = not tc.compact_specs
             recent = [m["content"] or "" for m in (conv.get("messages") or []) if m["role"] == "user"][-3:]
-            # Qué herramientas opcionales se ofrecen depende de este texto (TOOL_GROUPS._relevant) y las herramientas van
-            # al principio del prompt: si cambiaran entre la pre-lectura del adjunto y el envío, la caché del modelo
-            # local no valdría. Por eso los nombres de los adjuntos cuentan también aquí: la pre-lectura activa los
-            # grupos que esos nombres piden (se quedan fijos en la conversación) y el envío los reutiliza. Límite
-            # conocido: si lo que se escribe después activa un grupo NUEVO («correo», «excel»…), ese turno se relee entero.
             names = " ".join(a.get("name", "") for a in attach_meta)
-            tc.focus = " ".join(recent + [names, text or ""])[-4000:]
+            tc.focus = " ".join(recent + [names, text or ""])[-4000:]   # sólo lo usa _relevant (ya no en local)
             tc.unattended = unattended
             tc.task_level = body.get("task_level") if unattended else None
             tc.task_create_only = bool(scope.get("create_only")) if (unattended and isinstance(scope, dict)) else False
@@ -3217,6 +3228,20 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             """(ctx, prompt de sistema) de este turno. Lo usan el turno real y la pre-lectura de adjuntos: si el prompt
             y las herramientas no fueran idénticos en los dos, la caché de prefijo del modelo local no serviría."""
             ctx = make_ctx(cpid, cmodel)
+            frozen_key = None
+            if cpid == LOCAL_PROVIDER and cid:
+                # Sistema estable por conversación (modelo local): se arma la primera vez y se reutiliza idéntico en los
+                # turnos siguientes y en la pre-lectura mientras no cambie algo que lo altera de verdad. Una memoria
+                # guardada a mitad de conversación, un archivo del proyecto editado, etc. se aplican en la siguiente.
+                frozen_key = json.dumps(
+                    [cpid, shown, ctx.profile if ctx else None, perm_mode, conv.get("workdir"), conv.get("system"),
+                     pcfg.get("instructions") or "", conv.get("project_id"), memory_for(cpid),
+                     list(ctx.names()) if ctx else [], bool(ctx and ctx.agent), bool(ctx and ctx.web),
+                     bool(ctx and ctx.full_control), int((llama.params or {}).get("ctx") or cfg["llama_ctx"] or 0),
+                     local_setting("system_prompt") or "", time.strftime("%Y-%m-%d")], ensure_ascii=False, default=str)
+                fz = state_for(cid, conv).get("frozen_system")
+                if fz and fz.get("key") == frozen_key:
+                    return ctx, fz["text"]
             mem_text = memory.prompt() if memory_for(cpid) else ""
             proj_text = ""
             if project:
@@ -3232,12 +3257,14 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                + "\n".join(f"- {s['name']}: {s['description']}" for s in sk[:60]))
             system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text, model=shown,
                                     persona_text=pcfg.get("instructions") or "")
+            if frozen_key is not None:
+                state_for(cid, conv)["frozen_system"] = {"key": frozen_key, "text": system}
             return ctx, system
 
         def local_run_opts(ctx) -> dict:
             """Opciones de la petición al modelo local (las mismas en el turno real y en la pre-lectura)."""
             run_opts = {**opts, "n_ctx": int((llama.params or {}).get("ctx") or 8192),
-                        "thinking": bool(cfg["local_thinking"])}
+                        "thinking": bool(cfg["local_thinking"]) if think_opt is None else think_opt}
             model_temp = local_setting("temperature") if "temperature" not in body else None
             if model_temp is not None:
                 run_opts["temperature"] = float(model_temp)
@@ -3310,6 +3337,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             card_props: list[dict] = []   # tarjetas con botones (propose_options y manage_models)
             todos: list = []
             finish = None
+            wire_msgs: list | None = None   # mensajes exactos que añadió el turno local (para reenviarlos idénticos después)
+            thinking_used = False                  # si la respuesta final vino de un modelo local que «pensó»
             forced_stop = False
             used_in = used_out = 0
             members_in = members_out = 0            # tokens de miembros y ayudantes (se suman al final)
@@ -3404,6 +3433,13 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     ctx, system = await turn_system(cpid, cmodel, shown)
                     turn_ctx = ctx
                     try:
+                        wire_msgs = None
+                        if cpid == LOCAL_PROVIDER and turn_mid is not None:
+                            # Una búsqueda previa guardada en este mismo mensaje (reintento o ruta alternativa) se rehace:
+                            # si no, build() la incluiría y se añadiría una segunda.
+                            pm = partial_meta()
+                            if pm.pop("presearch_note", None) is not None:
+                                db.update_message_meta(turn_mid, pm)
                         history = []
                         async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048,
                                           tools_tokens=builder.tools_tokens(cpid, ctx)):
@@ -3458,10 +3494,20 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                     last["content"] += note
                                 else:
                                     last["content"] = list(last["content"]) + [{"type": "text", "text": note}]
+                                if turn_mid is not None:
+                                    # Se guarda con el mensaje: en los turnos siguientes se reenvía idéntica (si no, ese
+                                    # mensaje cambiaría y el servidor local releería todo desde ahí).
+                                    pm = partial_meta()
+                                    pm["presearch_note"] = note
+                                    try:
+                                        db.update_message_meta(turn_mid, pm)
+                                    except Exception:  # noqa: BLE001
+                                        log.debug("No se pudo guardar la búsqueda previa", exc_info=True)
                         msgs = ([{"role": "system", "content": system}] if system else []) + history
                         run_opts = opts
                         if cpid == LOCAL_PROVIDER:  # ajustes propios de los modelos locales
                             run_opts = local_run_opts(ctx)
+                        thinking_used = bool(run_opts.get("thinking")) if cpid == LOCAL_PROVIDER else False
                         async for ev in with_keepalive(chat_stream(p, cmodel, msgs, run_opts, ctx)):
                             if ev is None:  # latido: evita que proxies/túneles cierren una conexión en silencio
                                 yield ": ping\n\n"
@@ -3476,6 +3522,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                     cost_reported = True
                                 if ev.get("billing"):
                                     billed["billing"] = ev["billing"]
+                                continue
+                            if ev["type"] == "wire":   # no es para la interfaz: se guarda con el mensaje
+                                wire_msgs = ev.get("messages")
                                 continue
                             if ev["type"] == "member_usage":
                                 # Lo que gastan los miembros y ayudantes también cuenta en el turno (y se ve en su tarjeta)
@@ -3593,6 +3642,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     meta = {"provider": route["provider"] if route else pid,
                             "model": route["model"] if route else model,
                             "route": route.get("reason") if route else None,
+                            "thinking": True if thinking_used else None,
                             "stats": stats, "tools": trace or None, "images": made or None,
                             "sources": srcs or None,
                             "files": [f for f in dict.fromkeys(out_files) if Path(f).is_file()] or None,
@@ -3606,6 +3656,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                       if (used_in or used_out or members_in or members_out) else None)}
                     # el modelo a veces imita el registro automático del historial: no se guarda como texto suyo
                     content = re.sub(r"\s*<registro_de_herramientas>.*?(?:</registro_de_herramientas>|$)", "", content, flags=re.S).rstrip()
+                    if wire_msgs and (route or {}).get("provider", pid) == LOCAL_PROVIDER and finish in (None, "stop"):
+                        meta["wire"] = wire_msgs
+                        meta["wire_hash"] = wire_hash(content)
                     stats["message_id"] = db.add_message(cid, "assistant", content, reasoning or None, meta)
                     first_answer = not any(m["role"] == "assistant" for m in (conv.get("messages") or []))
                     if first_answer and content.strip():
@@ -4285,6 +4338,19 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         return res
 
     # --- Modelos locales / llama.cpp ---------------------------------------------------
+    def llama_status_view() -> dict:
+        """Estado del motor + aviso de poca memoria (sin bloquear nada) cuando, con el modelo cargado, quedan
+        menos de 4 GB de RAM disponible: lo pinta Configuración → Modelos con sugerencias concretas."""
+        st = llama.status()
+        if st.get("state") == "ready":
+            try:
+                warn = hardware.low_memory_warning(hardware._ram_available(), st.get("params"))
+            except Exception:  # noqa: BLE001  sin dato de memoria, no hay aviso
+                warn = None
+            if warn:
+                st = {**st, "memory_warning": warn}
+        return st
+
     @app.get("/api/models/local")
     async def local_models():
         """Lista de GGUF descargados con datos para el selector: nombre legible, si cabe en memoria
@@ -4307,23 +4373,24 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             item["settings"] = dict((cfg["local_model_settings"] or {}).get(m["name"]) or {}) \
                 if isinstance(cfg["local_model_settings"], dict) else {}
             item["family"] = _model_family(m["name"])
-            if m["mmproj"] or m.get("partial"):
-                item["fit"] = ""            # proyectores y descargas a medias: sin insignia
+            if m["mmproj"] or m.get("partial") or m.get("incomplete"):
+                item["fit"] = ""            # proyectores, descargas a medias y modelos divididos incompletos: sin insignia
+                item["fit_code"] = "incomplete" if m.get("incomplete") else ""
             else:
                 try:
                     if hw is None:
                         hw_cache["hw"] = hw = await asyncio.to_thread(hardware.detect)
                     own = str(Path(m["path"]).resolve())
-                    loaded_size = sum(Path(p).stat().st_size for p in {s.model_path for s in llama.slots if s.model_path}
+                    loaded_size = sum(hardware.effective_model_bytes(p) for p in {s.model_path for s in llama.slots if s.model_path}
                                       if Path(p).is_file() and str(Path(p).resolve()) != own)
                     free = (hw.get("ram_free") or 0) - loaded_size
-                    info = hardware.auto_ctx_info(m["size"], 0, 0, ram_free_bytes=max(0, free),
-                                                  ram_total_bytes=hw.get("ram") or 0)
-                    gb = float(info.get("free_gb") or 0)
-                    item["fit"] = "No cabe" if gb <= 0 else ("Justo" if gb <= 0.3 else "Cabe")
-                    item["fit_detail"] = info.get("reason") or ""
+                    # Regla única (hardware.model_fit): tamaño efectivo (la tabla n-gram pesa poco) y etiqueta MoE.
+                    fit = hardware.model_fit(m.get("size_effective") or m["size"], max(0, free), hw.get("ram") or 0,
+                                             moe_ratio=hardware.local_moe_ratio(m["path"]))
+                    item["fit"], item["fit_code"], item["fit_detail"] = fit["label"], fit["code"], fit["detail"]
                 except Exception:  # noqa: BLE001  sin datos de memoria, la lista no se rompe
                     item["fit"] = ""
+            item["fits"] = item.get("fit_code") in ("fits", "tight", "slow_moe")
             out.append(item)
         return out
 
@@ -4334,6 +4401,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         name = str(name or "").strip()
         for m in hub.local_models():
             if m["name"] == name and not m["mmproj"] and not m.get("partial"):
+                if m.get("incomplete"):
+                    raise HTTPException(409, f"{m['name']}: {m['incomplete']}")
                 return m
         raise HTTPException(404, "Ese modelo no está descargado.")
 
@@ -4443,10 +4512,13 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             await llama.load(m["path"])
             if not await _local_ready(240):
                 raise HTTPException(409, f"No se pudo cargar el modelo para medirlo: {llama.error or 'tardó demasiado'}")
-        bench = await llama.quick_bench(64)
+        # Escritura (64 tokens) y lectura de contexto (prefill con un prompt de ~2000 tokens, sin caché).
+        bench = await llama.quick_bench(64, prefill_tokens=2000)
         if not bench:
             raise HTTPException(409, "No se pudo medir: el modelo no responde.")
-        rec = {"tps": bench.get("tokens_per_second"), "prompt_tps": bench.get("prompt_per_second"),
+        rec = {"tps": bench.get("tokens_per_second"),
+               "prompt_tps": bench.get("prefill_per_second") or bench.get("prompt_per_second"),
+               "prefill_tps": bench.get("prefill_per_second"),
                "date": time.strftime("%Y-%m-%d %H:%M"), "engine": bench.get("engine") or "cpu"}
         tests = dict(cfg["local_speed_tests"] or {}) if isinstance(cfg["local_speed_tests"], dict) else {}
         tests[m["name"]] = rec
@@ -4529,7 +4601,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
 
     @app.get("/api/llama/status")
     async def llama_status():
-        return llama.status()
+        return llama_status_view()
 
     @app.get("/api/llama/logs")
     async def llama_logs():
@@ -4565,7 +4637,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 raise ValueError("«Argumentos extra» debe ser texto.")
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
-        return await llama.load(str(path), ctx, threads, gpu_layers, extra)
+        # «exclusive» (selector del chat y Configuración → Modelos): un modelo local a la vez, siempre.
+        try:
+            return await llama.load(str(path), ctx, threads, gpu_layers, extra, exclusive=bool(body.get("exclusive")))
+        except ModelIncompleteError as e:     # antes de liberar nada: el modelo cargado sigue como estaba
+            raise HTTPException(409, str(e)) from e
 
     @app.post("/api/llama/selftest")
     async def llama_selftest():
@@ -4712,9 +4788,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             raise HTTPException(502, f"No se pudo contactar con Hugging Face: {e}") from e
 
     @app.get("/api/hub/files")
-    async def hub_files(repo: str):
+    async def hub_files(repo: str, budget_gb: float | None = None):
         try:
-            return await hub.files(repo)
+            return await hub.files(repo, budget_gb)
         except httpx.HTTPError as e:
             raise HTTPException(502, f"Error de Hugging Face: {e}") from e
 

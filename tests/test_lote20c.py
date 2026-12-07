@@ -104,7 +104,7 @@ def test_speed_measured_and_saved(env, monkeypatch):
     llama = client.app.state.llama
     calls = []
 
-    async def fake_bench(n=32):
+    async def fake_bench(n=32, prefill_tokens=0):
         calls.append(n)
         return {"tokens_per_second": 21.5, "prompt_per_second": 80.0, "engine": "cpu", "tokens": n}
 

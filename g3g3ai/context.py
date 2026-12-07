@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import asyncio
-
+import hashlib
 import json
 from pathlib import Path
 from typing import AsyncIterator
@@ -95,9 +95,36 @@ def activity_note(meta: dict | None) -> str:
     return f"\n\n<registro_de_herramientas>\n{body}\n</registro_de_herramientas>"
 
 
+def wire_hash(content: str | None) -> str:
+    """Huella del texto del mensaje del asistente al guardar `meta.wire`: si el texto se edita después, el wire ya no vale."""
+    return hashlib.sha1((content or "").encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def valid_wire(m: dict) -> list[dict] | None:
+    """Mensajes exactos (assistant con tool_calls, tool, texto final) que se enviaron en ese turno local, si siguen valiendo."""
+    meta = m.get("meta") or {}
+    wire = meta.get("wire")
+    if not isinstance(wire, list) or not wire or meta.get("wire_hash") != wire_hash(m.get("content")):
+        return None
+    if not all(isinstance(w, dict) and w.get("role") in ("assistant", "tool", "user") for w in wire):
+        return None
+    return wire
+
+
+def _expand(history: list[dict], wires: dict[int, list[dict]], start: int = 0) -> list[dict]:
+    """Historial listo para enviar: donde un turno tiene `wire`, sus mensajes exactos sustituyen al texto + registro."""
+    out: list[dict] = []
+    for i, h in enumerate(history):
+        w = wires.get(start + i)
+        out.extend(dict(x) for x in w) if w else out.append(h)
+    return out
+
+
 def estimate_tokens(messages: list[dict]) -> int:
     total = 0
     for m in messages:
+        if m.get("tool_calls"):
+            total += len(json.dumps(m["tool_calls"], ensure_ascii=False)) / CHARS_PER_TOKEN
         c = m.get("content")
         if isinstance(c, list):
             for part in c:
@@ -161,6 +188,7 @@ class HistoryBuilder:
         se descuenta del presupuesto. Los llamadores de server.py aún no lo pasan (0 = comportamiento anterior).
         Genera eventos para la interfaz y termina con {"type": "_history", "messages": [...]}."""
         vision = self.supports_vision(pid)
+        local = pid == "local"
         msgs = conv["messages"]
         upto = conv.get("summary_upto") or 0
         # Imágenes que van «en vivo»: las de los mensajes más recientes
@@ -172,12 +200,14 @@ class HistoryBuilder:
                 live_ids.add(m["id"])
                 live_budget -= len(imgs)
 
-        history, notes = [], {}
+        history, notes, wires = [], {}, {}
         for m in msgs:
             if m["id"] <= upto or m["role"] not in ("user", "assistant"):
                 continue
             meta = m.get("meta") or {}
             text = meta.get("expanded") or m["content"]
+            if local and m["role"] == "user" and meta.get("presearch_note"):
+                text = (text or "") + meta["presearch_note"]   # la búsqueda previa que se envió con este mensaje, idéntica
             atts = [a for a in (meta.get("attachments") or []) if a.get("kind") in ("image", "pdf_scan")]
             if m["role"] != "user" or not atts:
                 history.append({"role": m["role"], "content": text})
@@ -185,6 +215,9 @@ class HistoryBuilder:
                     note = activity_note(meta)
                     if note:
                         notes[len(history) - 1] = note
+                    wire = valid_wire(m) if local else None
+                    if wire:   # modelo local: los mensajes exactos de ese turno (el prompt crece sólo por el final)
+                        wires[len(history) - 1] = wire
                 continue
             parts = [{"type": "text", "text": text or "(imagen adjunta)"}]
             descriptions = meta.setdefault("descriptions", {})
@@ -241,7 +274,10 @@ class HistoryBuilder:
             history[idx]["content"] = (history[idx]["content"] or "") + note
 
         # Resumen automático si no cabe
+        # Modelo local: si el turno guardó los mensajes exactos que se enviaron (meta.wire), se reenvían tal cual en vez de
+        # la nota compacta de arriba. Ese texto compacto sólo sirve para resumir.
         budget = self.budget(pid, max_tokens, tools_tokens)
+        full = _expand(history, wires)
         sys_msg = [{"role": "system", "content": system}] if system else []
         summary_msg = ([{"role": "user", "content": f"[Resumen de la conversación anterior]\n{conv['summary']}"},
                         {"role": "assistant", "content": "Entendido, continúo a partir de ese resumen."}]
@@ -250,11 +286,16 @@ class HistoryBuilder:
         # Al compactar se baja de golpe (al 45 % en local, al 60 % en las APIs): si se bajara sólo un poco,
         # habría que volver a resumir en cada turno y cada resumen reescribe el principio del prompt.
         target = 0.45 if pid == "local" else 0.6
-        if (force or estimate_tokens(sys_msg + summary_msg + history) > budget) and len(history) > keep_n:
-            yield {"type": "status", "text": "🗜 Resumiendo la parte antigua de la conversación…"}
-            kept = history[-keep_n:]
-            while len(kept) > 2 and estimate_tokens(sys_msg + kept) > budget * target:
+        if (force or estimate_tokens(sys_msg + summary_msg + full) > budget) and len(history) > keep_n:
+            if local and not force:   # inevitable: se reescribe el principio del prompt y el servidor lo relee una vez
+                yield {"type": "status", "text": "🗜 Reorganizando la conversación para que quepa (se relee una vez)…"}
+            else:
+                yield {"type": "status", "text": "🗜 Resumiendo la parte antigua de la conversación…"}
+            kept_start = len(history) - keep_n
+            kept = history[kept_start:]
+            while len(kept) > 2 and estimate_tokens(sys_msg + _expand(kept, wires, kept_start)) > budget * target:
                 kept = kept[2:]
+                kept_start += 2
             old = history[:len(history) - len(kept)]
             transcript = "\n\n".join(
                 f"{'USUARIO' if h['role'] == 'user' else 'ASISTENTE'}: "
@@ -277,9 +318,9 @@ class HistoryBuilder:
             conv["summary"], conv["summary_upto"] = summary, new_upto
             summary_msg = [{"role": "user", "content": f"[Resumen de la conversación anterior]\n{summary}"},
                            {"role": "assistant", "content": "Entendido, continúo a partir de ese resumen."}]
-            history = kept
+            full = _expand(kept, wires, kept_start)
             yield {"type": "compacted", "messages": len(old)}
-        yield {"type": "_history", "messages": summary_msg + history}
+        yield {"type": "_history", "messages": summary_msg + full}
 
     def usage(self, conv: dict, pid: str, max_tokens: int, system: str = "", ctx=None) -> dict:
         """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir +

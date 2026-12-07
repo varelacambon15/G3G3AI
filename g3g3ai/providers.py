@@ -209,10 +209,11 @@ TOOL_BUDGET_CHARS = 400_000    # ~100k tokens de resultados de herramientas ante
 TRIM_TO = 0.6                  # al recortar se baja hasta el 60 %: así se recorta pocas veces (la caché del proveedor se conserva)
 TRIM_HEAD = 800                # lo que se conserva del principio de un resultado recortado
 TRIMMED_MARK = "[… resto recortado para ahorrar contexto"
-# Modelos locales: el historial es de SOLO-AÑADIR (la caché de prefijo de llama-server reprocesa todo lo que
-# cambie hacia atrás). Sólo se compacta cuando ya no cabe, y de golpe: hasta el 45 % del presupuesto y dejando
-# intacto únicamente el paso actual. Si se recortara «un poco en cada paso», cada petición empezaría distinta a
-# la anterior y el servidor volvería a leer miles de tokens en cada paso (f_keep bajo en el log de llama-server).
+# Modelos locales: el historial es de SOLO-AÑADIR (la caché de prefijo de llama-server relee todo lo que
+# cambie hacia atrás, y con memoria híbrida/recurrente ni siquiera puede rebobinar). Por eso NO se recortan resultados
+# de pasos anteriores en cada paso: un resultado enorme se recorta una vez al crearlo (run_tool, result_limit) y
+# sólo el recorte de emergencia (_squeeze_openai, al 90 % del contexto o tras un error de contexto) toca lo ya enviado.
+# Estas constantes sólo las conserva _trim_openai para quien quiera compactar de golpe.
 LOCAL_KEEP_STEPS = 1
 LOCAL_TRIM_TO = 0.45
 
@@ -706,11 +707,46 @@ async def model_details(p: dict) -> dict[str, dict]:
 
 
 # --- OpenAI compatible (incluye llama-server local) -----------------------------------
+WIRE_MAX_CHARS = 400_000   # tope de lo que se guarda de los pasos de un turno (meta.wire); si se supera, no se guarda
+
+
+def wire_messages(msgs: list[dict], base: int, final: str | None) -> list[dict] | None:
+    """Mensajes que añadió un turno local, tal como se enviaron en su ÚLTIMA petición (assistant con tool_calls, tool con
+    su contenido…) más la respuesta final. Se guardan para reenviarlos idénticos en el turno siguiente: el servidor local
+    (memoria híbrida/recurrente) no puede rebobinar su caché y, si cambia algo anterior, relee todo. None si el turno no
+    usó herramientas, si lleva imágenes (pesan demasiado) o si supera WIRE_MAX_CHARS."""
+    added = msgs[base:]
+    if not final or not final.strip() or not any(m.get("role") == "tool" for m in added):
+        return None
+    out = added + [{"role": "assistant", "content": final}]
+    if any(isinstance(m.get("content"), list) for m in out):
+        return None
+    try:
+        raw = json.dumps(out, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    return json.loads(raw) if len(raw) <= WIRE_MAX_CHARS else None
+
+
 async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                        ctx: T.ToolContext | None) -> AsyncIterator[dict]:
+    """Envoltorio: ejecuta los pasos y, en local, al terminar emite {"type": "wire"} con lo que añadió el turno."""
+    local = p["base_url"].startswith(("http://127.0.0.1", "http://localhost"))
+    track: dict = {}
+    async for ev in _openai_chat_steps(p, model, messages, opts, ctx, track):
+        yield ev
+    if local and ctx is not None and track.get("msgs") is not None:
+        wire = wire_messages(track["msgs"], len(messages), track.get("final"))
+        if wire:
+            yield {"type": "wire", "messages": wire}
+
+
+async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: dict,
+                             ctx: T.ToolContext | None, track: dict) -> AsyncIterator[dict]:
     url = p["base_url"].rstrip("/") + "/chat/completions"
     headers = auth_headers(p)
     msgs = list(messages)
+    track["msgs"] = msgs   # el envoltorio lo lee al final para guardar lo que añadió el turno (meta.wire)
     local = p["base_url"].startswith(("http://127.0.0.1", "http://localhost"))
     max_tokens = max(int(opts.get("max_tokens") or 0), OPENAI_MIN_TOKENS)
     if local and opts.get("n_ctx"):  # nunca pedir más salida de la que cabe: lo demás es contexto para la conversación
@@ -731,9 +767,11 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
             # Un paso nuevo (tras herramientas o un aviso) empieza párrafo; una continuación por longitud, no.
             sep_pending, after_length = bool(tail) and not after_length, False
             squeezed = False   # el recorte de emergencia se intenta una sola vez por paso
+            track["final"] = None
             if local:
-                # Historial de sólo añadir: no se toca lo ya enviado salvo compactación, y ésta es de golpe.
-                _trim_openai(msgs, _budget(opts), keep_steps=LOCAL_KEEP_STEPS, target=LOCAL_TRIM_TO)
+                # Historial de SOLO AÑADIR: lo ya enviado no se toca en cada paso (el servidor local, con memoria
+                # híbrida/recurrente, releería todo). Los resultados enormes se recortan una vez al crearlos
+                # (run_tool, result_limit); sólo el recorte de emergencia de abajo puede tocar pasos anteriores.
                 n_ctx = int(opts.get("n_ctx") or 0)
                 if n_ctx and used_tools and _prompt_estimate(msgs, tools_spec) > n_ctx * LOCAL_SQUEEZE_AT                         and _squeeze_openai(msgs, n_ctx, tools_spec, max_tokens):
                     yield {"type": "status", "text": "🗜 Recortando resultados antiguos para que quepa…"}
@@ -782,7 +820,8 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                                 yield {"type": "stats", "tokens_per_second": t.get("predicted_per_second"),
                                        "prompt_tokens_per_second": t.get("prompt_per_second"),
                                        "tokens": t.get("predicted_n"), "prompt_tokens": t.get("prompt_n"),
-                                       "prompt_ms": t.get("prompt_ms"), "predicted_ms": t.get("predicted_ms")}
+                                       "prompt_ms": t.get("prompt_ms"), "predicted_ms": t.get("predicted_ms"),
+                                       "cache_n": t.get("cache_n")}
                             elif j.get("usage"):
                                 u = j["usage"]
                                 yield {"type": "stats", "tokens": u.get("completion_tokens"),
@@ -866,6 +905,7 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     content = cleaned
                     calls = {i: {"id": "", "name": n, "args": a} for i, (n, a) in enumerate(found)}
                     finish = "tool_calls"
+            track["final"] = content   # texto de este paso: si es el último, es la respuesta que se guarda en meta.wire
             if finish == "length" and not content.strip() and not calls and reasoning_seen:
                 # Un modelo que razona agotó el límite pensando, sin escribir nada: pedir «continúa» lo haría
                 # empezar a pensar otra vez. Se reintenta con más margen.

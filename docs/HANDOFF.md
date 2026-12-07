@@ -14,6 +14,125 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-07 — Botón Pensar por mensaje (GLM)
+
+Quién: GLM (worker, encargo de Claude). Rama `lote/22a4`, sobre los cambios sin commit de A2/A4. Sin commit.
+
+El razonamiento de los modelos locales era sólo global (`local_thinking`). Ahora se puede pedir por mensaje sin cambiar el ajuste:
+
+- **Botón «Pensar»** (`index.html`, `chat.js`, `style.css`): icono cerebro junto al cuadro de escribir (derecha, antes del modelo/dictado), sólo visible con modelo local. Conmutador de un solo uso: activa (o apaga) el razonamiento SÓLO para el próximo mensaje y vuelve al ajuste general al enviarlo. Estado inicial = ajuste general; tooltip «Pensar antes de responder (más lento, mejor en problemas difíciles)». Se manda como `think: true|false` en el cuerpo de /api/chat (y de /api/chat/prewarm, para que el prefijo en caché siga valiendo) sólo si difiere del ajuste general. En modo Auto no se ve (no se sabe la ruta de antemano).
+- **Detección en el texto** (`g3g3ai/thinking.py`, nuevo; usado por `server.py`): función pura `wants()`; activan «piénsalo bien», «piensa bien», «razónalo», «razona paso a paso», «tómate tu tiempo», «think step by step», «think carefully» (sin distinguir acentos/mayúsculas); NO activan «no lo pienses mucho», «piensa en un nombre», «sin pensar» (las negativas mandan).
+- **Servidor** (`server.py` `chat_turn`): `think` del cuerpo o la detección calculan `think_opt`, que sobrescribe `run_opts["thinking"]` en `local_run_opts` SÓLO en ese turno (turno real y pre-lectura). No toca el sistema ni las herramientas: el único cambio en la petición es `chat_template_kwargs` (congelado del sistema de A4 intacto). Los miembros de equipo, «Probar herramientas» y «Comparar» siguen usando el ajuste general.
+- **Meta y pie**: la respuesta guarda `meta["thinking"]=true` si pensó; el pie del mensaje muestra «pensó».
+- **Pruebas**: `tests/test_lote22_pensar.py` (detección; `think:true` llega con enable_thinking true vía FAKE_LLAMA_LOG, que ahora registra `chat_template_kwargs`; `think:false` apaga con el ajuste activo; sistema+tools+historial idénticos con y sin pensar; prewarm respeta think; pie/botón en la interfaz). Pasan también `test_lote22_a4_cache.py` y `test_lote22_a1_adjuntos.py`.
+- **Verificar**: `C:\Github\G3G3AI-ccr-0ee08766-rvyi3x\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_lote22_pensar.py tests/test_lote22_a4_cache.py tests/test_lote22_a1_adjuntos.py` → 33 passed.
+
+---
+
+## 2026-12-07 — Tanda A4: memoria de conversación (append-only para modelos locales)
+
+Quién: Claude (subagente). Rama `lote/22a4`. Sin commit (se apoya en los cambios sin commit de A2).
+
+Problema: con Qwen4-35B-A3B / Inkling 2 Mini (memoria híbrida/recurrente) llama-server no puede rebobinar su caché; si el
+prompt cambia en cualquier punto que no sea el final, relee TODO («Leyendo el contexto… 4 k de 36 k · ~19 min» en el
+2.º mensaje). Objetivo: con el proveedor local, cada petición (paso de herramientas o turno) empieza EXACTAMENTE por la
+anterior y sólo añade al final. Con APIs no cambia nada.
+
+- **Herramientas fijas** (`tools.py`, `server.py`): `ToolContext.fixed_tools` (local) salta `_relevant`/TOOL_GROUPS: el
+  conjunto sale de los ajustes y del perfil (SMALL_TOOLS sigue limitando el perfil «small»), no del texto del mensaje;
+  igual en todas las conversaciones. `sticky_tools` ya no se hereda en la pre-lectura; en su lugar se hereda el sistema
+  congelado (`frozen_system`). `_relevant`/`TOOL_GROUPS` siguen existiendo (los usan los tests y quien ponga
+  `compact_specs` sin `fixed_tools`).
+- **Sistema congelado por conversación** (`server.py` `turn_system`): en local se guarda en `session_state[cid]["frozen_system"]`
+  con una clave (modelo, perfil, modo, carpeta de trabajo, instrucciones de la conversación/perfil, proyecto, memoria
+  sí/no, lista de herramientas, agente/web/control total, contexto, ajuste de sistema del modelo y fecha del día) y se
+  reutiliza idéntico en los turnos siguientes y en la pre-lectura. **Una memoria guardada a mitad de conversación (o un
+  archivo del proyecto editado) se aplica en la SIGUIENTE conversación**; la fecha sólo cambia al cambiar de día. El plan
+  de la tarea (`todo_write`) ya no va en el sistema en local (`plan_in_system=False`: cambiaba a cada paso); el modelo lo
+  ve en sus propias llamadas `todo_write`. Editar/regenerar/cambiar de rama (`session_state.pop`) rehace el sistema.
+- **Historial append-only entre turnos** (`providers.py`, `context.py`, `server.py`, `db.py`): al terminar un turno local
+  con herramientas, `_openai_chat` emite `{"type":"wire"}` con los mensajes que añadió el turno tal como se enviaron en la
+  ÚLTIMA petición (assistant+tool_calls, tool, nudges…) más el texto final; el servidor lo guarda en `meta["wire"]` (tope
+  `WIRE_MAX_CHARS`=400 000; con imágenes o si lo supera no se guarda) y `meta["wire_hash"]` (huella del texto: si el
+  mensaje se edita, ya no vale). `HistoryBuilder.build` lo reenvía tal cual en local en vez de `activity_note` (que se
+  sigue guardando y usando en APIs, en el resumen y como reserva). `db.get_conversation(cid, wire=False)` quita `wire` de lo
+  que ve la interfaz (deja `has_wire`); sólo `chat_turn` pide `wire=True`.
+- **Búsqueda previa web** (local): la nota que se pegaba al último mensaje del usuario se guarda ahora en su
+  `meta["presearch_note"]` y `build` la reenvía idéntica; si no, ese mensaje cambiaba en el turno siguiente.
+- **Dentro del turno** (`providers.py`): en local ya no se llama a `_trim_openai` en cada paso. Un resultado enorme se recorta
+  UNA vez al crearlo (`run_tool` con `result_limit`, ya existía); sólo el recorte de emergencia (`_squeeze_openai`, al 90 %
+  del contexto o tras error de contexto) toca pasos anteriores. La pre-lectura (`prewarm_send`) tampoco recorta.
+- **Reorganización inevitable**: si el historial (con wire) no cabe en el presupuesto, se recurre al resumen de siempre y se
+  emite el estado «Reorganizando la conversación para que quepa (se relee una vez)…» (en local; con /compact o APIs, el
+  texto de siempre). `estimate_tokens` cuenta también `tool_calls`.
+- **Puntos de control** (`llama.py` `checkpoint_flags`, usado por `build_cmd`): si `--help` tiene `--ctx-checkpoints` se añade
+  `--ctx-checkpoints 32`; y `--checkpoint-every-n-tokens 2048` (o `--checkpoint-every-nb 4`, lotes de 512, en motores que
+  lo llaman así) si existe. Los argumentos extra del usuario mandan. **Los nombres exactos de estas opciones no se han podido
+  comprobar contra un llama-server real**: están detrás de la detección por `--help`; verificar con el motor instalado.
+- **Medición**: `providers.py` añade `cache_n` (tokens reaprovechados, de `timings`) a las stats; `chat.js` muestra «reaprovechó X k»
+  junto a «leído en X s» y «Reaprovechado de la caché: N tokens» en el detalle. (Con varios pasos, el valor es el del último
+  paso: indica cuánto del contexto completo se aprovechó.)
+- **Límites (siguen forzando una relectura)**: resumen automático / `/compact` / recorte de emergencia; editar o regenerar un
+  mensaje anterior; reiniciar G3 (se pierde el sistema congelado y la caché del motor); cambiar de modelo, perfil, modo,
+  carpeta de trabajo, instrucciones o alternar web/agente (cambia el sistema o las herramientas); cambio de día; que una
+  imagen deje de estar «en vivo» (sólo las 6 últimas van como imagen; las anteriores pasan a descripción); conversaciones
+  anteriores a este cambio (sin `wire`) se envían una vez con el registro compacto; mcp/plugins que cambian su lista de
+  herramientas. Un modelo con conjunto fijo de herramientas manda más tokens de herramientas que antes (todos los grupos),
+  pero se reaprovechan entre turnos y conversaciones.
+- Pruebas: `tests/test_lote22_a4_cache.py` (+ `FAKE_CACHE_N` y la respuesta «qué hiciste» en `tests/fake_llama_server.py`).
+
+## 2026-12-07 — Tanda A2 (parte modelos y memoria)
+
+Quién: Claude (subagente). Rama `lote/22a2`. Sin commit.
+
+- **Tamaño efectivo** (`hardware.py`): `gguf_tensor_names`, `is_lookup_table_part` (todos los tensores son de
+  embedding/n-gram/por capa y token), `effective_model_bytes` (la tabla cuenta `LOOKUP_TABLE_RAM_FRACTION` = 5 %),
+  `moe_active_ratio`/`local_moe_ratio` y la REGLA ÚNICA `model_fit` (lista local, en bytes) / `fits_budget_gb` (buscador
+  y recomendador, en GB): etiquetas Cabe / Justo / «Funciona; lento con documentos largos» (MoE que sólo cabe por sus
+  activos) / No cabe. Usada en `/api/models/local`, `hub.matches_filters` + `with_fit` + `Hub.files(repo, budget_gb)`,
+  `_catalog_fits` y `manage_models`. La interfaz (`local-models.js`) pinta el `fit` del servidor.
+- **Modelos divididos incompletos**: `hub.local_models` devuelve `incomplete` («incompleto: falta la parte N de M» y, en
+  ISTA-DASLab, qué archivo de `ngram/` bajar y con qué nombre); `Hub.files` no marca «descargado» si el repo deja fuera
+  una parte. `llama.check_model_complete`/`ModelIncompleteError` se lanza al principio de `LlamaSlots.load` y
+  `LlamaManager.load`, ANTES de liberar nada; los endpoints devuelven 409 / error de chat claro.
+- **Medir velocidad**: `quick_bench(n, prefill_tokens=2000)` mide también la lectura de contexto; se guarda `prefill_tps`
+  y la tarjeta muestra «responde a X tok/s · lee a Y tok/s». `tests/fake_llama_server.py` responde a esas peticiones.
+- **Aviso de poca memoria**: `hardware.low_memory_warning`; `/api/status` y `/api/llama/status` añaden
+  `llama.memory_warning` si quedan < 4 GB (o el contexto automático salió < 16384); se muestra en Modelos sin bloquear.
+- **manage_models** (`list`): datos reales por modelo (efectivo, cabe, visión por mmproj, velocidades con fecha, contexto)
+  y la instrucción «no deduzcas velocidades ni capacidades» (descripción de la herramienta y prompt del agente).
+- **Contexto automático** (pedido del usuario «siempre 4000»): `llama.py` usa el tamaño efectivo y, al cambiar de
+  modelo, suma la RAM de los modelos liberados en esa carga; `auto_ctx_info(min_tokens=16384)` con KV 8 bits usa el margen
+  del sistema antes de caer a 4096 (`below_min` lo explica). `fits_together` usa también el tamaño efectivo.
+- Pruebas: `tests/test_lote22_a2_modelos.py` (+ `fake_bench` de `test_lote20c.py` acepta `prefill_tokens`).
+
+Pendiente / límites: (a) bajar automáticamente `ngram/…Q8_0.gguf` al descargar un Qwen4 de ISTA (sólo se avisa);
+(d) activar el MTP interno (`--spec-type draft-mtp`); catálogo: las entradas con `files` no reducen la tabla n-gram en
+el recomendador (ninguna la trae hoy); el prefill de 2000 tokens falla (queda sin dato) con contexto < ~2.5 k;
+el aviso de memoria sólo se actualiza cuando la interfaz sondea el estado.
+
+## 2026-12-07 — Tanda A2 (parte selector del chat)
+
+Decisión del usuario: elegir un modelo local en el selector del chat lo carga (uno solo a la vez) y el cargado sale primero.
+
+- **Hoy (investigado):** el selector sólo precargaba en una conversación vacía (lote 20); el resto se cargaba al enviar
+  (`ensure_local_loaded`). Un envío durante la carga ya esperaba (`llama.state == "loading"`), pero si se mandaba la ruta del
+  modelo en carga se reiniciaba la carga: corregido (sólo se espera).
+- `llama.py`: `LlamaSlots.load(..., exclusive=False)`. Con `exclusive=True` libera siempre los demás modelos locales aunque
+  quepan dos, deja aviso «Se ha liberado X…» y no reinicia un modelo que ya se está cargando. Sin él, todo igual
+  (`local_max_loaded`, LRU): tareas programadas, Automatizar y envíos no cambian.
+- `server.py`: `POST /api/llama/load` acepta `exclusive` (bool). `ensure_local_loaded` no relanza una carga en curso.
+- `models-ui.js`: `pickModel` lanza `loadLocalFromPicker` (siempre, no sólo en conversación vacía): carga exclusiva, progreso
+  en la píldora de estado («◌ cargando Qwen4… 35 %») y en el botón del selector, aviso «listo»; si falla, mensaje claro y vuelve
+  al modelo anterior si sigue disponible (API o local aún cargado). Elegir un modelo de API no libera el local. Con una
+  respuesta en curso no se carga hasta el siguiente envío.
+- Orden: grupo «Cargado ahora» el primero, en el `<select>` (opción «… · cargado») y en el desplegable; se reordena solo al
+  cambiar el estado (`refreshStatus` compara las ranuras cargadas y repinta, sin recargar).
+- `local-models.js`: los dos `loadModel` de Configuración → Modelos mandan `exclusive: true` (cambio mínimo de 2 líneas).
+- Pruebas: `tests/test_lote22_a2_selector.py` (+ `FAKE_LLAMA_START_DELAY` en `tests/fake_llama_server.py` para simular carga lenta).
+- **Pendiente:** `panels.js` (carga desde recomendaciones, línea ~648) sigue sin `exclusive`; el cálculo de «cargado» en
+  `/api/models/local` sigue siendo del servidor (el JS usa las ranuras de `/api/status`).
+
 ## 2026-12-07 — Tanda A3 del lote 22: revisión del director (Claude Opus 5.5)
 
 Origen: conversación real del usuario con LFM2.5-8B («¿cuál es el último Qwen?»): respuesta con webs de imitación,

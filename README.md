@@ -161,7 +161,7 @@ Cuando una conversación no cabe en el contexto (el del modelo local, o «Contex
 
 **Modelos locales (más rápidos en tareas largas):**
 
-- El historial que se envía al modelo local es de **solo añadir**: lo ya enviado no cambia salvo cuando hay que compactar, y eso pasa pocas veces y de golpe. Así llama.cpp aprovecha su caché de prefijo y en las tareas de agente de muchos pasos no vuelve a leer todo el prompt en cada paso.
+- El historial que se envía al modelo local es de **solo añadir**: lo ya enviado no cambia salvo cuando hay que compactar, y eso pasa pocas veces y de golpe. Así llama.cpp aprovecha su caché de prefijo y en las tareas de agente de muchos pasos no vuelve a leer todo el prompt en cada paso. Entre turnos se reenvían los mensajes exactos de las herramientas del turno anterior (no un resumen), las herramientas y el sistema no dependen del texto del mensaje y el sistema (incluida la memoria) se congela por conversación: una memoria guardada a mitad de conversación se aplica en la siguiente. Bajo cada respuesta verás «reaprovechó X k» (lo que el motor no tuvo que volver a leer).
 - Las **lecturas de archivos grandes se paginan** para no llenar el contexto (~1/4 del contexto por lectura). El resultado indica exactamente cómo seguir: «líneas 1–400 de 1.200; para seguir, pide read_file con start_line=401».
 - Las **herramientas** que se activan en una conversación (por el tema o por usarlas) se quedan el resto de ella, siempre en el mismo orden: cambiarlas haría que el modelo relea todo el prompt.
 - El **medidor de contexto** de la barra superior cuenta también las definiciones de herramientas que se enviarán (pueden ser miles de tokens) y se refresca al cambiar de modelo o de conversación.
@@ -495,7 +495,7 @@ Sus herramientas aparecen al agente como `mcp__servidor__herramienta`. Por defec
 Los modelos locales reciben un trato propio para que funcionen mejor con el agente:
 - **Menos carga por turno:** un modelo pequeño ve solo 8 herramientas con descripciones cortas (~750 tokens en vez de ~2.200) y un prompt más corto; el plan y lo cambiante va al final para reutilizar la caché del prompt.
 - **Más fiables:** temperatura baja con herramientas (Ajustes → «temperatura con herramientas», 0.3), JSON de las llamadas reparado si el modelo lo escribe mal (comas finales, comillas simples…) y error claro si no se puede.
-- **Más rápidos:** `llama-server` con una sola ranura (todo el contexto es para tu conversación), caché de prompt y sin «pensar» por defecto en Qwen3 y similares (actívalo en Ajustes si prefieres razonamiento a costa de velocidad). La salida pedida nunca supera la mitad del contexto.
+- **Más rápidos:** `llama-server` con una sola ranura (todo el contexto es para tu conversación), caché de prompt y sin «pensar» por defecto en Qwen3 y similares (actívalo en Ajustes si prefieres razonamiento a costa de velocidad). La salida pedida nunca supera la mitad del contexto. También hay un botón **«Pensar»** junto al cuadro de escribir (sólo con modelo local): lo activa para el próximo mensaje y se apaga solo al enviarlo; si escribes «piénsalo bien», «razona paso a paso» o «tómate tu tiempo», se activa igualmente para ese mensaje sin cambiar el ajuste general.
 - **🧪 Probar con el agente** (Modelos → modelo cargado): comprueba si el modelo llama bien a las herramientas y a qué velocidad va, y te dice qué hacer si no.
 
 ### 📧 Buscar en tu correo

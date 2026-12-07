@@ -894,6 +894,7 @@ async function saveSettings(quiet = false) {
     S.settings = await api("/api/settings", { method: "PUT", body: out });
     setSaveState("saved");
     S.models = {}; refreshStatus(); loadProviders();
+    if (typeof syncThinkBtn === "function") syncThinkBtn();   // «Pensar» arranca del ajuste general, que puede cambiar aquí
     if (!quiet) loadSettings();
   } catch (e) { setSaveState("error", e.message); toast(e.message, 6000); }
 }

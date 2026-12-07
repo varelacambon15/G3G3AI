@@ -409,6 +409,8 @@ body.code-sheet-open #view-chat > #code-panel { display: none; }   /* el origina
 .fav-btn:hover { background: var(--hover); color: var(--text); }
 .fav-btn.on { color: #d9a400; }
 .fav-btn:disabled { opacity: .35; }
+/* Botón «Pensar» del compositor: razonamiento sólo para el próximo mensaje (sólo modelo local) */
+.think-btn.on { color: var(--accent); background: var(--hover); }
 .md-list { max-height: 60dvh; overflow-y: auto; margin-top: 10px; }
 .md-group { display: flex; align-items: center; gap: 6px; padding: 10px 2px 4px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel); }
 .md-row { display: flex; align-items: center; gap: 4px; padding: 3px 2px 3px 8px; border-radius: 8px; }
@@ -1241,3 +1243,6 @@ body.dropping::after {
   background: var(--panel-2); border: 1px solid var(--border); border-bottom-width: 2px;
   border-radius: 6px; padding: 2px 7px; color: var(--text);
 }
+/* Aviso de poca memoria con un modelo cargado (Configuración → Modelos) */
+.notice.warn { margin: 8px 0; padding: 8px 12px; border-radius: 8px; color: var(--warn); background: var(--warn-bg); font-size: 13px; }
+.notice.warn ul { margin: 6px 0 0 18px; padding: 0; } .notice.warn li { margin: 2px 0; }
