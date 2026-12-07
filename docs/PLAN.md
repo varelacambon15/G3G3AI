@@ -17,7 +17,8 @@ Orden: 20b → 22 → 23 → 25 → 26 → 27 (Android independiente) → 24 (co
 4. Editar imágenes.
 5. **Programar con G3** (añadido el 2026-12-06), objetivo: muy bueno en scripts, automatizar el PC y arreglos
    rápidos (no competir con Claude Code en proyectos grandes):
-   - puntos de restauración por tarea: deshacer de golpe todo lo que cambió el agente;
+   - puntos de restauración por tarea: YA EXISTE deshacer por conversación (`/api/conversations/{id}/changes` y
+     `/undo`); ampliarlo a puntos dentro de la conversación y hacerlo visible en el panel de cambios;
    - revisar los cambios trozo a trozo (aceptar / rechazar), en el panel tipo Canvas;
    - bucle automático «cambiar → pasar tests → corregir» con límite de intentos y resumen final;
    - leer las instrucciones del propio proyecto (`AGENTS.md`, `CLAUDE.md`, `README`) al trabajar en una carpeta
@@ -96,6 +97,8 @@ arquitectura antes de repartir (cambio grande e irreversible):
 8. **Instalador sin `cmd.exe` → PowerShell:** Sophos («Lockdown») bloquea ese patrón en el PC del usuario
    (visto el 2026-12-06 con otros programas). El instalador lo usa para cerrar G3 y descomprimir los .zip:
    pasar a las funciones de Inno Setup (`ExtractArchive`, cierre por mutex/`CloseApplications`) y probarlo con Sophos.
+   **Prioridad baja** (usuario, 2026-12-07): en el equipo con Sophos (Ultra 5) usa el portátil, así que no bloquea nada;
+   se hace en el lote 24 si da tiempo, por limpieza y por otros usuarios con antivirus estrictos.
 
 ## Auditoría completa
 Revisión del director de todo el código y de la app instalada antes de publicar la definitiva.
