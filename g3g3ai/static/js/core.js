@@ -274,6 +274,31 @@ document.addEventListener("click", (e) => {
   if (!a || !e.target.closest("#messages")) return;
   e.preventDefault(); fileMenu(a.dataset.path, a);
 });
+// Citas pegadas: «[7891011]» -> «[7][8][9][10][11]» si 7..11 son fuentes existentes y consecutivas (igual que citations.py)
+function splitGlued(text, valid) {
+  return String(text || "").replace(/(?<![\w])\[(\d{2,12})\]/g, (m, digits) => {
+    if (valid.has(Number(digits))) return m;
+    for (let size = 1; size <= 3 && size < digits.length; size++) {
+      let n = Number(digits.slice(0, size)), joined = String(n);
+      const parts = [n];
+      while (joined.length < digits.length) { n++; parts.push(n); joined += String(n); }
+      if (joined === digits && parts.length >= 2 && parts.every((p) => valid.has(p))) return parts.map((p) => `[${p}]`).join("");
+    }
+    return m;
+  });
+}
+// Fuentes que se muestran bajo la respuesta: sólo las citadas; si no cita ninguna, todas las consultadas
+function shownSourcesFor(text, sources) {
+  if (!sources?.length) return [];
+  const by = new Map(sources.map((s) => [Number(s.n), s]));
+  const fixed = splitGlued(text, new Set(by.keys()));
+  const seen = new Set(), out = [];
+  for (const m of fixed.matchAll(/(?<![\w])\[(\d{1,3})\]/g)) {
+    const n = Number(m[1]);
+    if (by.has(n) && !seen.has(n)) { seen.add(n); out.push(by.get(n)); }
+  }
+  return out.length ? out : sources;
+}
 let MD_CITES = null, MD_DEPTH = 0;
 function inlineMd(s) {
   const codes = [];
@@ -288,6 +313,7 @@ function inlineMd(s) {
     })
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
   if (MD_CITES?.length) {
+    s = splitGlued(s, new Set(MD_CITES.map((x) => Number(x.n))));
     s = s.replace(/(?<![\w])\[(\d{1,3})\]/g, (m, n) => {
       const src = MD_CITES.find((x) => Number(x.n) === Number(n));
       return src && typeof citeChipHtml === "function" ? citeChipHtml(Number(n), src) : m;

@@ -60,6 +60,13 @@ Orden: 20b → 22 → 23 → 25 → 26 → 27 (Android independiente) → 24 (co
      LFM2.5-8B-A1B UD-Q6_K_XL + DSpark (medio: correo, adjuntos, consultas), Ministral 3 3B Reasoning Q8_0
      (ligero). Valorar añadirlos al catálogo de recomendados y comprobar que el motor de G3 carga Inkling
      (arquitectura nueva), la tabla n-gram de Qwen4 y los borradores DSpark/MTP.
+     Visto en el Ultra 5 (2026-12-07): Qwen4 ISTA carga y da 13.9 tok/s con la tabla Q8_0 bajada a mano como
+     `…-00002-of-00002.gguf`. Falta en G3: (a) al descargar un Qwen4 de ISTA, bajar también `ngram/…-Q8_0.gguf` con
+     ese nombre (hoy el buscador la ofrece como otra cuantización y no sirve así); (b) no marcar «descargado» un
+     modelo dividido al que le falta una parte, y avisar claro en vez de volcar el registro de llama-server, sin
+     liberar antes el modelo cargado; (c) la tabla n-gram apenas ocupa RAM (consulta por filas, mmap): no sumarla
+     entera al cálculo de «cabe» (hoy dice «35 GB, demasiado grande» y usa ~18–20 GB); (d) activar el MTP que trae
+     dentro (`--spec-type draft-mtp`, 1,1–1,3× según sus autores). DSpark ya arreglado en la tanda A1.
    - **Excel/CSV adjuntos resumidos** (pedido el 2026-12-07): hoy `expand_attachments` (server.py) mete hasta
      60.000 caracteres de todas las hojas en el mensaje (una nómina ≈ 49 k tokens con el prompt, minutos de
      lectura en el portátil con Qwen4 35B). Enviar sólo hojas, columnas y primeras filas, y que la IA lea el resto
@@ -126,6 +133,20 @@ arquitectura antes de repartir (cambio grande e irreversible):
    cada versión, con resultado comparable (mejoró / empeoró).
 6. **Informe de fallos con un clic:** prepara el diagnóstico (ya sin claves) listo para enviar.
 7. **Cifrado de las conversaciones en el disco**, ligado al PIN o a Windows Hello.
+8. **Notas propias de G3** (pedido el 2026-12-07: «que cuente con una base de datos de notas, que le vaya diciendo
+   "anota esto" y lo guarde y agrupe donde corresponde»; antes pidió Joplin, ahora prefiere esto). Distinto de la
+   memoria: la memoria son datos sobre el usuario que van en cada mensaje; las notas son su contenido y se buscan
+   sólo cuando hacen falta.
+   - «Anota esto» / «apunta que…» desde el chat (también por voz y desde el móvil): la IA guarda la nota con título,
+     la clasifica sola en una libreta/tema existente o crea uno nuevo (si duda, lo propone en una tarjeta), le pone
+     etiquetas y fecha, y si ya hay una nota del mismo asunto la amplía en vez de duplicar (avisando).
+   - «¿Qué tenía apuntado sobre…?», «dame mis notas de…»: búsqueda por texto y por significado (embeddings), con la
+     nota citada y enlace para abrirla.
+   - Sección «Notas» en la barra lateral: libretas, notas en Markdown, editar, mover, fusionar, borrar (a la papelera).
+   - Herramientas pequeñas (anotar, buscar, leer, mover) para que funcione también con modelos locales; guardar no
+     pide permiso (es lo que se pidió), borrar o reorganizar en bloque sí.
+   - Se sincroniza con el móvil como las conversaciones; exportar a Markdown. Importar desde Joplin (exportación
+     JEX/Markdown) como opción, para traer las notas que ya existen.
 
 ## Lote 24 — Consolidación (antes de la definitiva)
 1. Arreglos de seguridad pendientes de la auditoría externa: contador de intentos del PIN persistente (5), cierre

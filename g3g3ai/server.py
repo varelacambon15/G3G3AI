@@ -3105,6 +3105,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                             await asyncio.to_thread(shutil.rmtree, copy, True)
                 tc.subagent = run_subagent
             tc.diagnostics = lambda _pid=chosen_pid: diagnostics(local_in_use=_pid == LOCAL_PROVIDER)
+            tc.conv_stats = lambda: (db.get_conversation(cid) or {}).get("messages", [])   # cifras de lectura del turno
             team_cfg = team.for_project(cfg["team"], cfg["teams"], project)
             if pcfg.get("team"):
                 saved = next((x for x in _saved_teams()
@@ -3410,9 +3411,22 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                 history = ev["messages"]
                             else:
                                 yield sse(ev)
+                        prev_users, prev_was_web = [], False
+                        if cpid == LOCAL_PROVIDER and web_on and text:
+                            # Mensajes anteriores del usuario (sin el actual) para armar la consulta de la búsqueda previa
+                            prev = [m for m in (conv.get("messages") or []) if m.get("role") in ("user", "assistant")]
+                            if prev and prev[-1].get("role") == "user" and str(prev[-1].get("content")).strip() == text.strip():
+                                prev = prev[:-1]
+                            prev_users = [m["content"] if isinstance(m.get("content"), str) else
+                                          " ".join(b.get("text", "") for b in m.get("content") or [] if isinstance(b, dict))
+                                          for m in prev if m["role"] == "user"]
+                            last_a = next((m for m in reversed(prev) if m["role"] == "assistant"), None)
+                            prev_was_web = bool(last_a and any((t or {}).get("name") in ("web_search", "fetch_url")
+                                                               for t in ((last_a.get("meta") or {}).get("tools") or []))
+                                                ) or bool(prev_users and web.wants_search(prev_users[-1]))
                         if (cpid == LOCAL_PROVIDER and web_on and ctx and "web_search" in ctx.names() and text
                                 and not body.get("continue") and history and history[-1]["role"] == "user"
-                                and web.wants_presearch(text)):
+                                and (web.wants_presearch(text) or web.is_doubt(text) and prev_was_web)):
                             # Los modelos locales pequeños a menudo no buscan aunque hagan falta datos actuales (o piden
                             # al usuario qué buscar): se busca ya con la pregunta y se les dan los resultados. Sólo
                             # cuando el mensaje lo pide o depende de información actual (heurística probada en web.py).
@@ -3425,15 +3439,20 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                     yield sse(ev)
                                 heading = "Página abierta automáticamente con esta pregunta."
                             else:
-                                async for ev in tool_events(ctx, "web_search", {"query": text[:200]}, sink):
+                                squery = web.presearch_query(text, prev_users)
+                                async for ev in tool_events(ctx, "web_search", {"query": squery}, sink):
                                     if ev["type"] in ("tool_call", "tool_result"):
                                         trace.append(ev)
                                     yield sse(ev)
                                 heading = "Búsqueda web hecha automáticamente con esta pregunta."
                             if sink and sink[0].strip():
+                                latest = ""
+                                if not target and web.wants_latest(squery):
+                                    latest = (" Prioriza las fuentes oficiales y las fechas más recientes; si las fuentes se "
+                                              "contradicen, dilo; si los fragmentos no bastan, abre la fuente oficial con fetch_url.")
                                 note = ("\n\n[" + heading + " Respóndela con estos "
                                         "resultados y cita las fuentes; si no bastan, busca otra cosa o abre una página con "
-                                        "fetch_url:\n" + sink[0][:6000] + "]")
+                                        "fetch_url." + latest + "\n" + sink[0][:6000] + "]")
                                 last = history[-1]
                                 if isinstance(last["content"], str):
                                     last["content"] += note
@@ -3564,7 +3583,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                             and ev.get("name") in efectivas)
                 stats["effect_denied"] = sum(1 for d in denied_log if d.get("tool") in efectivas)
                 if not run.get("deleted") and (content or reasoning or trace or made or team_props):
-                    srcs = citations.normalize(turn_ctx.sources) if turn_ctx is not None else []
+                    srcs = citations.shown(content, turn_ctx.sources) if turn_ctx is not None else []
                     # Coste del turno: lo que cobró (o estimó) el modelo del chat + lo de miembros y ayudantes,
                     # que ya viene calculado con el precio de su propio modelo.
                     dir_cost = billed["cost"] if "cost" in billed else costs.cost_of(

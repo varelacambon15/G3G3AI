@@ -781,7 +781,8 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                                 t = j["timings"]
                                 yield {"type": "stats", "tokens_per_second": t.get("predicted_per_second"),
                                        "prompt_tokens_per_second": t.get("prompt_per_second"),
-                                       "tokens": t.get("predicted_n"), "prompt_tokens": t.get("prompt_n")}
+                                       "tokens": t.get("predicted_n"), "prompt_tokens": t.get("prompt_n"),
+                                       "prompt_ms": t.get("prompt_ms"), "predicted_ms": t.get("predicted_ms")}
                             elif j.get("usage"):
                                 u = j["usage"]
                                 yield {"type": "stats", "tokens": u.get("completion_tokens"),

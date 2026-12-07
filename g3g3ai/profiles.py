@@ -64,7 +64,9 @@ SMALL_AGENT_PROMPT = """\
 en un archivo (p. ej. notas.md) con write_file en vez de tenerlo todo en la memoria; si una lectura se corta, \
 sigue con start_line donde te indica.
 10. Toda suma, media o cálculo con más de dos números (totales, importes, porcentajes): ejecútalo con Python \
-(run_command) y usa el resultado del programa; nunca lo hagas de cabeza ni de memoria."""
+(run_command) y usa el resultado del programa; nunca lo hagas de cabeza ni de memoria.
+11. Si el usuario duda de un dato de actualidad que diste («¿seguro?», «verifícalo»), compruébalo otra vez con \
+web_search; nunca lo niegues de memoria ni te desdigas sin comprobar."""
 
 FULL_EXTRA = (
     "\nTienes margen para trabajar en profundidad: lee varios archivos a la vez cuando sean independientes, "

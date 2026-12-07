@@ -785,7 +785,7 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   if (extra.route) frag.append(h("div", { class: "route" }, `Auto: ${extra.route.model}` + (extra.route.reason ? ` — ${extra.route.reason}` : "")));
   for (const f of extra.fallbacks || []) frag.append(h("div", { class: "route warn" }, "Falló " + f + ", probando el otro modelo…"));
   const { think, body, open } = splitThink(content || "");
-  const r = [reasoning, think].filter(Boolean).join("\n");
+  const r = [reasoning, think].filter((x) => x && x.trim()).join("\n");   // sin razonamiento real no hay desplegable
   if (r) {
     const d = h("details", { class: "thinking", open: (extra.thinkOpen ?? (streaming && (open || !body))) ? true : false },
       h("summary", { onclick: () => { if (extra.onThinkToggle) extra.onThinkToggle(!d.open); } }, ico("brain"), streaming && !body ? "Pensando…" : "Razonamiento"), h("pre", {}, r));
@@ -833,7 +833,7 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
     } else addBlock(toolRow(c.name, c.args, null), c.at);
   }
   frag.append(interleave(body, blocks, extra.liveBubble, extra.sources || []));   // texto y tarjetas en el orden real
-  const sb = typeof sourcesBlock === "function" ? sourcesBlock(extra.sources || []) : null;
+  const sb = typeof sourcesBlock === "function" ? sourcesBlock(shownSourcesFor(body, extra.sources || [])) : null;
   if (sb) frag.append(sb);
   for (const t of extra.teams || []) frag.append(teamProposalCard(t, extra.msgId));
   if ((extra.cards || []).length) frag.append(optionCardsRow(extra.cards, extra.msgId));
@@ -899,6 +899,7 @@ function messageEl(m, pos = -1) {
         onclick: () => { if (!S.streaming) send("Continúa exactamente donde lo dejaste.", []); } }, ico("play"), "Continuar") : null,
       h("span", { class: "meta-model", title: (m.meta?.provider === "local" ? "Modelo local" : "API") + (m.meta?.route ? " · " + m.meta.route : "") }, m.meta?.model || ""),
       st.tokens_per_second ? h("span", {}, `${st.tokens_per_second.toFixed(1)} tok/s`) : null,
+      st.prompt_ms >= 100 ? h("span", { title: readingDetail(st) + " · Total leyendo en esta conversación: " + (readingTotalMs() / 1000).toFixed(1) + " s" }, `leído en ${(st.prompt_ms / 1000).toFixed(1)} s`) : null,
       m.meta?.usage ? h("span", { title: "Tokens de entrada/salida de toda la respuesta (incluidas las herramientas)" }, `↑${m.meta.usage.in} ↓${m.meta.usage.out}` + (m.meta.usage.cost ? ` · ~$${m.meta.usage.cost.toFixed(m.meta.usage.cost < 0.01 ? 4 : 3)}` : "")) : null));
   }
   return el;
@@ -1394,6 +1395,14 @@ function speak(text, btn) {
   synth.speak(u);
 }
 
+// Tiempo que el modelo local tardó en leer el contexto (stats.prompt_ms) y total de la conversación
+function readingDetail(st) {
+  const sec = (st.prompt_ms / 1000).toFixed(1);
+  return `Lectura del contexto: ${fmtNum(st.prompt_tokens || 0)} tokens en ${sec} s` + (st.prompt_tokens_per_second ? ` (${st.prompt_tokens_per_second.toFixed(1)} tok/s)` : "");
+}
+function readingTotalMs() {
+  return (S.conv?.messages || []).reduce((t, x) => t + (Number(x.meta?.stats?.prompt_ms) || 0), 0);
+}
 // Registro de una respuesta: modelo, pasos, reintentos, avisos y tiempos (para entender qué pasó)
 function showGenLog(m) {
   const meta = m.meta || {}, u = meta.usage || {}, st = meta.stats || {};
@@ -1401,11 +1410,14 @@ function showGenLog(m) {
   const text = [`Modelo: ${meta.model || "?"} (${meta.provider || "?"})`, `Tiempo total: ${meta.elapsed ?? "?"} s`,
     u.in || u.out ? `Tokens: ↑${u.in || 0} ↓${u.out || 0}` + (u.cost ? ` · ~$${u.cost.toFixed(4)}` : "") : "",
     st.tokens_per_second ? `Velocidad: ${st.tokens_per_second.toFixed(1)} tok/s` : "",
+    st.prompt_ms >= 100 ? readingDetail(st) : "",
+    st.prompt_ms >= 100 ? `Total leyendo en esta conversación: ${(readingTotalMs() / 1000).toFixed(1)} s` : "",
     ...(meta.log || []).map((l) => `${l.t.toFixed(1)} s  ${l.text}`)].filter(Boolean).join("\n");
   const dlg = h("dialog", { class: "export-dialog log-dialog" },
     h("h3", {}, "Detalles de la respuesta"),
     h("p", { class: "muted" }, `${meta.model || ""} · ${meta.elapsed ?? "?"} s` + (u.in || u.out ? ` · ↑${u.in || 0} ↓${u.out || 0} tokens` : "")
       + (st.tokens_per_second ? ` · ${st.tokens_per_second.toFixed(1)} tok/s` : "")),
+    st.prompt_ms >= 100 ? h("p", { class: "muted" }, readingDetail(st) + " · Total leyendo en esta conversación: " + (readingTotalMs() / 1000).toFixed(1) + " s") : null,
     h("table", { class: "log-table" }, rows),
     h("div", { class: "row end" },
       h("button", { class: "ghost", onclick: () => copyText(text, "Registro copiado: pégalo donde quieras para revisarlo") }, ico("copy"), "Copiar"),

@@ -361,7 +361,7 @@ class H(BaseHTTPRequestHandler):
         self.chunk({"choices": [{"delta": {"reasoning_content": "pensando"}}]})
         for w in text.split(" "):
             self.chunk({"choices": [{"delta": {"content": w + " "}}]})
-        self.chunk({"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": {"predicted_per_second": 12.5, "predicted_n": 7, "prompt_n": 3}})
+        self.chunk({"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": {"predicted_per_second": 12.5, "predicted_n": 7, "prompt_n": 3, "prompt_ms": 1500.0, "predicted_ms": 560.0, "prompt_per_second": 2.0}})
         self.wfile.write(b"data: [DONE]\n\n")
 
 

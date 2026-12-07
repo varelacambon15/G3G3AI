@@ -581,6 +581,23 @@ def _text_values(args: dict) -> list[str]:
     return out
 
 
+def reading_summary(messages: list[dict]) -> str:
+    """Cifras de la conversación actual: mensajes, tokens leídos, segundos leyendo el contexto y tokens generados."""
+    n_asst = read_tok = gen_tok = 0
+    read_ms = 0.0
+    for m in messages or []:
+        if m.get("role") != "assistant":
+            continue
+        n_asst += 1
+        st = (m.get("meta") or {}).get("stats") or {}
+        read_tok += int(st.get("prompt_tokens") or 0)
+        gen_tok += int(st.get("tokens") or 0)
+        read_ms += float(st.get("prompt_ms") or 0)
+    return (f"Esta conversación: {len(messages or [])} mensajes ({n_asst} respuestas de la IA); "
+            f"el modelo local ha leído {read_tok} tokens de contexto en {read_ms / 1000:.1f} s "
+            f"y ha generado {gen_tok} tokens (sin contar el turno en curso).")
+
+
 class ToolContext:
     def __init__(self, files: Files, cfg, local_chat: Callable[[str], Awaitable[str]] | None = None, *,
                  agent: bool = True, web: bool | None = None, session_allow: set | None = None,
@@ -647,6 +664,7 @@ class ToolContext:
         self.denied: list[dict] = []  # acciones denegadas por falta de permiso (herramienta + resumen corto)
         self.chat_provider = None    # proveedor del chat que crea la tarea (para scheduled_tasks)
         self.chat_model = None      # modelo del chat que crea la tarea
+        self.conv_stats = None      # callable() -> lista de mensajes de la conversación actual (cifras de lectura)
         self.activity = None        # callable(days) -> dict con la actividad reciente (Resumen de mi día)
         self.sources: list[dict] = []  # fuentes vistas en este turno (citas [1], [2]…)
         self.cloud = False           # el modelo elegido es de una API en la nube
@@ -1506,7 +1524,13 @@ class ToolContext:
                 if not self.diagnostics:
                     return "Error: el diagnóstico no está disponible aquí."
                 d = await asyncio.wait_for(self.diagnostics(), 180)
-                return self._format_diag(d)
+                out = self._format_diag(d)
+                if self.conv_stats:
+                    try:
+                        out += "\n" + reading_summary(await asyncio.to_thread(self.conv_stats))
+                    except Exception:  # noqa: BLE001  (las cifras son un extra: nunca rompen el diagnóstico)
+                        pass
+                return out
             if name == "manage_models":
                 return await self._manage_models(args)
             if name == "propose_options":
@@ -1530,7 +1554,7 @@ class ToolContext:
                     return f"Error: el modelo local no pudo responder: {str(e)[:300]}"
             if name == "web_search":
                 q = str(args.get("query", "")).strip()
-                res = await web.search(self.cfg, q, min(int(args.get("max_results") or 6), 10))
+                res = web.rank_results(q, await web.search(self.cfg, q, min(int(args.get("max_results") or 6), 10)))
                 if not res:
                     return f"Sin resultados para «{q}»."
                 lines = [f"Resultados para «{q}»:"]

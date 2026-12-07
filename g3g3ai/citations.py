@@ -52,17 +52,60 @@ def normalize(sources) -> list[dict]:
     return out
 
 
+_GLUED = re.compile(r"(?<![\w])\[(\d{2,12})\]")
+
+
+def _split_digits(digits: str, valid: set[int]) -> list[int] | None:
+    """Parte «7891011» en [7, 8, 9, 10, 11] si son números consecutivos y todos existen; si no, None."""
+    for size in range(1, 4):
+        if size >= len(digits):
+            break
+        n = int(digits[:size])
+        parts, joined = [n], str(n)
+        while len(joined) < len(digits):
+            n += 1
+            parts.append(n)
+            joined += str(n)
+        if joined == digits and len(parts) >= 2 and all(p in valid for p in parts):
+            return parts
+    return None
+
+
+def split_glued(text: str, valid_numbers) -> str:
+    """Separa citas pegadas: «[7891011]» -> «[7][8][9][10][11]» si 7..11 son fuentes consecutivas existentes.
+
+    Una cita legítima (p. ej. «[12]» con la fuente 12 existente) no se toca.
+    """
+    valid = {int(v) for v in valid_numbers or ()}
+    if not valid:
+        return str(text or "")
+
+    def fix(m: re.Match) -> str:
+        digits = m.group(1)
+        if int(digits) in valid:
+            return m.group(0)
+        parts = _split_digits(digits, valid)
+        return "".join(f"[{p}]" for p in parts) if parts else m.group(0)
+
+    return _GLUED.sub(fix, str(text or ""))
+
+
 def resolve(text: str, sources) -> list[dict]:
     """Fuentes realmente citadas en el texto, en el orden en que aparecen sus números."""
     by_n = {s["n"]: s for s in normalize(sources)}
     out, seen = [], set()
-    for m in re.finditer(r"(?<![\w])\[(\d{1,3})\]", str(text or "")):
+    for m in re.finditer(r"(?<![\w])\[(\d{1,3})\]", split_glued(text, by_n)):
         n = int(m.group(1))
         src = by_n.get(n)
         if src and n not in seen:
             seen.add(n)
             out.append(src)
     return out
+
+
+def shown(text: str, sources) -> list[dict]:
+    """Fuentes que se muestran bajo la respuesta: sólo las citadas; si no cita ninguna, las consultadas."""
+    return resolve(text, sources) or normalize(sources)
 
 
 def label(src: dict) -> str:

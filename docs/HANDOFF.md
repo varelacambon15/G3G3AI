@@ -14,6 +14,59 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-07 — Tanda A3 del lote 22: revisión del director (Claude Opus 5.5)
+
+Origen: conversación real del usuario con LFM2.5-8B («¿cuál es el último Qwen?»): respuesta con webs de imitación,
+se desdijo al «¿estás seguro?», la búsqueda previa buscó literalmente «¿Y por qué no buscas en internet?», fuentes no
+citadas en la lista, cita pegada «[7891011]», desplegable «Razonamiento» vacío y no sabía el tiempo de lectura.
+Dos subagentes (Sonnet) en paralelo; los cortó el límite de uso de 5 h y se retomaron al renovarse.
+
+- Revisado: la búsqueda previa sólo cambia la consulta y la condición (`is_doubt` sólo si el turno anterior fue web);
+  las fuentes se guardan con `citations.shown`; `prompt_ms` llega a la meta del mensaje.
+- **Añadido por el director:** la regla «si el usuario duda de un dato de actualidad, compruébalo con web_search» también
+  en `SMALL_AGENT_PROMPT` (profiles.py): los modelos locales pequeños (LFM2.5-8B) usan ese prompt, no `AGENT_PROMPT`.
+- Comprobado en el navegador (servidor aislado): «[7891011]» se pinta como [7][8][9][10][11], «Fuentes» lista sólo esas
+  cinco de once, sin desplegable de razonamiento vacío, pie «22.8 tok/s · leído en 41.3 s».
+- Plan: notas propias de G3 (lote 26, punto 8), pedido por el usuario en vez de conectar con Joplin.
+- **Pendiente:** probar con LFM2.5-8B real la misma conversación; ampliar `web._OFFICIAL` (mapa de dominios oficiales).
+
+## 2026-12-07 — Tanda A3 (parte citas, razonamiento y tiempos)
+
+- **Citas pegadas:** `citations.split_glued` convierte «[7891011]» en «[7][8][9][10][11]» sólo si todas las partes son
+  fuentes existentes y consecutivas (no toca «[12]» si la 12 existe). Lo usan `resolve` (Python) y `md()`/`shownSourcesFor` (JS, `core.js`).
+- **Fuentes mostradas = citadas:** `citations.shown` (guardado en la meta desde `server.py`) y `shownSourcesFor` (interfaz,
+  también en streaming) enseñan sólo las citadas; si no cita ninguna, las consultadas como antes.
+- **Razonamiento vacío:** `chat.js` ya no crea el desplegable si el razonamiento es vacío o sólo espacios (streaming y recarga).
+- **Tiempo de lectura:** `providers.py` añade `prompt_ms`/`predicted_ms` a `stats` (se guardan enteros en la meta). El pie del
+  mensaje muestra «leído en X s» (si >= 0,1 s); su tooltip y «Detalles de la respuesta» dan tokens, s, tok/s y el total de la
+  conversación. La herramienta `diagnose` añade al final las cifras de la conversación (`tools.reading_summary`, vía
+  `ToolContext.conv_stats`, una línea en `server.py`); no se tocó el prompt de sistema (caché de prefijo intacta).
+- Pruebas: `tests/test_lote22_a3_citas_tiempos.py` (el falso llama-server devuelve ahora `prompt_ms`).
+- **Pendiente:** prueba de navegador (playwright) de «sin desplegable vacío»: sólo hay comprobación estática; revisar a ojo la
+  UI; el total «leyendo» cuenta los mensajes cargados en `S.conv`.
+
+## 2026-12-07 — Tanda A3 (parte búsqueda): consulta de la búsqueda previa, dudas de actualidad y calidad de fuentes (Claude, subagente)
+
+Caso real (LFM2.5-8B): la búsqueda previa buscó literalmente «¿Como? Y por qué no buscas en internet?», el modelo se desdijo
+de memoria al dudar y las fuentes eran webs de imitación (try-qwen-ai.com, qwen.co.com).
+
+- **Consulta** (`web.presearch_query(text, previous_user_texts)`): quita peticiones/relleno («búscame en internet», «dame info
+  actual», signos) y deja el tema, máx. 200 caracteres. Si el mensaje no tiene tema propio (sin palabras de contenido) o es una
+  duda, usa el último mensaje anterior del usuario con contenido. `server.py` (sólo el bloque de búsqueda previa) la usa con los
+  mensajes de usuario de `conv["messages"]`.
+- **Dudas** (`web.is_doubt`): «¿estás seguro?», «verifícalo», «compruébalo», «no me lo creo», «eso es falso»… (mensajes ≤ 140
+  caracteres). Disparan la búsqueda previa sólo si el turno anterior usó `web_search`/`fetch_url` o el mensaje anterior cumple
+  `wants_search`. Regla nueva en `AGENT_PROMPT`: ante la duda de un dato de actualidad, volver a comprobar con la web.
+- **Fuentes** (`web.rank_results(query, results)`, pura): oficiales/de confianza arriba (huggingface.co, github.com,
+  wikipedia.org, arxiv.org, *.gov, *.edu, dominio igual a la marca, y un pequeño mapa de organizaciones conocidas, p. ej. Qwen →
+  qwen.ai, qwenlm.github.io, alibabacloud.com); imitaciones (marca + «try/ai/app…», marca en subdominio de `co.com`, TLD raro)
+  abajo con «(web no oficial)» en el título. No elimina nada. Se aplica en `web_search` (`tools.py`) y `web.format_results`.
+- **Nota de la búsqueda previa:** si la consulta pide lo «último/actual/más reciente» se añade: priorizar fuentes oficiales y
+  fechas recientes, avisar si se contradicen y abrir la oficial con `fetch_url` si no bastan los fragmentos.
+- **Pruebas:** `tests/test_lote22_a3_busqueda.py` (18, incluye integración con 3 turnos del caso real).
+- **Pendiente:** probar con LFM2.5-8B real; el mapa de organizaciones oficiales (`web._OFFICIAL`) es mínimo y habrá que ampliarlo;
+  la lista de TLD raros y afijos es heurística (posibles falsos positivos con blogs que contengan la marca + «ai/app»).
+
 ## 2026-12-07 — Tanda A1 del lote 22: revisión del director (Claude Opus 5.5, esfuerzo alto)
 
 Dos subagentes (Sonnet) en paralelo sobre archivos separados; integración y revisión del director:
