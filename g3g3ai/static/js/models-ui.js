@@ -94,6 +94,8 @@ const TOOL_UI = {
   request_folder_access: ["lock", "Pidió acceso a", "Pidiendo acceso a", "path"], app_settings: ["gear", "Ajustes", "Ajustes", "action"], team_delegate: ["users", "Delegó en", "Delegando en", "member"], diagnose: ["check", "Comprobó G3", "Comprobando G3", null], steam_games: ["cube", "Juegos de Steam", "Juegos de Steam", "query"],
   game_diagnostics: ["cube", "Diagnosticó", "Diagnosticando", "game"], generate_image: ["image", "Generó una imagen", "Generando una imagen", null], generate_music: ["mic", "Generó música", "Generando música", "prompt"], generate_video: ["play", "Generó un vídeo", "Generando un vídeo", "prompt"],
   ask_local_model: ["cpu", "Consultó el modelo local", "Consultando el modelo local", null],
+  manage_models: ["cube", "Gestionó modelos", "Gestionando modelos", "action"],
+  propose_options: ["flask", "Propuso opciones", "Preparando opciones", null],
   browser: ["globe", "Navegador", "Navegador", null],
 };
 

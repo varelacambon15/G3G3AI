@@ -354,6 +354,8 @@ async function refreshModels() {
   const logs = await api("/api/llama/logs");
   $("#llama-logs").textContent = logs.lines.join("\n");
   refreshDownloads();
+  // Al abrir Modelos: catálogo de recomendados al día y una búsqueda sin texto con los filtros guardados.
+  if (!HUB.started) { HUB.started = true; hubCatalogInfo(); hubSearch(""); }
 }
 async function loadModel(path) {
   const body = { path, ctx: +$("#p-ctx").value || null, threads: +$("#p-threads").value || null, gpu_layers: +$("#p-ngl").value || 0 };
@@ -371,7 +373,8 @@ async function loadModel(path) {
   }, 1500);
 }
 // --- Buscador de modelos (Hugging Face) ------------------------------------------------------
-const HUB = { results: [], shown: 20, budget: null };
+const HUB = { results: [], cursor: null, hasMore: false, budget: null, seen: 0, loading: false };
+const HUB_STORE = "hub-filters";
 const fmtNum = (n) => n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, "") + " M" : n >= 1e3 ? Math.round(n / 1e3) + " k" : String(n || 0);
 function ago(iso) {
   if (!iso) return "";
@@ -382,11 +385,26 @@ function ago(iso) {
   if (d < 365) return `hace ${Math.round(d / 30)} meses`;
   return `hace ${(d / 365).toFixed(1).replace(".0", "")} años`;
 }
+const fmtDate = (iso) => {
+  if (!iso) return "";
+  try { return new Date(iso).toLocaleDateString("es-ES", { day: "numeric", month: "long", year: "numeric" }); }
+  catch { return iso; }
+};
 async function hubBudget() {
   if (HUB.budget == null) {
     try { HUB.budget = (await api("/api/hardware")).recommendation.summary.budget_gb; } catch { HUB.budget = 0; }
   }
   return HUB.budget;
+}
+async function hubCatalogInfo() {
+  try {
+    const d = await api("/api/models/catalog");
+    if (d.updated) {
+      $("#hub-updated").textContent = `Recomendaciones actualizadas el ${fmtDate(d.updated)}`;
+      return d;
+    }
+  } catch { /* sin red se queda la copia incluida */ }
+  return null;
 }
 function fitInfo(gb) {
   if (!gb || !HUB.budget) return null;
@@ -394,50 +412,137 @@ function fitInfo(gb) {
   if (gb <= HUB.budget) return h("span", { class: "badge warn", title: `~${gb} GB de ${HUB.budget} GB disponibles` }, "justo");
   return h("span", { class: "badge bad", title: `~${gb} GB; este ordenador tiene ~${HUB.budget} GB disponibles` }, "no cabe");
 }
-const sizeBucket = (r) => !r.params ? "" : r.params <= 2 ? "xs" : r.params <= 4.5 ? "s" : r.params <= 9.5 ? "m" : r.params <= 15 ? "l" : "xl";
-const CAP_BADGE = { vision: "visión", code: "código", reasoning: "razonamiento", image: "imágenes" };
+const CAP_BADGE = { vision: "visión", code: "código", reasoning: "razonamiento", image: "imágenes",
+  chat: "chat", tools: "herramientas", embeddings: "embeddings", voice: "voz" };
 
-$("#hub-search").addEventListener("submit", (e) => { e.preventDefault(); hubSearch($("#hub-q").value.trim()); });
-$("#hub-sort").addEventListener("change", () => { if ($("#hub-q").value.trim()) hubSearch($("#hub-q").value.trim()); });
-["f-size", "f-vision", "f-code", "f-reason", "f-fits", "f-order"].forEach((id) =>
-  $("#" + id).addEventListener("change", () => { HUB.shown = 20; renderHub(); }));
-$$(".hub-explore [data-q]").forEach((b) => b.addEventListener("click", () => {
-  $("#hub-q").value = b.dataset.q;
-  $("#f-vision").checked = b.dataset.cap === "vision"; $("#f-code").checked = b.dataset.cap === "code";
-  $("#f-reason").checked = b.dataset.cap === "reasoning"; $("#f-size").value = b.dataset.size || "";
-  hubSearch(b.dataset.q);
+// Filtros: se leen de los controles, se guardan y se convierten en chips quitables.
+function hubFilters() {
+  const v = (id) => ($("#" + id)?.value || "");
+  return {
+    size: v("f-size"), type: v("f-type"), family: v("f-family"), author: v("f-author"),
+    quant: v("f-quant"), license: v("f-license"), language: v("f-lang"), updated: v("f-updated"),
+    fits: !!$("#f-fits")?.checked, gb_min: v("f-gb-min"), gb_max: v("f-gb-max"),
+    capabilities: $$(".f-cap").filter((c) => c.checked).map((c) => c.dataset.cap),
+  };
+}
+function hubApplyFilters(f) {
+  if (!f) return;
+  for (const key of ["size", "type", "family", "author", "quant", "license", "language", "updated"]) {
+    const id = { language: "f-lang" }[key] || "f-" + key;
+    if ($("#" + id)) $("#" + id).value = f[key] || "";
+  }
+  if ($("#f-fits")) $("#f-fits").checked = !!f.fits;
+  if ($("#f-gb-min")) $("#f-gb-min").value = f.gb_min || "";
+  if ($("#f-gb-max")) $("#f-gb-max").value = f.gb_max || "";
+  const caps = new Set(f.capabilities || []);
+  $$(".f-cap").forEach((c) => { c.checked = caps.has(c.dataset.cap); });
+}
+function hubSaveFilters() { store.set(HUB_STORE, hubFilters()); }
+function hubClearFilters() {
+  ["f-size", "f-type", "f-family", "f-author", "f-quant", "f-license", "f-lang", "f-updated"].forEach((id) => {
+    if ($("#" + id)) $("#" + id).value = "";
+  });
+  if ($("#f-fits")) $("#f-fits").checked = false;
+  if ($("#f-gb-min")) $("#f-gb-min").value = "";
+  if ($("#f-gb-max")) $("#f-gb-max").value = "";
+  $$(".f-cap").forEach((c) => { c.checked = false; });
+  hubSaveFilters();
+}
+function renderHubChips() {
+  const box = $("#hub-chips"); if (!box) return;
+  box.innerHTML = "";
+  const f = hubFilters();
+  const labels = {
+    size: { xs: "≤ 2B", s: "3–4B", m: "7–9B", l: "12–14B", xl: "20–35B", xxl: "> 35B" },
+    type: { dense: "Denso", moe: "MoE" },
+    author: { official: "Oficiales", unsloth: "unsloth", bartowski: "bartowski", "ggml-org": "ggml-org" },
+    quant: { Q4_K_M: "Q4_K_M", Q5Q6: "Q5/Q6", Q8: "Q8", IQ: "IQ" },
+    license: { open: "Licencia abierta", conditional: "Con condiciones" },
+    language: { es: "Español", multilingual: "Multilingüe" },
+    updated: { week: "Última semana", month: "Último mes", "3months": "Últimos 3 meses", year: "Último año" },
+  };
+  const chip = (text, clear) => box.append(h("span", { class: "chip" }, text,
+    h("button", { type: "button", title: "Quitar filtro", "aria-label": "Quitar filtro", onclick: () => { clear(); hubSaveFilters(); hubSearch(); } }, "×")));
+  if (f.fits) chip("Cabe en este equipo", () => { $("#f-fits").checked = false; });
+  for (const key of ["size", "type", "family", "author", "quant", "license", "language", "updated"]) {
+    if (!f[key]) continue;
+    const text = labels[key]?.[f[key]] || f[key];
+    chip(text, () => { const id = key === "language" ? "f-lang" : "f-" + key; $("#" + id).value = ""; });
+  }
+  for (const cap of f.capabilities) chip(CAP_BADGE[cap] || cap, () => {
+    const box2 = $$(".f-cap").find((c) => c.dataset.cap === cap); if (box2) box2.checked = false;
+  });
+  if (f.gb_min || f.gb_max) chip(`GB: ${f.gb_min || "0"}–${f.gb_max || "∞"}`, () => {
+    if ($("#f-gb-min")) $("#f-gb-min").value = ""; if ($("#f-gb-max")) $("#f-gb-max").value = "";
+  });
+}
+
+$("#hub-search").addEventListener("submit", (e) => { e.preventDefault(); hubSearch(); });
+$("#hub-sort").addEventListener("change", () => hubSearch());
+$$("#hub-filters select, #hub-filters input, #f-caps input").forEach((el) =>
+  el.addEventListener("change", () => { hubSaveFilters(); hubSearch(); }));
+$("#hub-clear").addEventListener("click", () => { hubClearFilters(); hubSearch(); });
+$$(".hub-explore [data-cap], .hub-explore [data-size], .hub-explore [data-type]").forEach((b) => b.addEventListener("click", () => {
+  hubClearFilters();
+  if ($("#hub-q")) $("#hub-q").value = "";
+  if (b.dataset.cap) { const c = $$(".f-cap").find((x) => x.dataset.cap === b.dataset.cap); if (c) c.checked = true; }
+  if (b.dataset.size && $("#f-size")) $("#f-size").value = b.dataset.size;
+  if (b.dataset.type && $("#f-type")) $("#f-type").value = b.dataset.type;
+  hubSaveFilters(); hubSearch();
 }));
+hubApplyFilters(store.get(HUB_STORE, null));
 
-async function hubSearch(q) {
-  if (!q) { $("#hub-q").focus(); return; }
-  const ul = $("#hub-results"); ul.innerHTML = ""; ul.append(h("li", {}, skeleton(4)));
-  $("#hub-count").textContent = "";
+async function hubSearch(q, more = false) {
+  if (HUB.loading) return;
+  const query = q === undefined ? ($("#hub-q").value || "").trim() : String(q || "").trim();
+  const ul = $("#hub-results");
+  if (!more) {
+    HUB.results = []; HUB.cursor = null; HUB.hasMore = false;
+    ul.innerHTML = ""; ul.append(h("li", {}, skeleton(4)));
+    $("#hub-count").textContent = "";
+  }
+  HUB.loading = true;
   await hubBudget();
+  const f = hubFilters();
+  const params = {
+    q: query, sort: $("#hub-sort").value, author: f.author, family: f.family,
+    size: f.size, type: f.type, cap: f.capabilities.join(","), quant: f.quant,
+    license: f.license, language: f.language, updated: f.updated,
+    fits: f.fits ? "1" : "", gb_min: f.gb_min, gb_max: f.gb_max,
+    budget_gb: HUB.budget || "", limit: 40,
+  };
+  if (more && HUB.cursor) params.cursor = HUB.cursor;
   try {
-    HUB.results = await api("/api/hub/search?" + qs({ q, sort: $("#hub-sort").value }));
-    HUB.shown = 20; $("#hub-filters").classList.remove("hidden"); renderHub();
-  } catch (e) { ul.innerHTML = ""; ul.append(h("li", { class: "error" }, e.message)); }
+    const r = await api("/api/hub/search/filtered?" + qs(params));
+    HUB.results = more ? [...HUB.results, ...r.results] : r.results;
+    HUB.cursor = r.cursor; HUB.hasMore = r.has_more; HUB.seen = r.seen || HUB.results.length;
+    renderHub();
+  } catch (e) {
+    if (!more) { ul.innerHTML = ""; ul.append(h("li", { class: "error" }, e.message)); }
+    else toast(e.message, 7000);
+  } finally {
+    HUB.loading = false;
+  }
 }
 
 function renderHub() {
   const ul = $("#hub-results"); ul.innerHTML = "";
-  const size = $("#f-size").value, needs = [["f-vision", "vision"], ["f-code", "code"], ["f-reason", "reasoning"]]
-    .filter(([id]) => $("#" + id).checked).map(([, c]) => c);
-  let list = HUB.results.filter((r) =>
-    (!size || (size === "moe" ? r.moe : sizeBucket(r) === size)) &&
-    needs.every((c) => r.caps.includes(c)) &&
-    (!$("#f-fits").checked || (r.est_gb && HUB.budget && r.est_gb <= HUB.budget)));
-  const order = $("#f-order").value;
-  if (order === "small") list = [...list].sort((a, b) => (a.params ?? 1e9) - (b.params ?? 1e9));
-  if (order === "big") list = [...list].sort((a, b) => (b.params ?? -1) - (a.params ?? -1));
-  if (order === "recent") list = [...list].sort((a, b) => new Date(b.updated || 0) - new Date(a.updated || 0));
-  $("#hub-count").textContent = HUB.results.length
-    ? `${list.length} de ${HUB.results.length} resultados` + (HUB.budget ? ` · memoria disponible en este ordenador: ~${HUB.budget} GB` : "") : "";
+  renderHubChips();
+  const list = HUB.results;
+  $("#hub-count").textContent = list.length
+    ? `${list.length} resultados` + (HUB.hasMore ? " (hay más)" : "")
+      + (HUB.budget ? ` · memoria disponible en este ordenador: ~${HUB.budget} GB` : "")
+    : "";
   if (!list.length) {
-    ul.append(h("li", { class: "muted" }, HUB.results.length ? "Ningún resultado con estos filtros." : "Sin resultados. Prueba con otro nombre (p.ej. «qwen», «gemma», «llama»)."));
+    const f = hubFilters();
+    const anyFilter = f.fits || f.size || f.type || f.family || f.author || f.quant || f.license
+      || f.language || f.updated || f.gb_min || f.gb_max || f.capabilities.length;
+    ul.append(h("li", { class: "muted" }, anyFilter
+      ? "Ningún resultado con estos filtros. Prueba a quitar alguno o pulsa «Limpiar filtros»."
+      : "Sin resultados. Prueba con otro nombre (p.ej. «qwen», «gemma», «llama»)."));
     return;
   }
-  for (const r of list.slice(0, HUB.shown)) {
+  for (const r of list) {
     const files = h("div", { class: "repo-files hidden" });
     const sizeLabel = r.params ? (r.moe && r.active ? `${r.params}B (${r.active}B activos)` : `${r.params}B`) : null;
     ul.append(h("li", { class: "hub-item" },
@@ -447,17 +552,19 @@ function renderHub() {
           sizeLabel ? h("span", { class: "badge" }, sizeLabel) : null,
           r.moe ? h("span", { class: "badge", title: "Mezcla de expertos: rápido para su tamaño" }, ico("bolt"), " MoE") : null,
           r.caps.map((c) => h("span", { class: "badge" }, CAP_BADGE[c] || c)),
+          r.license ? h("span", { class: "badge", title: "Licencia" }, r.license) : null,
           r.est_gb ? h("span", { class: "badge", title: "Tamaño aproximado en Q4_K_M" }, `~${r.est_gb} GB`) : null,
           fitInfo(r.est_gb),
           r.downloaded ? h("span", { class: "badge ok" }, ico("check"), " descargado") : null),
-        h("div", { class: "sub" }, `${fmtNum(r.downloads)} descargas · ${fmtNum(r.likes)} favoritos` + (r.updated ? ` · actualizado ${ago(r.updated)}` : ""))),
+        h("div", { class: "sub" }, `${fmtNum(r.downloads)} descargas · ${fmtNum(r.likes)} favoritos`
+          + (r.released ? ` · publicado ${ago(r.released)}` : r.updated ? ` · actualizado ${ago(r.updated)}` : ""))),
       h("div", { class: "hub-actions" },
         h("button", { class: "ghost small", onclick: (e) => toggleRepo(r, files, e.target) }, "Ver archivos"),
         h("a", { class: "ghost small btn-like", href: r.url, target: "_blank", rel: "noopener", title: "Abrir en Hugging Face", "aria-label": "Abrir en Hugging Face" }, ico("external"))),
       files));
   }
-  if (list.length > HUB.shown) ul.append(h("li", { class: "hub-more" },
-    h("button", { class: "ghost", onclick: () => { HUB.shown += 20; renderHub(); } }, `Mostrar más (${list.length - HUB.shown})`)));
+  if (HUB.hasMore) ul.append(h("li", { class: "hub-more" },
+    h("button", { class: "ghost", onclick: () => hubSearch(undefined, true) }, "Cargar más")));
 }
 
 async function toggleRepo(r, box, btn) {

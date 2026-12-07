@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import model_catalog
+
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 GB = 1024 ** 3
 
@@ -493,30 +495,42 @@ TIERS = [
 ]
 
 
-# Modelos concretos que se ofrecen con un clic según lo que cabe (repos oficiales o de unsloth, Q4_K_M).
-# (nombre, repositorio, GB aproximados en Q4_K_M, ve imágenes, para qué)
-PICKS = {
-    "qwen35-4b": ("Qwen3.5 4B", "unsloth/Qwen3.5-4B-GGUF", 2.7, False, "Rápido y al día. Chat, resúmenes y correo."),
-    "qwen3-4b": ("Qwen3 4B", "Qwen/Qwen3-4B-GGUF", 2.5, False, "Rápido. Chat, resúmenes y correo."),
-    "qwen3-8b": ("Qwen3 8B", "Qwen/Qwen3-8B-GGUF", 5.0, False, "Equilibrado. Usa bien las herramientas del agente."),
-    "qwen3-14b": ("Qwen3 14B", "Qwen/Qwen3-14B-GGUF", 9.0, False, "El más capaz que va fluido sin gráfica. Recomendado para el agente."),
-    "qwen3-30b-a3b": ("Qwen3 30B-A3B", "Qwen/Qwen3-30B-A3B-GGUF", 18.6, False, "Muy capaz y rápido para su tamaño (MoE)."),
-    "qwen35-35b-a3b": ("Qwen3.5 35B-A3B", "unsloth/Qwen3.5-35B-A3B-GGUF", 20.5, False,
-                       "Lo más potente que cabe en 32 GB sin ir a tironos (MoE)."),
-    "qwen3-30b": ("Qwen3 30B-A3B", "Qwen/Qwen3-30B-A3B-GGUF", 18.6, False, "Muy capaz y rápido para su tamaño (MoE)."),
-    "qwen3-32b": ("Qwen3 32B", "Qwen/Qwen3-32B-GGUF", 19.8, False, "Máxima calidad en local (denso: lento sin gráfica)."),
-    "gemma3-4b": ("Gemma 3 4B · ve imágenes", "unsloth/gemma-3-4b-it-GGUF", 3.3, True, "Entiende fotos y capturas."),
-    "gemma3-12b": ("Gemma 3 12B · ve imágenes", "unsloth/gemma-3-12b-it-GGUF", 8.1, True, "Entiende fotos, capturas y documentos."),
-    "gemma3-27b": ("Gemma 3 27B · ve imágenes", "unsloth/gemma-3-27b-it-GGUF", 17.3, True, "Visión de máxima calidad."),
-}
-TIER_PICKS = {
-    "4b": ["qwen35-4b", "gemma3-4b"],
-    "8b": ["qwen3-8b", "qwen35-4b", "gemma3-4b"],
-    "14b": ["qwen3-14b", "qwen3-8b", "gemma3-12b"],
-    "moe": ["qwen3-30b-a3b", "qwen35-4b", "gemma3-12b"],
-    "moe35": ["qwen35-35b-a3b", "qwen3-30b-a3b", "qwen35-4b"],
-    "32b": ["qwen3-32b", "qwen3-30b-a3b", "gemma3-27b"],
-}
+# Modelos concretos que se ofrecen con un clic: salen del catálogo actualizable
+# (`g3g3ai/model_catalog.json`). PICKS y TIER_PICKS se mantienen como diccionarios con el
+# formato de siempre para no romper a quien ya los consume.
+TIER_ORDER = [t[0] for t in TIERS]
+
+
+def _catalog_models() -> list[dict]:
+    return [m for m in model_catalog.load().get("models", []) if m.get("tier") in TIER_ORDER]
+
+
+def _tier_rank(model: dict) -> tuple:
+    """Ordena por nivel (mayor primero), luego el modelo por defecto y luego su calidad."""
+    return (TIER_ORDER.index(model["tier"]), bool(model.get("default")), float(model.get("rank") or 0))
+
+
+def _build_picks() -> tuple[dict, dict]:
+    """(PICKS, TIER_PICKS) a partir del catálogo, con el formato de siempre."""
+    models = _catalog_models()
+    picks = {m["id"]: (m["name"], m["repo"], m["gb"], "vision" in (m.get("caps") or []), m.get("why", ""))
+             for m in models}
+    tier_picks: dict[str, list[str]] = {}
+    for key in TIER_ORDER:
+        mem = next((t[2] for t in TIERS if t[0] == key), 0)
+        limit = TIER_ORDER.index(key)
+        # Un modelo mucho más grande que el nivel no se ofrece en él (aunque sea mejor).
+        cands = [m for m in models if TIER_ORDER.index(m["tier"]) <= limit
+                 and float(m.get("min_ram_gb") or 0) <= mem + 8]
+        cands.sort(key=_tier_rank, reverse=True)
+        # Los modelos propios del nivel van delante; el resto completa hasta tres.
+        own = [m for m in cands if m["tier"] == key]
+        rest = [m for m in cands if m["tier"] != key]
+        tier_picks[key] = [m["id"] for m in (own + rest)[:3]] or ([models[0]["id"]] if models else [])
+    return picks, tier_picks
+
+
+PICKS, TIER_PICKS = _build_picks()
 
 
 _vulkan_cache: dict = {"t": 0.0, "v": False}
@@ -543,16 +557,74 @@ def vulkan_installed() -> bool:
     return found
 
 
+def _pick_public(m: dict) -> dict:
+    """Modelo del catálogo con los campos que consume la interfaz (mismo formato que `picks_for`)."""
+    return {"id": m["id"], "name": m["name"], "repo": m["repo"], "gb": m["gb"],
+            "vision": "vision" in (m.get("caps") or []), "why": m.get("why", ""),
+            "params": m.get("params"), "active": m.get("active"), "moe": bool(m.get("moe")),
+            "caps": list(m.get("caps") or []), "license": m.get("license", ""),
+            "min_ram_gb": m.get("min_ram_gb"), "tier": m.get("tier"), "rank": m.get("rank", 0)}
+
+
 def picks_for(tier_key: str) -> list[dict]:
-    return [{"id": k, "name": PICKS[k][0], "repo": PICKS[k][1], "gb": PICKS[k][2], "vision": PICKS[k][3], "why": PICKS[k][4]}
-            for k in TIER_PICKS.get(tier_key, TIER_PICKS["4b"])]
+    """Mejor opción y dos alternativas para un nivel de memoria, leídas del catálogo actual."""
+    models = _catalog_models()
+    by_id = {m["id"]: m for m in models}
+    tier_picks = _build_picks()[1]
+    ids = tier_picks.get(tier_key) or tier_picks.get("4b") or []
+    return [_pick_public(by_id[i]) for i in ids if i in by_id]
 
 
 def _gb(n: int) -> float:
     return round(n / GB, 1)
 
 
-def recommend(hw: dict) -> dict:
+def _catalog_fits(m: dict, budget_gb: float, ram_total: float, capabilities, max_gb) -> bool:
+    """¿Cabe este modelo en el presupuesto y cumple las capacidades y el tope pedidos?"""
+    if float(m.get("gb") or 0) > budget_gb + 0.01:
+        return False
+    if ram_total and float(m.get("min_ram_gb") or 0) > ram_total + 0.01:
+        return False
+    if max_gb and float(m.get("gb") or 0) > float(max_gb) + 0.01:
+        return False
+    if capabilities:
+        have = set(m.get("caps") or [])
+        if not set(capabilities) <= have:
+            return False
+    return True
+
+
+def _levels(main_index: int, budget_gb: float, ram_total: float, capabilities, max_gb) -> dict:
+    """Para cada nivel que cabe: mejor opción, dos alternativas y el motivo."""
+    models = _catalog_models()
+    limit = main_index
+    cands = [m for m in models if TIER_ORDER.index(m["tier"]) <= limit]
+    out: dict[str, dict] = {}
+    for key, label, mem, _searches in TIERS[:limit + 1]:
+        own = [m for m in cands if m["tier"] == key]
+        rest = [m for m in cands if m["tier"] != key]
+        own.sort(key=lambda m: (bool(m.get("default")), float(m.get("rank") or 0)), reverse=True)
+        rest.sort(key=lambda m: float(m.get("rank") or 0), reverse=True)
+        fitting = [m for m in own + rest if _catalog_fits(m, budget_gb, ram_total, capabilities, max_gb)]
+        best = fitting[0] if fitting else None
+        if best:
+            reason = (f"{best['name']}: ~{best['gb']} GB y pide {best.get('min_ram_gb')} GB de RAM. "
+                      f"{best.get('why') or ''}").strip()
+        else:
+            reason = "Ningún modelo del catálogo cumple estos filtros en este nivel."
+        out[key] = {"tier": label, "memory_gb": mem, "best": _pick_public(best) if best else None,
+                    "alternatives": [_pick_public(m) for m in fitting[1:3]], "reason": reason}
+    return out
+
+
+def recommend(hw: dict, capabilities: list[str] | None = None, max_gb: float | None = None) -> dict:
+    """Recomendación para un equipo: nivel, dónde va, ajustes y modelos concretos del catálogo.
+
+    `capabilities` limita a modelos con todas esas capacidades (`chat`, `tools`, `vision`, `code`,
+    `reasoning`, `embeddings`). `max_gb` pone un tope al tamaño del archivo descargado.
+    Devuelve, además de lo de siempre, `levels` (mejor opción y dos alternativas por nivel) y
+    `next_step` (el salto siguiente desde Gemma 4 E2B, si el equipo puede con algo mejor).
+    """
     ram = _gb(hw.get("ram", 0))
     cpu = hw.get("cpu", {})
     flags = set(cpu.get("flags", []))
@@ -652,13 +724,36 @@ def recommend(hw: dict) -> dict:
     vision = ("gemma 4b gguf" if main[0] == "4b" else "qwen vl gguf")
     # Con gráfica integrada la memoria útil es la compartida (RAM × 0,75, sin pasarse de la libre), no la «VRAM».
     ram_budget = min(ram * 0.75, ram_free) if integrated else ram_free
+    budget = round(max(vram - 0.5, ram_budget), 1)
+    main_index = TIER_ORDER.index(main[0])
+    levels = _levels(main_index, budget, ram, capabilities, max_gb)
+    # El «mejor» de todos los que caben hasta el nivel recomendado (más memoria nunca baja la elección).
+    fitting = [m for m in _catalog_models() if TIER_ORDER.index(m["tier"]) <= main_index
+               and _catalog_fits(m, budget, ram, capabilities, max_gb)]
+    best = max(fitting, key=lambda m: float(m.get("rank") or 0)) if fitting else None
+    e2b = next((m for m in _catalog_models() if m["id"] == "gemma4-e2b"), None)
+    next_step = None
+    if e2b and best and float(best.get("rank") or 0) > float(e2b.get("rank") or 0):
+        jump = best
+    else:
+        # Aunque no quepa con el margen conservador, el siguiente escalón desde el E2B es el E4B.
+        better = [m for m in _catalog_models()
+                  if e2b and float(m.get("rank") or 0) > float(e2b.get("rank") or 0)
+                  and float(m.get("min_ram_gb") or 0) <= ram
+                  and (not max_gb or float(m.get("gb") or 0) <= float(max_gb))
+                  and (not capabilities or set(capabilities) <= set(m.get("caps") or []))]
+        jump = min(better, key=lambda m: float(m.get("rank") or 0)) if better else None
+    if jump:
+        next_step = {"from": "Gemma 4 E2B", "model": _pick_public(jump),
+                     "message": f"Tu equipo puede con algo mejor: {jump['name']} (~{jump['gb']} GB). "
+                                f"{jump.get('why') or ''}".strip()}
     return {
         "summary": {
             "cpu": cpu.get("name") or hw.get("soc") or "Procesador", "cores": cpu.get("cores"), "threads": cpu.get("threads"),
             "ram_gb": ram, "gpu": gpu["name"] if gpu else (integrated["name"] if integrated else "ninguna"),
             "vram_gb": vram, "arch": hw.get("arch"), "soc": hw.get("soc"),
             # memoria que puede ocupar un modelo: la de la gráfica dedicada o la compartida/de la RAM
-            "budget_gb": round(max(vram - 0.5, ram_budget), 1),
+            "budget_gb": budget,
         },
         "main": {"tier": main[1], "where": where, "searches": searches},
         "fast": {"tier": fast[1], "searches": fast[3]} if fast else None,
@@ -667,6 +762,10 @@ def recommend(hw: dict) -> dict:
         "quant": "Q4_K_M",
         "vision_search": vision,
         "picks": picks_for(main[0]),
+        "levels": levels,
+        "best": _pick_public(best) if best else None,
+        "next_step": next_step,
+        "filters": {"capabilities": list(capabilities or []), "max_gb": max_gb},
         "images": images,
         "notes": notes,
     }

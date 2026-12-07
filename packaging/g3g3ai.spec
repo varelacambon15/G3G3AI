@@ -56,6 +56,7 @@ a = Analysis(
     [str(ROOT / "run_desktop.py")],
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "g3g3ai" / "static"), "g3g3ai/static"),
+           (str(ROOT / "g3g3ai" / "model_catalog.json"), "g3g3ai"),
            (str(ROOT / "browser-extension"), "browser-extension"),
            (str(ROOT / "packaging" / "icon.png"), "packaging")] + extra_datas,
     binaries=extra_bins,

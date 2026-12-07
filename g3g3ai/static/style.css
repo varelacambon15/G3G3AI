@@ -391,6 +391,11 @@ body.code-sheet-open #view-chat > #code-panel { display: none; }   /* el origina
 .chip-btn:hover { background: var(--hover); }
 .hub-filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); margin-bottom: 6px; }
 .hub-filters select { padding: 5px 8px; font-size: 13.5px; }
+.hub-caps { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin: 6px 2px 8px; font-size: 13.5px; }
+.gb-range { display: inline-flex; gap: 6px; align-items: center; font-size: 13.5px; }
+.gb-range input { width: 72px; padding: 5px 8px; }
+.hub-chips-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 2px 0 4px; }
+.hub-chips-row .chips { margin-bottom: 0; }
 .small-text { font-size: 12.5px; margin: 6px 2px; }
 .hub-item { align-items: flex-start !important; }
 .hub-title { overflow-wrap: anywhere; }
@@ -959,6 +964,23 @@ code.path-link:hover { background: var(--hover); }
 .tp-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .tp-acts button { display: inline-flex; align-items: center; gap: 4px; }
 .tp-acts svg { width: 14px; height: 14px; }
+
+/* Tarjetas con botones del chat (lote 20b): propuestas de la IA y resultados de manage_models.
+   En fila: se desplazan en horizontal en móvil. Reutilizan los estilos tp-* de la propuesta de equipo. */
+.opt-cards { display: flex; gap: 10px; overflow-x: auto; padding: 4px 0 8px; margin: 8px 0;
+  scroll-snap-type: x proximity; }
+.opt-card { flex: none; width: min(300px, 84vw); scroll-snap-align: start; border: 1px solid var(--border);
+  border-radius: 12px; background: var(--panel); padding: 11px 12px; display: flex; flex-direction: column; gap: 8px; }
+.opt-card .tp-head b { font-size: 14px; overflow-wrap: anywhere; }
+.opt-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.opt-badges .tp-badge { margin-left: 0; }
+.opt-bullets { margin: 0; padding-left: 16px; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+.opt-card.chosen { opacity: 0.62; }
+.opt-btn-done { font-size: 12px; color: var(--muted); text-decoration: line-through;
+  padding: 3px 6px; overflow-wrap: anywhere; }
+.opt-downloading { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.opt-confirm { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.opt-danger { border-color: var(--danger); color: var(--danger); }
 
 /* Actualizaciones */
 .update-btn { margin: 6px 10px 0; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; border: 1px solid #e2703a66;

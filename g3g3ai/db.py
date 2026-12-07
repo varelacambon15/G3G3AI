@@ -632,5 +632,32 @@ class DB:
     def update_message_meta(self, message_id: int, meta: dict) -> None:
         self._q("UPDATE messages SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), message_id))
 
+    def message_with_meta(self, message_id: int) -> dict | None:
+        """(conv_id, meta) de un mensaje concreto, para las tarjetas con botones del chat."""
+        row = self._q("SELECT conv_id, meta FROM messages WHERE id=?", (message_id,)).fetchone()
+        if not row:
+            return None
+        return {"conv_id": row["conv_id"], "meta": json.loads(row["meta"] or "{}")}
+
+    def mark_card_choice(self, message_id: int, card_id: str, button_id: str, label: str) -> bool:
+        """Guarda qué opción eligió el usuario en una tarjeta (sobrevive al reabrir la conversación).
+
+        Devuelve False si la tarjeta o el botón no existen o si esa tarjeta ya tenía una opción elegida."""
+        row = self._q("SELECT meta FROM messages WHERE id=?", (message_id,)).fetchone()
+        if not row:
+            return False
+        meta = json.loads(row["meta"] or "{}")
+        for card in meta.get("option_cards") or []:
+            if card.get("id") != card_id:
+                continue
+            if card.get("chosen"):
+                return False
+            if not any(b.get("id") == button_id for b in card.get("buttons") or []):
+                return False
+            card["chosen"] = {"button": button_id, "label": str(label or "")[:80], "at": time.time()}
+            self._q("UPDATE messages SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), message_id))
+            return True
+        return False
+
     def set_summary(self, cid: str, summary: str, upto: int) -> None:
         self._q("UPDATE conversations SET summary=?, summary_upto=? WHERE id=?", (summary, upto, cid))

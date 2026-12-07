@@ -357,12 +357,20 @@ Los atajos se pueden cambiar o dejar vacíos en Ajustes → General (opciones av
 
 - Escribe directamente: si el modelo local no está cargado, se carga solo (el último que usaste).
 - En **Modelos → Recomendados para tu equipo**, «Descargar y usar» baja el modelo adecuado y lo deja listo. Con gráfica integrada y 24 GB o más se recomienda el motor Vulkan con todas las capas, y **«Probar Vulkan»** mide CPU frente a gráfica antes de dejarlo aplicado.
+- El buscador de **Modelos** funciona sin escribir: filtra por «cabe en este equipo», tamaño (parámetros y GB), denso/MoE, capacidad (chat, herramientas, visión, código, razonamiento, embeddings, voz), familia, autor, cuantización, licencia, idioma y fecha, con chips quitables, «Limpiar filtros», «Cargar más» y los últimos filtros recordados. Las recomendaciones se actualizan solas desde GitHub (como mucho una vez al día) sin sacar versión.
 - Mientras carga verás el progreso real (tensores, capas en GPU) y «🩺 ¿Por qué va lento?» te enseña los tok/s del último turno, el motor, el contexto y la RAM, con botones para bajar capas o contexto.
 - Las descargas se reanudan solas tras un reinicio, los archivos a medias aparecen con **Continuar** y los cortes de red se reintentan con un mensaje claro.
 - Si no usas el modelo, puedes liberarlo solo tras N minutos de inactividad (Ajustes → Modelos locales).
 - Cuando la pregunta pide o necesita información actual, los modelos locales reciben los resultados de la búsqueda sin tener que pedírselo (y sin buscar en preguntas que no lo necesitan).
 - Las fotos y capturas se leen con OCR aunque el modelo no vea imágenes.
 - Los ajustes se guardan solos.
+
+### 🗣 Gestionar modelos hablando y tarjetas con botones
+
+- Pide cosas como «recomiéndame un modelo para programar», «busca modelos con visión de 8 a 12B», «descarga el segundo», «usa este modelo solo en esta conversación» o «borra el que va lento»: la IA lo hace con su herramienta de modelos (recomendar según tu equipo, buscar con filtros, listar lo descargado y lo de la nube, descargar, cargar, liberar, cambiar el modelo de la conversación o por defecto, y borrar).
+- Los resultados llegan como **tarjetas** en fila (se desplazan en horizontal en el móvil) con insignias (Cabe, visión, MoE, Recomendado), tamaño, tok/s medidos y **botones**: «Descargar» (el estado cambia en vivo: Descargando 45 % → Cargar), «Usar en esta conversación», «Poner por defecto», «Ver ficha» y «Borrar» (solo en la lista de descargados).
+- **Pulsar un botón es tu confirmación** de esa acción concreta; la única excepción es «Borrar» fuera de Control total, que pregunta una vez más en la propia tarjeta. En modos que preguntan, descargar/cargar/liberar/usar/borrar muestran antes la tarjeta de confirmación de siempre; en **Control total** lo hace solo, salvo una descarga que dejaría el disco con menos de 5 GB libres (o que no cabe): esa se pregunta siempre.
+- La IA también puede **proponer opciones en tarjetas** para cualquier tema (planes, alternativas, configuraciones): hasta 6 tarjetas con título, insignias, viñetas y hasta 3 botones. Un botón puede enviar una respuesta elegida o ejecutar un cambio que se muestra antes de pulsar («Cambiará: temperatura → 0,3»). Una vez eliges, las demás quedan atenuadas con «Elegiste: …» y queda guardado para cuando vuelvas a abrir la conversación.
 
 ### 📁 Proyectos
 

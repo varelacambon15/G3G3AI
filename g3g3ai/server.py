@@ -2464,6 +2464,17 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         return "\n\n".join(x for x in (base, model_line, persona_text, ARTIFACT_NOTE, features, proj_text, mem_text,
                                         skills_text, ctx.system_hint() if ctx else "", no_agent) if x)
 
+    async def hw_probe():
+        """Hardware del equipo, con la caché que ya usa la interfaz (para manage_models)."""
+        hw = hw_cache.get("hw")
+        if hw is None:
+            hw_cache["hw"] = hw = await asyncio.to_thread(hardware.detect)
+        return hw
+
+    def conv_model_update(cid_: str, provider: str, model: str):
+        """Cambio de modelo de una conversación hecho por la IA (manage_models, acción use)."""
+        db.update_conversation(cid_, provider=provider, model=model)
+
     @app.get("/api/conversations/{cid}/context")
     async def conversation_context(cid: str, provider: str = LOCAL_PROVIDER, model: str = "",
                                    agent: bool = False, mode: str = "normal"):
@@ -2860,6 +2871,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     return "\n\n---\n\n".join(lines)
                 tc.project_search = _project_search
             tc.model_choices = model_choices()
+            tc.models_hub = hub
+            tc.models_llama = llama
+            tc.hw_probe = hw_probe
+            tc.conversation_update = conv_model_update
             tc.cloud = chosen_pid != LOCAL_PROVIDER
             tc.vision = builder.supports_vision(chosen_pid)   # la captura del navegador se le enseña si ve imágenes
             tc.compact_specs = chosen_pid == LOCAL_PROVIDER
@@ -3099,6 +3114,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             made: list[str] = []
             out_files: list[str] = []
             team_props: list[dict] = []
+            card_props: list[dict] = []   # tarjetas con botones (propose_options y manage_models)
             todos: list = []
             finish = None
             forced_stop = False
@@ -3313,6 +3329,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                 out_files.append(ev["path"])
                             elif ev["type"] == "team_proposal":
                                 team_props.append(ev["team"])
+                            elif ev["type"] == "option_cards":
+                                card_props.extend(ev["cards"])
                             elif ev["type"] == "stats":
                                 stats.update({k: v for k, v in ev.items() if v is not None and k != "type"})
                                 if pid == LOCAL_PROVIDER:
@@ -3390,7 +3408,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                             "stats": stats, "tools": trace or None, "images": made or None,
                             "sources": srcs or None,
                             "files": [f for f in dict.fromkeys(out_files) if Path(f).is_file()] or None,
-                            "team_proposals": team_props or None, "todos": todos or None, "mode": perm_mode,
+                            "team_proposals": team_props or None, "option_cards": card_props or None,
+                            "todos": todos or None, "mode": perm_mode,
                             "finish": finish, "log": gen_log or None, "elapsed": round(time.time() - t_start, 1),
                             "usage": ({"in": used_in + members_in, "out": used_out + members_out,
                                        "cost": turn_cost,
@@ -3672,6 +3691,109 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             run["task"].cancel()
         return {"ok": True}
 
+    # --- Tarjetas con botones (propose_options / manage_models) -------------------------------------
+    CARD_BUSY: set = set()   # tarjetas con una acción en curso (evita ejecutarla dos veces)
+
+    @app.post("/api/chat/card-action")
+    async def chat_card_action(body: dict):
+        """El usuario pulsó un botón de una tarjeta del chat. Se ejecuta EXACTAMENTE la acción guardada en el
+        mensaje (identificada por id de tarjeta + id de botón): lo que llegue aquí del cliente sólo son esos ids.
+        Pulsar el botón ES la confirmación de esa acción, salvo «Borrar» fuera de Control total, que pide
+        una confirmación aparte (esta misma llamada con confirm=true tras ver «confirm_required»)."""
+        try:
+            mid = int(body.get("message_id"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Falta el identificador del mensaje.")
+        data = await asyncio.to_thread(db.message_with_meta, mid)
+        if not data:
+            raise HTTPException(404, "Ese mensaje ya no existe.")
+        cards = (data.get("meta") or {}).get("option_cards") or []
+        card = next((c for c in cards if c.get("id") == str(body.get("card_id") or "")), None)
+        if card is None:
+            raise HTTPException(404, "Esa tarjeta ya no existe (¿se retiró con el mensaje?).")
+        btn = next((b for b in card.get("buttons") or [] if b.get("id") == str(body.get("button_id") or "")), None)
+        if btn is None:
+            raise HTTPException(404, "Ese botón no existe en la tarjeta.")
+        if card.get("chosen"):
+            raise HTTPException(409, "Ya elegiste una opción en esta tarjeta: " + str(card["chosen"].get("label") or ""))
+
+        def card_ctx() -> ToolContext:
+            """Contexto mínimo para ejecutar la acción guardada, con los mismos datos que el chat."""
+            tc = ToolContext(files, cfg, None, agent=True, source=data["conv_id"] or None)
+            tc.models_hub = hub
+            tc.models_llama = llama
+            tc.hw_probe = hw_probe
+            tc.conversation_update = conv_model_update
+            return tc
+
+        if btn.get("reply") and not btn.get("tool"):
+            if not await asyncio.to_thread(db.mark_card_choice, mid, card["id"], btn["id"], btn["label"]):
+                raise HTTPException(409, "Ya elegiste una opción en esta tarjeta.")
+            return {"ok": True, "reply": btn["reply"], "label": btn["label"]}
+
+        tool = str(btn.get("tool") or "")
+        args = btn.get("args")
+        if tool not in ("manage_models", "app_settings") or not isinstance(args, dict):
+            raise HTTPException(400, "Ese botón no tiene una acción válida.")
+        tc = card_ctx()
+        if tool == "manage_models" and str(args.get("action")) == "delete" and not tc.full_control \
+                and not body.get("confirm"):
+            _what, _size = tc._model_action_info(args)
+            return {"ok": False, "confirm_required": True, "what": _what or "borra el modelo",
+                    "label": btn["label"]}
+        try:
+            err, strong, soft = await asyncio.to_thread(tc.precheck, tool, args)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, str(e)[:300]) from e
+        if err:
+            raise HTTPException(400, err)
+        # El tamaño de una descarga se comprueba aquí (servidor, no cliente) para que el aviso del disco sea real.
+        if tool == "manage_models" and str(args.get("action")) == "download":
+            repo = str(args.get("repo") or "")
+            fl = [str(f) for f in (args.get("files") or ([args.get("file")] if args.get("file") else [])) if f]
+            if repo and fl and not tc._size_cache.get(repo):
+                try:
+                    size = await tc._download_size(repo, fl)
+                    if size:
+                        tc._remember_size(repo, size)
+                except Exception:  # noqa: BLE001
+                    pass
+            err, strong, soft = await asyncio.to_thread(tc.precheck, tool, args)
+            if err:
+                raise HTTPException(400, err)
+        # Los avisos fuertes (disco con menos de 5 GB, ajustes de seguridad…) piden confirmación aparte
+        # aunque se haya pulsado el botón, igual que «Borrar».
+        if strong and not body.get("confirm"):
+            return {"ok": False, "confirm_required": True, "what": "; ".join(strong), "label": btn["label"]}
+        # Dos pulsaciones seguidas no lanzan la acción dos veces; si la acción falla, la tarjeta NO queda
+        # elegida (el usuario puede probar otra opción, p. ej. descargar antes de usar).
+        busy_key = (mid, card["id"])
+        if busy_key in CARD_BUSY:
+            raise HTTPException(409, "Esa tarjeta ya está ejecutando una acción.")
+        CARD_BUSY.add(busy_key)
+        try:
+            try:
+                result = await tc.run(tool, args)
+            except Exception as e:  # noqa: BLE001
+                result = f"Error: la acción no pudo terminar: {str(e)[:300]}"
+            if str(result).startswith("Error"):
+                raise HTTPException(400, str(result)[:500].removeprefix("Error: "))
+            if not await asyncio.to_thread(db.mark_card_choice, mid, card["id"], btn["id"], btn["label"]):
+                raise HTTPException(409, "Ya elegiste una opción en esta tarjeta.")
+        finally:
+            CARD_BUSY.discard(busy_key)
+        out: dict = {"ok": True, "result": str(result)[:2000], "label": btn["label"]}
+        if tool == "manage_models":
+            if str(args.get("action")) == "download":
+                live = hub.find_live(str(args.get("repo") or ""), [str(f) for f in (
+                    args.get("files") or ([args.get("file")] if args.get("file") else [])) if f])
+                if live:
+                    out["download"] = {"id": live.get("id"), "repo": live.get("repo"), "status": live.get("status"),
+                                       "done": live.get("done") or 0, "total": live.get("total") or 0}
+            if tc.pending_model_change:
+                out["model"] = tc.pending_model_change
+        return out
+
     @app.get("/api/activity")
     async def activity(since: int = 0):
         """Avisos para la app del móvil: respuestas terminadas y aprobaciones aún pendientes."""
@@ -3808,7 +3930,9 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         if not isinstance(repo, str) or not repo.strip():
             raise HTTPException(400, "Falta el repositorio del modelo (por ejemplo «Qwen/Qwen3-4B-GGUF»).")
         repo = repo.strip()
-        if repo not in {p[1] for p in hardware.PICKS.values()} and not body.get("any"):
+        from . import model_catalog
+        known = {p[1] for p in hardware.PICKS.values()} | {m["repo"] for m in model_catalog.load().get("models", [])}
+        if repo not in known and not body.get("any"):
             raise HTTPException(400, "Modelo no reconocido")
         try:
             groups = await hub.files(repo)
@@ -4405,6 +4529,41 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             return await hub.files(repo)
         except httpx.HTTPError as e:
             raise HTTPException(502, f"Error de Hugging Face: {e}") from e
+
+    @app.get("/api/hub/search/filtered")
+    async def hub_search_filtered(request: Request):
+        """Buscador con filtros (funciona con el cuadro vacío). Devuelve una página y su cursor."""
+        qp = request.query_params
+
+        def number(name: str):
+            value = qp.get(name)
+            try:
+                return float(value) if value not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        filters = {
+            "q": qp.get("q", ""), "sort": qp.get("sort", "downloads"),
+            "author": qp.get("author", ""), "family": qp.get("family", ""),
+            "size": [s for s in qp.get("size", "").split(",") if s],
+            "type": qp.get("type", ""), "capabilities": [c for c in qp.get("cap", "").split(",") if c],
+            "quant": qp.get("quant", ""), "license": qp.get("license", ""),
+            "language": qp.get("language", ""), "updated": qp.get("updated", ""),
+            "fits": qp.get("fits") in ("1", "true", "si", "sí"), "gb_min": number("gb_min"),
+            "gb_max": number("gb_max"), "budget_gb": number("budget_gb"),
+        }
+        try:
+            page = max(1, int(qp.get("page") or 1))
+            return await hub.search_filtered(filters, page=page, cursor=qp.get("cursor") or None)
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"No se pudo contactar con Hugging Face: {e}") from e
+
+    @app.get("/api/models/catalog")
+    async def models_catalog():
+        """Catálogo de recomendados en uso; lanza la actualización diaria sin bloquear la respuesta."""
+        from . import model_catalog
+        asyncio.create_task(asyncio.to_thread(model_catalog.refresh))
+        return {"catalog": model_catalog.load(), **model_catalog.info()}
 
     # --- Dictado por voz ----------------------------------------------------------------
     @app.get("/api/voice")

@@ -15,6 +15,7 @@ import copy
 import difflib
 import json
 import os
+import shutil
 import signal
 import threading
 import time
@@ -280,6 +281,35 @@ ALL_SPECS = {
                      "{ajuste: valor} los cambia (el usuario confirma). No puede ver ni cambiar claves API ni contraseñas.",
                      _schema({"action": {"type": "string", "enum": ["get", "set"]},
                               "changes": {"type": "object", "description": "{ajuste: nuevo valor} (solo con set)"}}, ["action"])),
+    "manage_models": ("Gestiona los modelos de IA del usuario: recomienda, busca, lista, descarga, carga, usa o borra modelos. "
+                      "Ejemplos: recommend con goal «quiero programar»; search con filters {«caps»: [«vision»]}; list; "
+                      "download {repo, file}; load {model}; use {model, scope: «conversation»|«default»|«helper»}; delete {model}. "
+                      "En modos que preguntan, descargar/cargar/usar/borrar piden confirmación; en Control total se hace solo "
+                      "(solo pide confirmación una descarga que dejaría menos de 5 GB libres).",
+                      _schema({"action": {"type": "string", "enum": ["recommend", "search", "list", "download",
+                                                                    "load", "unload", "use", "delete"]},
+                               "goal": {"type": "string", "description": "Para qué la quiere el usuario, p. ej. «programar»"},
+                               "max_gb": {"type": "number", "description": "Tope de tamaño del archivo, en GB"},
+                               "filters": {"type": "object", "description": "Filtros del buscador (caps, size, family, license…)"},
+                               "repo": {"type": "string", "description": "Repositorio de Hugging Face, p. ej. unsloth/…-GGUF"},
+                               "file": {"type": "string", "description": "Archivo .gguf a descargar"},
+                               "files": {"type": "array", "items": {"type": "string"}, "description": "Varios archivos .gguf"},
+                               "model": {"type": "string", "description": "Modelo: nombre de archivo, ruta, id del catálogo o proveedor::modelo"},
+                               "scope": {"type": "string", "enum": ["conversation", "default", "helper"],
+                                         "description": "Dónde usarlo (por defecto «conversation»)"}}, ["action"])),
+    "propose_options": ("Propone al usuario 1-6 tarjetas con botones para que elija una alternativa (planes, ideas, configuraciones). "
+                        "Cada tarjeta: title, subtitle, badges, bullets y hasta 3 buttons. Un botón responde al chat con «reply» "
+                        "o ejecuta una acción de manage_models/app_settings con «tool»+«args»+«show» (qué cambiará). "
+                        "Sin HTML. Úsala cuando haya 2-4 alternativas claras en vez de una lista de texto.",
+                        _schema({"cards": {"type": "array", "items": {"type": "object", "properties": {
+                            "title": {"type": "string"}, "subtitle": {"type": "string"},
+                            "badges": {"type": "array", "items": {"type": "string"}},
+                            "bullets": {"type": "array", "items": {"type": "string"}},
+                            "buttons": {"type": "array", "items": {"type": "object", "properties": {
+                                "label": {"type": "string"}, "reply": {"type": "string"},
+                                "tool": {"type": "string", "enum": ["manage_models", "app_settings"]},
+                                "args": {"type": "object"}, "show": {"type": "string"}},
+                                "required": ["label"]}}}, "required": ["title"]}}}, ["cards"])),
     "mail_save_attachments": ("Guarda en una carpeta los adjuntos de uno o varios correos (los números de mail_search). La carpeta "
                               "se crea si no existe y debe estar entre las que puedes modificar; los nombres repetidos se numeran.",
                               _schema({"ids": {"type": "array", "items": {"type": "integer"}, "description": "Números de los correos"},
@@ -587,6 +617,15 @@ class ToolContext:
         self.plugins = None                      # plugins instalados (habilidades)
         self.model_choices: list[str] = []       # modelos disponibles («proveedor::modelo») para proponer equipos
         self.proposals: list[dict] = []          # equipos propuestos en este turno (tarjetas en el chat)
+        self.models_hub = None                   # Hub de modelos (descargas y buscador); lo fija el servidor
+        self.models_llama = None                 # gestor de modelos locales (cargar/liberar)
+        self.hw_probe = None                     # callable async -> datos del equipo (hardware.detect)
+        self.conversation_update = None          # callable(cid, provider, model): modelo de la conversación
+        self.cards: list[dict] = []              # tarjetas con botones propuestas en este turno
+        self.last_card_state: dict | None = None  # estado para el botón (p.ej. descarga en curso)
+        self.pending_model_change: str | None = None  # «use»: el cliente debe ajustar su selector a este modelo
+        self._size_cache: dict = {}              # tamaños conocidos por repositorio (GB); lo rellenan search/download
+        self._disk_asking: set = set()           # descargas grandes cuya confirmación está en vuelo (aprobada o no)
         self.team_runner: Callable[..., Awaitable[str]] | None = None
         self.diagnostics: Callable[[], Awaitable[dict]] | None = None  # «Comprobar todo» (lo fija el servidor)
         self.subagent: Callable[..., Awaitable[str]] | None = None  # lo fija el servidor: (tarea, write=False)
@@ -705,6 +744,10 @@ class ToolContext:
         ({"compare_dirs"}, r"compar|diferenci|faltan?\b|sincroniz|copia de seguridad|duplicad"),
         ({"system_info"}, r"equipo|hardware|\bram\b|memoria|procesador|\bcpu\b|gr[aá]fica|\bgpu\b|ordenador|port[aá]til|\bpc\b|"
                           r"modelo local|disco"),
+        ({"manage_models"}, r"modelo|descarg|instal[ae]r?|\bgguf\b|llama|recomiend|recomendaci|mejor modelo|"
+                            r"gestiona(?:r)? (?:el |los )?modelos|borra(?:r)? (?:el |un )?modelo|carg[aá] (?:el |un )?modelo"),
+        ({"propose_options"}, r"opci[oó]n|alternativ|elije|elige|elegir|propuesta|prop[oó]n|decidir|prefieres|"
+                              r"cu[aá]l (?:prefieres|elijo)|planes para"),
         ({"delegate", "delegate_edit", "apply_patch"}, r"ayudante|deleg|en paralelo|reparte|subagente|propuesta"),
         ({"scheduled_tasks"}, r"tarea|program|rutina|autom[aá]tic|cada (?:d[ií]a|ma[ñn]ana|tarde|noche|semana|mes|hora|lunes|"
                               r"martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|\d)|todos los|a las \d|recordatorio"),
@@ -883,6 +926,9 @@ class ToolContext:
             out.append("suggest_team")
         if not self.auto_all:
             out.append("app_settings")
+            if self.models_hub is not None:
+                out.append("manage_models")
+            out.append("propose_options")
             if self.diagnostics:
                 out.append("diagnose")
         if self.agent and self.mcp and not plan:
@@ -1208,6 +1254,11 @@ class ToolContext:
                     return None, [f"genera un vídeo con {self.cfg['video_provider']} ({model}): "
                                   "suele costar dinero (desde céntimos hasta varios euros) y tarda minutos"], []
                 return None, [], []
+            if name == "manage_models":
+                return self._precheck_models(args)
+            if name == "propose_options":
+                _, err = self._build_option_cards(args)
+                return (f"Error: {err}", [], []) if err else (None, [], [])
             if name == "app_settings":
                 if args.get("action") != "set":
                     return None, [], []
@@ -1446,6 +1497,10 @@ class ToolContext:
                     return "Error: el diagnóstico no está disponible aquí."
                 d = await asyncio.wait_for(self.diagnostics(), 180)
                 return self._format_diag(d)
+            if name == "manage_models":
+                return await self._manage_models(args)
+            if name == "propose_options":
+                return self._propose_options(args)
             if name == "app_settings":
                 from . import selfconfig as SC
                 if args.get("action") != "set":
@@ -1980,6 +2035,591 @@ class ToolContext:
             lines.append(f"Modelo rápido adicional: {rec['fast']['tier']}.")
         lines += ["Notas: " + n for n in rec["notes"]]
         return "\n".join(lines)
+
+    # Gestión de modelos y tarjetas de opciones (lote 20b) --------------------------------------
+    MODEL_ACTIONS_READ = {"recommend", "search", "list"}
+    MODEL_ACTIONS_WRITE = {"download", "load", "unload", "use", "delete"}
+    CARD_TOOLS = {"manage_models", "app_settings"}   # herramientas a las que puede llamar un botón de tarjeta
+    CARD_LIMITS = (6, 3)                             # máx. tarjetas por propuesta, máx. botones por tarjeta
+    MIN_FREE_GB = 5.0                                # una descarga que deja menos que esto pide confirmación SIEMPRE
+
+    def _models_dir(self) -> Path:
+        md = getattr(self.models_hub, "models_dir", None) if self.models_hub else None
+        return Path(md).expanduser() if md else Path(str(self.cfg["models_dir"])).expanduser()
+
+    def _disk_free_gb(self) -> float | None:
+        try:
+            return shutil.disk_usage(self._models_dir()).free / 1024 ** 3
+        except OSError:
+            return None
+
+    def _dl_key(self, args: dict) -> str:
+        fl = args.get("files") or ([args.get("file")] if args.get("file") else [])
+        return f"{str(args.get('repo') or '')}|{','.join(sorted(str(f) for f in fl))}"
+
+    def _catalog_size_gb(self, repo: str = "", file: str = "") -> float | None:
+        """Tamaño del modelo según el catálogo incluido (sin red); None si no está en él."""
+        try:
+            from . import model_catalog as MC
+            for m in MC.load().get("models") or []:
+                if (repo and str(m.get("repo") or "") == repo) or (file and str(m.get("file") or "") == file):
+                    return float(m.get("gb") or 0) or None
+        except Exception:  # noqa: BLE001  (sin catálogo, la herramienta sigue funcionando)
+            pass
+        return None
+
+    def _remember_size(self, repo: str, gb: float | None) -> None:
+        if repo and gb:
+            self._size_cache[repo] = float(gb)
+
+    async def _hw(self) -> dict:
+        """Datos del equipo: los que ya detectó el servidor o, si no, hardware.detect."""
+        if self.hw_probe:
+            try:
+                return await self.hw_probe()
+            except Exception:  # noqa: BLE001
+                pass
+        from . import hardware as H
+        return await asyncio.to_thread(H.detect)
+
+    def _resolve_model(self, name) -> tuple[str, dict | None, str | None]:
+        """Resuelve «model» a (kind, datos, error). Local: ficha de hub.local_models(). Nube: «proveedor::modelo»."""
+        raw = str(name or "").strip()
+        if not raw:
+            return "", None, "Error: falta el modelo."
+        if self.models_hub is None:
+            return "", None, "Error: la gestión de modelos no está disponible aquí."
+        for m in self.models_hub.local_models():
+            stem = m["name"]
+            if raw in (m["path"], stem, stem[: -len(".gguf")] if stem.lower().endswith(".gguf") else stem) \
+                    or Path(raw).name == stem:
+                return "local", m, None
+        try:
+            from . import model_catalog as MC
+            cat = MC.get(raw)
+        except Exception:  # noqa: BLE001
+            cat = None
+        if cat:
+            for m in self.models_hub.local_models():
+                if Path(m["path"]).name == str(cat.get("file") or ""):
+                    return "local", m, None
+        if "::" in raw:
+            pid, _rest = raw.split("::", 1)
+            provs = [p for p in (self.cfg["providers"] or []) if isinstance(p, dict)]
+            if pid and pid not in ("local", "auto", "local-helper") and any(p.get("id") == pid for p in provs):
+                return "cloud", raw, None
+        return "", None, f"Error: «{raw}» no está descargado ni configurado. Con action=search puedes encontrarlo."
+
+    def _model_action_info(self, args: dict) -> tuple[str, float | None]:
+        """(qué va a hacer, GB que ocupa la descarga si se sabe) para el aviso de confirmación y los botones."""
+        action = str(args.get("action") or "")
+        if action == "download":
+            repo = str(args.get("repo") or "").strip()
+            fl = [str(f).strip() for f in (args.get("files") or ([args.get("file")] if args.get("file") else []))
+                  if str(f or "").strip()]
+            size = self._size_cache.get(repo) or self._catalog_size_gb(repo, fl[0] if fl else "")
+            what = f"descarga {fl[0] if fl else '?'} de {repo}"
+            if size:
+                free = self._disk_free_gb()
+                what += f" ({size:.1f} GB" + (f", quedarán {free - size:.1f} GB libres)" if free is not None else ")")
+            return what, size
+        if action in ("load", "unload"):
+            kind, m, err = self._resolve_model(args.get("model"))
+            if err:
+                return "", None
+            if action == "load":
+                what = f"carga el modelo {m['name']}"
+                ll = self.models_llama
+                if ll is not None:
+                    busy = [s for s in ll.slots if s.state in ("ready", "loading")
+                            and Path(s.model_path or "").name != m["name"]]
+                    if busy and ll.slot_of(m["path"]) is None:
+                        what += f" (puede liberar {Path(busy[0].model_path or '').name} si no caben los dos)"
+            else:
+                what = f"libera la memoria del modelo {m['name']}" if (
+                    self.models_llama and self.models_llama.slot_of(m["path"])) else ""
+            return what, None
+        if action == "use":
+            scope = {"conversation": "esta conversación", "default": "por defecto", "helper": "ayudante"}.get(
+                str(args.get("scope") or "conversation"), "esta conversación")
+            return f"cambiará el modelo de {scope} a {args.get('model')}", None
+        if action == "delete":
+            kind, m, err = self._resolve_model(args.get("model"))
+            if err or kind != "local":
+                return "", None
+            return f"borra {m['name']} ({(m.get('size') or 0) / 1024 ** 3:.1f} GB liberados)", None
+        return "", None
+
+    def _precheck_models(self, args: dict) -> tuple[str | None, list[str], list[str]]:
+        """Permisos de manage_models: leer es libre; descargar/cargar/liberar/usar/borrar piden confirmación
+        según el modo. En «Control total» se hace solo, salvo una descarga que dejaría el disco con menos de
+        5 GB libres (o no cabiese): entonces avisa y pregunta, porque llenar el disco rompe el equipo."""
+        action = str(args.get("action") or "")
+        if action not in (self.MODEL_ACTIONS_READ | self.MODEL_ACTIONS_WRITE):
+            return f"Error: acción desconocida «{action}». Usa recommend, search, list, download, load, unload, use o delete.", [], []
+        if self.models_hub is None:
+            return "Error: la gestión de modelos no está disponible aquí.", [], []
+        if action in self.MODEL_ACTIONS_READ:
+            return None, [], []
+        if self.perm_mode == "plan":
+            return "Error: en modo Plan no se gestionan modelos; inclúyelo en el plan que propones.", [], []
+        if action in ("load", "unload") and self.models_llama is None:
+            return "Error: no hay motor de modelos locales (llama.cpp) instalado en este equipo.", [], []
+        what, size = self._model_action_info(args)
+        if not what:
+            return "Error: no se ha encontrado ese modelo o faltan datos (repo, file, model).", [], []
+        if self.full_control:
+            if action == "download" and size:
+                free = self._disk_free_gb()
+                if free is not None and (size >= free or free - size < self.MIN_FREE_GB):
+                    self._disk_asking.add(self._dl_key(args))   # la ejecución tras aprobar sabe que ya se preguntó
+                    motivo = "no caben en el disco" if size >= free else \
+                        f"dejarían el disco con {free - size:.1f} GB libres (menos de 5)"
+                    return None, [f"descarga {size:.1f} GB que {motivo}: confírmalo"], []
+            return None, [], []
+        return None, [], [what]
+
+    async def _download_size(self, repo: str, fl: list[str]) -> float | None:
+        """Tamaño de una descarga: catálogo incluido o lista de archivos de Hugging Face (con caché de una hora)."""
+        size = self._size_cache.get(repo) or self._catalog_size_gb(repo, fl[0] if fl else "")
+        if size:
+            return size
+        try:
+            groups = await self.models_hub.files(repo)
+        except Exception:  # noqa: BLE001  (sin red no se bloquea la descarga: el progreso la dirá)
+            return None
+        wanted = [g for g in groups if g.get("name") in set(fl)]
+        for g in (wanted or groups):
+            if not g.get("mmproj") and g.get("size"):
+                gb = g["size"] / 1024 ** 3
+                self._remember_size(repo, gb)
+                return gb
+        return None
+
+    def _catalog_card(self, m: dict, downloaded: bool, loaded_name: str = "", recommended: bool = False,
+                      budget_gb: float | None = None) -> dict | None:
+        """Tarjeta de un modelo del catálogo con sus botones (Descargar/Cargar/Usar/Por defecto/Ver ficha)."""
+        file = str(m.get("file") or "")
+        files = [str(f) for f in (m.get("files") or ([file] if file else [])) if f]
+        if not m.get("repo") or not file:
+            return None
+        badges = []
+        if recommended:
+            badges.append("Recomendado")
+        gb = float(m.get("gb") or 0)
+        if budget_gb:
+            badges.append("Cabe" if gb <= budget_gb + 0.01 else "Justo")
+        for cap in m.get("caps") or []:
+            if cap in ("vision", "tools", "reasoning", "code"):
+                badges.append({"vision": "visión", "tools": "herramientas", "reasoning": "razonamiento",
+                               "code": "código"}[cap])
+        if m.get("moe"):
+            badges.append("MoE")
+        bullets = [b for b in (str(m.get("why") or "").strip(),) if b]
+        buttons = []
+        if not downloaded:
+            buttons.append({"id": uuid.uuid4().hex[:6], "label": "Descargar", "tool": "manage_models",
+                            "args": {"action": "download", "repo": str(m["repo"]), "file": file, "files": files},
+                            "show": f"Descargará {file} de {m['repo']}" + (f" ({gb:.1f} GB)" if gb else "")})
+        else:
+            if loaded_name != file:
+                buttons.append({"id": uuid.uuid4().hex[:6], "label": "Cargar", "tool": "manage_models",
+                                "args": {"action": "load", "model": file},
+                                "show": f"Cargará {file} en memoria"})
+            buttons.append({"id": uuid.uuid4().hex[:6], "label": "Usar en esta conversación", "tool": "manage_models",
+                            "args": {"action": "use", "model": file, "scope": "conversation"},
+                            "show": f"Esta conversación usará {file}"})
+            # Sólo si ya está descargado: «por defecto» con un modelo que no existe fallaría al pulsarlo.
+            buttons.append({"id": uuid.uuid4().hex[:6], "label": "Poner por defecto", "tool": "manage_models",
+                            "args": {"action": "use", "model": file, "scope": "default"},
+                            "show": f"El modelo por defecto pasará a ser {file}"})
+        buttons.append({"id": uuid.uuid4().hex[:6], "label": "Ver ficha", "open": "models",
+                        "show": "Abre la pestaña Modelos"})
+        return {"id": uuid.uuid4().hex[:8], "kind": "models", "title": str(m.get("name") or file)[:80],
+                "subtitle": f"{gb:.1f} GB" + (f" · {m.get('params')}B" + (" MoE" if m.get("moe") else "") if m.get("params") else ""),
+                "badges": badges[:4], "bullets": bullets[:3], "buttons": buttons[:5]}
+
+    def _local_card(self, m: dict, loaded: bool, tps: float | None) -> dict:
+        """Tarjeta de un modelo ya descargado (acción list): Cargar/Usar/Por defecto/Borrar/Ver ficha."""
+        gb = (m.get("size") or 0) / 1024 ** 3
+        badges = ([f"{gb:.1f} GB"] + (["cargado"] if loaded else [])
+                  + ([f"{tps:.1f} tok/s"] if tps else []))
+        name = m["name"]
+        buttons = []
+        if not loaded and not m["mmproj"] and not m.get("partial"):
+            buttons.append({"id": uuid.uuid4().hex[:6], "label": "Cargar", "tool": "manage_models",
+                            "args": {"action": "load", "model": name}, "show": f"Cargará {name} en memoria"})
+        buttons.append({"id": uuid.uuid4().hex[:6], "label": "Usar en esta conversación", "tool": "manage_models",
+                        "args": {"action": "use", "model": name, "scope": "conversation"},
+                        "show": f"Esta conversación usará {name}"})
+        buttons.append({"id": uuid.uuid4().hex[:6], "label": "Poner por defecto", "tool": "manage_models",
+                        "args": {"action": "use", "model": name, "scope": "default"},
+                        "show": f"El modelo por defecto pasará a ser {name}"})
+        buttons.append({"id": uuid.uuid4().hex[:6], "label": "Borrar", "tool": "manage_models",
+                        "args": {"action": "delete", "model": name},
+                        "show": f"Borrará {name} y liberará {gb:.1f} GB"})
+        buttons.append({"id": uuid.uuid4().hex[:6], "label": "Ver ficha", "open": "models",
+                        "show": "Abre la pestaña Modelos"})
+        return {"id": uuid.uuid4().hex[:8], "kind": "models", "title": name[:80], "subtitle": f"{gb:.1f} GB",
+                "badges": badges[:4], "bullets": [], "buttons": buttons[:5]}
+
+    def _pick_gguf(self, groups: list[dict]) -> dict | None:
+        """Cuántización preferente de un repositorio del buscador: Q4_K_M; si no, la más pequeña completa."""
+        models = [g for g in groups if not g.get("mmproj") and g.get("files")]
+        if not models:
+            return None
+        for g in models:
+            if g.get("quant") == "Q4_K_M":
+                return g
+        return models[0]
+
+    @staticmethod
+    def _caps_from_goal(goal: str) -> list[str]:
+        """Capacidades pedidas en texto libre («quiero programar», «ver fotos»…)."""
+        g = str(goal or "").lower()
+        caps = []
+        for keys, cap in ((("program", "código", "codigo", "coder", "desarroll"), "code"),
+                          (("foto", "imagen", "vision", "visión", "ver ", "ocr"), "vision"),
+                          (("herramienta", "agente", "automatiz"), "tools"),
+                          (("razona", "matem", "logic"), "reasoning"),
+                          (("embedding", "buscar en", "semántic", "semantic"), "embeddings")):
+            if any(k in g for k in keys):
+                caps.append(cap)
+        return caps
+
+    async def _manage_models(self, args: dict) -> str:
+        """Ejecuta manage_models. recommend/search/list además dejan tarjetas con botones en ctx.cards."""
+        action = str(args.get("action") or "")
+        hub = self.models_hub
+        if hub is None:
+            return "Error: la gestión de modelos no está disponible aquí."
+        try:
+            if action == "recommend":
+                from . import hardware as H
+                return self._models_recommend(args, await self._hw())
+            if action == "search":
+                return await self._models_search(args)
+            if action == "list":
+                return self._models_list()
+            if action == "download":
+                return await self._models_download(args)
+            if action in ("load", "unload"):
+                return await self._models_load(args, action)
+            if action == "use":
+                return await self._models_use(args)
+            if action == "delete":
+                return await self._models_delete(args)
+            return "Error: acción desconocida."
+        except httpx.HTTPError as e:
+            return f"Error: no se pudo contactar con Hugging Face ({str(e)[:200]})."
+        except ValueError as e:
+            return f"Error: {e}"
+
+    def _models_recommend(self, args: dict, hw: dict) -> str:
+        from . import hardware as H
+        from . import model_catalog as MC
+        goal = str(args.get("goal") or "").strip()
+        caps = self._caps_from_goal(goal)
+        flt = args.get("filters") if isinstance(args.get("filters"), dict) else {}
+        if isinstance(flt.get("capabilities"), list):
+            caps += [c for c in flt["capabilities"] if isinstance(c, str) and c not in caps]
+        try:
+            max_gb = float(args.get("max_gb")) if args.get("max_gb") not in (None, "") else None
+        except (TypeError, ValueError):
+            max_gb = None
+        rec = H.recommend(hw, caps or None, max_gb)
+        budget = float(rec.get("summary", {}).get("budget_gb") or 0) or None
+        local_names = {m["name"] for m in self.models_hub.local_models()}
+        loaded_name = Path(self.models_llama.model_path or "").name if self.models_llama else ""
+        picks: list[tuple[dict, bool]] = []          # (modelo del catálogo, ¿es la mejor opción?)
+        if rec.get("best"):
+            picks.append((rec["best"], True))
+        step = rec.get("next_step") or {}
+        if step.get("model") and step["model"].get("id") != rec.get("best", {}).get("id"):
+            picks.append((step["model"], False))
+        main_level = (rec.get("levels") or {}).get(rec.get("main", {}).get("tier") or "", {}) or {}
+        for alt in main_level.get("alternatives") or []:
+            if alt.get("id") not in {p[0].get("id") for p in picks} and len(picks) < 3:
+                picks.append((alt, False))
+        sm = rec.get("summary", {})
+        lines = [f"Para «{goal or 'uso general'}»: lo mejor para tu equipo "
+                 f"({sm.get('ram_gb', '?')} GB de RAM"
+                 + (f", gráfica con {sm.get('vram_gb')} GB" if sm.get("vram_gb") else ", sin gráfica dedicada") + ")."]
+        cards = []
+        for m, is_best in picks:
+            cat = MC.get(str(m.get("id") or "")) or {}
+            data = {**m, "file": cat.get("file"), "files": cat.get("files")}
+            file = str(data.get("file") or "")
+            gb = float(data.get("gb") or 0)
+            where = {"gpu": "va en la gráfica", "mixto": "repartido entre gráfica y procesador",
+                     "cpu": "va en el procesador"}.get(rec.get("main", {}).get("where"), "")
+            lines.append(f"- {data.get('name')}: {gb:.1f} GB"
+                         + (f" ({where})" if where else "")
+                         + f", capacidades: {', '.join(data.get('caps') or ['chat'])}. "
+                         + str(data.get('why') or '').strip())
+            if file:
+                card = self._catalog_card(data, file in local_names, loaded_name=loaded_name,
+                                          recommended=is_best, budget_gb=budget)
+                if card:
+                    cards.append(card)
+        self.cards.extend(cards[:self.CARD_LIMITS[0]])
+        if step.get("message"):
+            lines.append(str(step["message"]))
+        if not picks:
+            lines.append("No he encontrado un modelo que encaje: prueba con menos capacidades o un max_gb mayor.")
+        return "\n".join(lines)
+
+    async def _models_search(self, args: dict) -> str:
+        flt = args.get("filters") if isinstance(args.get("filters"), dict) else {}
+        res = await self.models_hub.search_filtered(flt)
+        items = res.get("results") or []
+        if not items:
+            return "Sin resultados con esos filtros. Prueba a quitar alguno (capabilities, size, family…)."
+        lines = [f"Encontrados {res.get('count', len(items))} modelos; los primeros:"]
+        cards = []
+        for r in items[:5]:
+            est = r.get("file_gb") or r.get("est_gb")
+            lines.append(f"- {r['id']}" + (f", {est:.1f} GB" if est else "")
+                         + f" · {r.get('license') or 'licencia ?'}"
+                         + (", descargado" if r.get("downloaded") else ""))
+            card = None
+            if not r.get("downloaded"):
+                try:
+                    g = self._pick_gguf(await self.models_hub.files(r["id"]))
+                except Exception:  # noqa: BLE001  (sin lista de archivos, la tarjeta sale sin botón de descarga)
+                    g = None
+                if g:
+                    self._remember_size(r["id"], (g.get("size") or 0) / 1024 ** 3)
+                    card = {"id": uuid.uuid4().hex[:8], "kind": "models", "title": str(r.get("name") or r["id"])[:80],
+                            "subtitle": str(r.get("author") or "") + (f" · {g['size'] / 1024 ** 3:.1f} GB" if g.get("size") else ""),
+                            "badges": ["Q4_K_M" if g.get("quant") == "Q4_K_M" else str(g.get("quant") or "gguf")],
+                            "bullets": [f"Para qué encaja: {', '.join(r.get('caps') or ['chat'])}"],
+                            "buttons": [{"id": uuid.uuid4().hex[:6], "label": "Descargar", "tool": "manage_models",
+                                         "args": {"action": "download", "repo": r["id"], "file": g["name"],
+                                                  "files": list(g.get("files") or [g["name"]])},
+                                         "show": f"Descargará {g['name']} de {r['id']}"}]}
+            if card:
+                cards.append(card)
+        self.cards.extend(cards[:self.CARD_LIMITS[0]])
+        return "\n".join(lines)
+
+    def _models_list(self) -> str:
+        hub = self.models_hub
+        loaded = {Path(s.model_path).name for s in (self.models_llama.slots if self.models_llama else [])
+                  if s.model_path and s.state in ("ready", "loading")}
+        speeds = self.cfg.get("local_speed_tests") or {} if isinstance(self.cfg.get("local_speed_tests"), dict) else {}
+        models = hub.local_models()
+        lines = [f"Descargados {len(models)} modelo(s) local(es):"]
+        cards = []
+        for m in models:
+            if m["mmproj"]:
+                continue
+            gb = (m.get("size") or 0) / 1024 ** 3
+            spd = speeds.get(m["name"]) or {}
+            tps = spd.get("tps")
+            lines.append(f"- {m['name']}: {gb:.1f} GB"
+                         + (", cargado" if m["name"] in loaded else "")
+                         + (f", {tps:.1f} tok/s medidos" if tps else ""))
+            if len(cards) < self.CARD_LIMITS[0] and not m.get("partial"):
+                cards.append(self._local_card(m, loaded=m["name"] in loaded, tps=tps))
+        running = [d for d in hub.downloads.values() if d.get("status") in ("pending", "downloading", "retrying")]
+        if running:
+            lines.append("Descargas en curso:")
+            for d in running:
+                pct = round(100 * (d.get("done") or 0) / (d.get("total") or 1))
+                lines.append(f"- {d.get('repo')} ({d.get('status')}, {pct} %)")
+        provs = [p for p in (self.cfg["providers"] or []) if isinstance(p, dict) and p.get("base_url")]
+        if provs:
+            lines.append("Nube configurada: " + ", ".join(str(p.get("id")) for p in provs)
+                         + " (los modelos exactos salen del selector de la interfaz).")
+        self.cards.extend(cards)
+        return "\n".join(lines)
+
+    async def _models_download(self, args: dict) -> str:
+        hub = self.models_hub
+        repo = str(args.get("repo") or "").strip()
+        fl = [str(f).strip() for f in (args.get("files") or ([args.get("file")] if args.get("file") else []))
+              if str(f or "").strip()]
+        if "/" not in repo or not fl:
+            return "Error: indica repo («autor/modelo-GGUF») y el archivo .gguf (o «files», si va dividido)."
+        if any(f.startswith(("/", "\\")) or ".." in Path(f).parts for f in fl):
+            return "Error: nombre de archivo no válido."
+        if hub.find_live(repo, fl):
+            return "Esa descarga ya está en curso: verás el progreso en la pestaña Modelos."
+        size = await self._download_size(repo, fl)
+        self._remember_size(repo, size)
+        free = self._disk_free_gb()
+        if self.full_control and size and free is not None \
+                and (size >= free or free - size < self.MIN_FREE_GB):
+            key = self._dl_key(args)
+            if key not in self._disk_asking:
+                # Tamaño recién conocido (venía sin él) o llamada directa: no se descarga sin confirmar.
+                return (f"Confirmación necesaria: la descarga ({size:.1f} GB) "
+                        + ("no cabe en el disco" if size >= free else f"dejaría solo {free - size:.1f} GB libres")
+                        + ". Pregunta al usuario y, si te lo confirma, repite exactamente la misma llamada.")
+            self._disk_asking.discard(key)   # ya se pidió y se aprobó la confirmación: descargar
+        d = hub.start(repo, fl, kind="modelo")
+        out = f"Descarga en marcha ({repo}: {', '.join(fl)})" + (f", {size:.1f} GB" if size else "") + \
+              (f"; quedarán {free - size:.1f} GB libres." if size and free is not None else ".")
+        if d.get("reused"):
+            out = "Esa descarga ya estaba en curso: " + out.lower()
+        return out
+
+    async def _models_load(self, args: dict, action: str) -> str:
+        kind, m, err = self._resolve_model(args.get("model"))
+        if err:
+            return err
+        if kind != "local":
+            return "Error: sólo los modelos locales (.gguf) se cargan o liberan; los de la nube se eligen con use."
+        if m["mmproj"] or m.get("partial"):
+            return "Error: ese archivo no es un modelo completo."
+        ll = self.models_llama
+        if ll is None:
+            return "Error: no hay motor de modelos locales instalado (instálalo en la pestaña Modelos)."
+        slot = ll.slot_of(m["path"])
+        if action == "unload":
+            if not slot:
+                return f"«{m['name']}» no está cargado en memoria."
+            await slot.unload()
+            return f"Liberado {m['name']}: su memoria queda disponible."
+        if slot and slot.ready:
+            ll.active_idx = ll.slots.index(slot)
+            return f"«{m['name']}» ya estaba cargado: se usa ese."
+        st = await ll.load(m["path"])
+        notice = getattr(ll, "pair_notice", None) or getattr(ll, "notice", None)
+        return f"Cargado {m['name']}." + (f" {notice}" if notice else "")
+
+    async def _models_use(self, args: dict) -> str:
+        raw = str(args.get("model") or "").strip()
+        scope = str(args.get("scope") or "conversation")
+        kind, m, err = self._resolve_model(raw)
+        if err:
+            return err
+        if scope == "helper":
+            ll = self.models_llama
+            if kind != "local" or ll is None:
+                return "Error: el ayudante es el segundo modelo LOCAL cargado (los de la nube no pueden serlo)."
+            other = ll.slots[1 - ll.active_idx]
+            if not (other.model_path and Path(other.model_path) == Path(m["path"])):
+                if other.state in ("ready", "loading"):
+                    await other.unload()   # libera la ranura del ayudante antes de cargar el nuevo
+                await other.load(m["path"])
+            self.cfg.set("local_helper_for_small", True)
+            return f"«{m['name']}» queda como ayudante (tareas pequeñas: títulos, resúmenes, equipo)."
+        provider, value = ("local", m["name"]) if kind == "local" else tuple(str(raw).split("::", 1))
+        if provider == "local" and (m["mmproj"] or m.get("partial")):
+            return "Error: ese archivo no es un modelo de conversación."
+        self.pending_model_change = f"{provider}::{value}"   # el cliente ajusta su selector (como si lo tocaras tú)
+        changed = False
+        if self.conversation_update and self.source:
+            try:
+                self.conversation_update(self.source, provider, value)
+                changed = True
+            except Exception:  # noqa: BLE001
+                pass
+        donde = "esta conversación" + (" y como modelo por defecto" if scope == "default" else "")
+        if not changed:
+            return ("El modelo " + value + " se aplicará al enviar el próximo mensaje "
+                    "(aquí no puedo fijar el modelo de la conversación).")
+        return f"Hecho: {('el modelo local ' if kind == 'local' else '') + value} se usará en {donde}."
+
+    async def _models_delete(self, args: dict) -> str:
+        kind, m, err = self._resolve_model(args.get("model"))
+        if err:
+            return err
+        if kind != "local":
+            return "Error: sólo se borran modelos locales descargados."
+        gb = (m.get("size") or 0) / 1024 ** 3
+        ll = self.models_llama
+        slot = ll.slot_of(m["path"]) if ll else None
+        if slot:
+            await slot.unload()   # liberar antes de borrar (igual que hace la interfaz)
+        self.models_hub.delete_local(m["path"])
+        return f"Borrado {m['name']}: {gb:.1f} GB liberados."
+
+    # Tarjetas de opciones (propose_options) -----------------------------------------------------
+    @staticmethod
+    def _card_text(v, maxlen: int) -> str | None:
+        """Texto de tarjeta: una línea, sin HTML (se rechaza «<»), recortado."""
+        if v is None:
+            return None
+        s = " ".join(str(v).split())
+        if not s or "<" in s:
+            return None
+        return s[:maxlen]
+
+    def _describe_action(self, tool: str, args: dict) -> str:
+        """Qué va a cambiar un botón de acción: se muestra ANTES de pulsarlo."""
+        if tool == "app_settings":
+            changes = args.get("changes") if isinstance(args.get("changes"), dict) else {}
+            # Todos los cambios, sin recortar: lo que se muestra es exactamente lo que se ejecutará.
+            pairs = [f"{k} → {v}" for k, v in changes.items()]
+            return ("Cambiará: " + " · ".join(pairs)) if pairs else "Cambiará ajustes de G3"
+        return self._model_action_info(args)[0] or f"Ejecutará {tool}: {args.get('action')}"
+
+    def _build_option_cards(self, args: dict) -> tuple[list[dict], str]:
+        """Valida «cards» de propose_options y las convierte en tarjetas guardables: (tarjetas, error)."""
+        data = args.get("cards")
+        if not isinstance(data, list) or not data:
+            return [], "indica «cards» con entre 1 y 6 tarjetas"
+        if len(data) > self.CARD_LIMITS[0]:
+            return [], f"máximo {self.CARD_LIMITS[0]} tarjetas por propuesta"
+        out: list[dict] = []
+        for i, c in enumerate(data, 1):
+            if not isinstance(c, dict):
+                return [], f"la tarjeta {i} debe ser un objeto"
+            title = self._card_text(c.get("title"), 90)
+            if not title:
+                return [], f"la tarjeta {i} necesita «title» (texto corto y sin HTML)"
+            card = {"id": uuid.uuid4().hex[:8], "kind": "options", "title": title,
+                    "subtitle": self._card_text(c.get("subtitle"), 140) or "",
+                    "badges": [b for b in (self._card_text(x, 24) for x in (c.get("badges") or [])) if b][:4],
+                    "bullets": [b for b in (self._card_text(x, 160) for x in (c.get("bullets") or [])) if b][:3],
+                    "buttons": []}
+            raw_buttons = c.get("buttons")
+            if not isinstance(raw_buttons, list) or not raw_buttons:
+                return [], f"la tarjeta {i} necesita al menos un botón"
+            if len(raw_buttons) > self.CARD_LIMITS[1]:
+                return [], f"la tarjeta {i} tiene {len(raw_buttons)} botones: máximo {self.CARD_LIMITS[1]}"
+            for b in raw_buttons:
+                if not isinstance(b, dict):
+                    return [], f"la tarjeta {i} tiene un botón que no es un objeto"
+                label = self._card_text(b.get("label"), 32)
+                if not label:
+                    return [], f"la tarjeta {i} tiene un botón sin «label» corto y sin HTML"
+                btn: dict = {"id": uuid.uuid4().hex[:6], "label": label}
+                tool = str(b.get("tool") or "").strip()
+                reply = self._card_text(b.get("reply"), 500)
+                if tool:
+                    if tool not in self.CARD_TOOLS:
+                        return [], (f"el botón «{label}» sólo puede llamar a "
+                                    f"{' o '.join(sorted(self.CARD_TOOLS))}, no a «{tool}»")
+                    bargs = b.get("args")
+                    if not isinstance(bargs, dict) or not bargs:
+                        return [], f"el botón «{label}» necesita «args» con los parámetros de {tool}"
+                    err, _strong, _soft = self.precheck(tool, bargs)   # se valida igual que una llamada de la IA
+                    if err:
+                        return [], f"el botón «{label}»: {err}"
+                    btn["tool"], btn["args"] = tool, bargs
+                    # «show» lo genera SIEMPRE G3 a partir de los args: si lo escribiera la IA, podría no
+                    # coincidir con lo que se ejecuta al pulsar (y pulsar es la confirmación).
+                    btn["show"] = self._describe_action(tool, bargs)
+                elif reply:
+                    btn["reply"] = reply
+                else:
+                    return [], f"el botón «{label}» necesita «reply» (texto que se envía al chat) o «tool»+«args»"
+                card["buttons"].append(btn)
+            out.append(card)
+        return out, ""
+
+    def _propose_options(self, args: dict) -> str:
+        cards, err = self._build_option_cards(args)
+        if err:
+            return f"Error: {err}"
+        self.cards.extend(cards)
+        return (f"Propuesta enviada: {len(cards)} tarjeta(s) con botones. Cuando el usuario pulse uno, verás lo que "
+                "eligió en su próximo mensaje o en la ejecución de la acción; no repitas las opciones en texto.")
+
 
     def _apply_patch(self, pid: str) -> str:
         from . import subagent as SA
@@ -2675,6 +3315,11 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
         yield {"type": "file", "path": ctx.files_out.pop(0)}
     while ctx.proposals:
         yield {"type": "team_proposal", "team": ctx.proposals.pop(0)}
+    while ctx.cards:   # tarjetas con botones (propose_options y resultados de manage_models)
+        yield {"type": "option_cards", "cards": ctx.cards.pop(0)}
+    if ctx.pending_model_change:   # la IA cambió el modelo: el cliente ajusta su selector
+        yield {"type": "model_change", "value": ctx.pending_model_change}
+        ctx.pending_model_change = None
     sink.append(result)
 
 

@@ -61,6 +61,12 @@ propón el ajuste concreto (app_settings) o el paso que debe dar; no adivines.
 Si un comando falla dos veces por el mismo motivo, cambia de método en vez de repetirlo.
 - **Si el usuario te pide cambiar cómo funcionas** (temperatura, memoria, permisos, carpetas, correo…), hazlo con \
 app_settings (action=get para ver los ajustes, set para cambiarlos); el usuario lo confirma.
+- **Si el usuario habla de modelos de IA** (recomendaciones, descargar, cargar, quitar, cuál elegir…), usa \
+manage_models: recommend con lo que quiere, search con filtros, list para ver lo descargado y download/load/use/delete \
+para actuar; los resultados se ven como tarjetas con botones y pulsar un botón ya es su confirmación.
+- **Si hay 2-4 alternativas claras para que el usuario elija** (planes, ideas, configuraciones), muéstralas con \
+propose_options en tarjetas con botones en vez de una lista de texto: título, viñetas cortas y hasta 3 botones por \
+tarjeta; un botón puede enviar un texto fijado (reply) o ejecutar manage_models/app_settings (se muestra qué cambiará).
 """ + FOLDER_ACCESS_RULE + """
 - **Actúa, no anuncies.** No escribas «ahora leo X» sin llamar a la herramienta en ese mismo turno. \
 Termina sólo cuando la tarea esté hecha o necesites una decisión del usuario.

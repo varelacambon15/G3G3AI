@@ -247,46 +247,106 @@
           <div class="card">
             <h2>Buscar y descargar modelos <small>Hugging Face · formato GGUF</small></h2>
             <form id="hub-search" class="row hub-form">
-              <input id="hub-q" class="grow" type="search" placeholder="Buscar: qwen 8b, gemma 4b, llama, coder…">
-              <select id="hub-sort" title="Orden en Hugging Face">
+              <input id="hub-q" class="grow" type="search" placeholder="Buscar: qwen 8b, gemma 4b, llama, coder… (vacío = explorar con filtros)">
+              <select id="hub-sort" title="Orden de los resultados">
                 <option value="downloads">Más descargados</option>
                 <option value="trending">Tendencia</option>
                 <option value="likes">Más «me gusta»</option>
-                <option value="updated">Más recientes</option>
+                <option value="recent">Más recientes</option>
+                <option value="updated">Actualizados</option>
+                <option value="size">Tamaño</option>
               </select>
               <button class="primary">Buscar</button>
             </form>
             <div class="hub-explore">
               <span class="muted">Explorar:</span>
-              <button class="chip-btn" data-q="instruct" data-cap=""><span class="ico" data-icon="chat"></span> Chat general</button>
-              <button class="chip-btn" data-q="coder" data-cap="code"><span class="ico" data-icon="code"></span> Código</button>
-              <button class="chip-btn" data-q="vl" data-cap="vision"><span class="ico" data-icon="eye"></span> Visión</button>
-              <button class="chip-btn" data-q="r1" data-cap="reasoning"><span class="ico" data-icon="brain"></span> Razonamiento</button>
-              <button class="chip-btn" data-q="a3b" data-cap=""><span class="ico" data-icon="bolt"></span> MoE rápidos</button>
-              <button class="chip-btn" data-q="4b" data-cap="" data-size="s">Pequeños</button>
-              <button class="chip-btn" data-q="stable diffusion" data-cap="image"><span class="ico" data-icon="image"></span> Imágenes</button>
+              <button class="chip-btn" data-cap="chat" data-size=""><span class="ico" data-icon="chat"></span> Chat general</button>
+              <button class="chip-btn" data-cap="code" data-size=""><span class="ico" data-icon="code"></span> Código</button>
+              <button class="chip-btn" data-cap="vision" data-size=""><span class="ico" data-icon="eye"></span> Visión</button>
+              <button class="chip-btn" data-cap="reasoning" data-size=""><span class="ico" data-icon="brain"></span> Razonamiento</button>
+              <button class="chip-btn" data-type="moe" data-size=""><span class="ico" data-icon="bolt"></span> MoE rápidos</button>
+              <button class="chip-btn" data-size="s" data-cap=""><span class="ico" data-icon="chat"></span> Pequeños</button>
+              <button class="chip-btn" data-cap="embeddings" data-size=""><span class="ico" data-icon="file"></span> Embeddings</button>
             </div>
-            <div id="hub-filters" class="hub-filters hidden">
-              <select id="f-size" title="Tamaño">
+            <div id="hub-filters" class="hub-filters">
+              <label class="toggle" title="Sólo modelos que quepan en la memoria de este ordenador">
+                <input type="checkbox" id="f-fits"> Cabe en este equipo</label>
+              <select id="f-size" title="Tamaño en parámetros">
                 <option value="">Cualquier tamaño</option>
-                <option value="xs">Diminutos (≤ 2B)</option>
-                <option value="s">Pequeños (3–4B)</option>
-                <option value="m">Medianos (7–9B)</option>
-                <option value="l">Grandes (12–14B)</option>
-                <option value="xl">Muy grandes (≥ 20B)</option>
-                <option value="moe">Sólo MoE</option>
+                <option value="xs">≤ 2B</option>
+                <option value="s">3–4B</option>
+                <option value="m">7–9B</option>
+                <option value="l">12–14B</option>
+                <option value="xl">20–35B</option>
+                <option value="xxl">&gt; 35B</option>
               </select>
-              <label class="toggle"><input type="checkbox" id="f-vision"> Visión</label>
-              <label class="toggle"><input type="checkbox" id="f-code"> Código</label>
-              <label class="toggle"><input type="checkbox" id="f-reason"> Razonamiento</label>
-              <label class="toggle" title="Según la memoria detectada en este ordenador"><input type="checkbox" id="f-fits"> Sólo los que caben</label>
-              <select id="f-order" title="Ordenar resultados">
-                <option value="">Orden de Hugging Face</option>
-                <option value="small">Más pequeños primero</option>
-                <option value="big">Más grandes primero</option>
-                <option value="recent">Actualizados recientemente</option>
+              <select id="f-type" title="Denso o mezcla de expertos">
+                <option value="">Denso o MoE</option>
+                <option value="dense">Denso</option>
+                <option value="moe">MoE</option>
               </select>
+              <select id="f-family" title="Familia del modelo">
+                <option value="">Cualquier familia</option>
+                <option value="qwen">Qwen</option>
+                <option value="gemma">Gemma</option>
+                <option value="llama">Llama</option>
+                <option value="mistral">Mistral</option>
+                <option value="granite">Granite</option>
+                <option value="phi">Phi</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="smollm">SmolLM</option>
+                <option value="otras">Otras</option>
+              </select>
+              <select id="f-author" title="Autor del repositorio">
+                <option value="">Cualquier autor</option>
+                <option value="official">Oficiales</option>
+                <option value="unsloth">unsloth</option>
+                <option value="bartowski">bartowski</option>
+                <option value="ggml-org">ggml-org</option>
+              </select>
+              <select id="f-quant" title="Cuantización disponible">
+                <option value="">Cualquier cuantización</option>
+                <option value="Q4_K_M">Q4_K_M</option>
+                <option value="Q5Q6">Q5 / Q6</option>
+                <option value="Q8">Q8</option>
+                <option value="IQ">IQ</option>
+              </select>
+              <select id="f-license" title="Licencia">
+                <option value="">Cualquier licencia</option>
+                <option value="open">Abierta (Apache/MIT)</option>
+                <option value="conditional">Con condiciones</option>
+              </select>
+              <select id="f-lang" title="Idioma">
+                <option value="">Cualquier idioma</option>
+                <option value="es">Español</option>
+                <option value="multilingual">Multilingüe</option>
+              </select>
+              <select id="f-updated" title="Fecha de actualización">
+                <option value="">Cualquier fecha</option>
+                <option value="week">Última semana</option>
+                <option value="month">Último mes</option>
+                <option value="3months">Últimos 3 meses</option>
+                <option value="year">Último año</option>
+              </select>
+              <label class="gb-range" title="Tamaño del archivo en GB">GB
+                <input id="f-gb-min" type="number" min="0" step="0.5" placeholder="mín">
+                <input id="f-gb-max" type="number" min="0" step="0.5" placeholder="máx">
+              </label>
             </div>
+            <div class="hub-caps" id="f-caps">
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="chat"> Chat</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="tools"> Herramientas / agente</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="vision"> Visión</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="code"> Código</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="reasoning"> Razonamiento</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="embeddings"> Embeddings</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="voice"> Voz (ASR/TTS)</label>
+            </div>
+            <div class="hub-chips-row">
+              <div id="hub-chips" class="chips"></div>
+              <button id="hub-clear" class="ghost small" type="button">Limpiar filtros</button>
+            </div>
+            <p id="hub-updated" class="muted small-text"></p>
             <p id="hub-count" class="muted small-text"></p>
             <div id="downloads"></div>
             <ul id="hub-results" class="list"></ul>

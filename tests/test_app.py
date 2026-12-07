@@ -589,7 +589,7 @@ def test_web_tools_in_chat(env, monkeypatch):
     from g3g3ai.files import Files
     from g3g3ai.tools import ToolContext
     ctx = ToolContext(Files(cfg), cfg, agent=False, web=True)
-    assert ctx.names() == ["create_document", "app_settings", "web_search", "fetch_url"]   # sin Agente: documentos, web y sus ajustes
+    assert ctx.names() == ["create_document", "app_settings", "propose_options", "web_search", "fetch_url"]   # sin Agente: documentos, web, sus ajustes y tarjetas de opciones
     ctx = ToolContext(Files(cfg), cfg, agent=True, web=False)
     assert "web_search" not in ctx.names() and "read_file" in ctx.names()
     from g3g3ai import web

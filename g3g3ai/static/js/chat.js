@@ -836,6 +836,7 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   const sb = typeof sourcesBlock === "function" ? sourcesBlock(extra.sources || []) : null;
   if (sb) frag.append(sb);
   for (const t of extra.teams || []) frag.append(teamProposalCard(t, extra.msgId));
+  if ((extra.cards || []).length) frag.append(optionCardsRow(extra.cards, extra.msgId));
   const outs = [...new Set(extra.files || [])];
   if (outs.length) frag.append(h("div", { class: "file-cards" }, outs.map(fileCard)));
   // Lo generado llega por el mismo canal: imágenes en miniatura; música y vídeo con su reproductor.
@@ -885,7 +886,7 @@ function messageEl(m, pos = -1) {
       branchNav(pos),
       (S.checkpoints || []).some((c) => c.id >= m.id) ? h("button", { class: "act", title: "Volver aquí: los archivos que la IA tocó desde este mensaje vuelven a como estaban antes", onclick: () => rewindTo(m) }, ico("rewind")) : null));
   } else {
-    el.append(assistantInner(m.content, m.reasoning, m.meta?.tools, false, { images: m.meta?.images || [], files: m.meta?.files || [], todos: m.meta?.todos || [], teams: m.meta?.team_proposals || [], msgId: m.id, sources: m.meta?.sources || [] }));
+    el.append(assistantInner(m.content, m.reasoning, m.meta?.tools, false, { images: m.meta?.images || [], files: m.meta?.files || [], todos: m.meta?.todos || [], teams: m.meta?.team_proposals || [], cards: m.meta?.option_cards || [], msgId: m.id, sources: m.meta?.sources || [] }));
     const st = m.meta?.stats || {};
     el.append(h("div", { class: "meta" },
       h("button", { class: "act", title: "Copiar", onclick: () => { copyText(m.content); } }, ico("copy")),
@@ -1482,7 +1483,7 @@ function liveKey(content, reasoning, tools, extra) {
   return JSON.stringify([reasoning.length, think.length, !body,
     (tools || []).map((t) => [t.type, t.id, t.name, t.state, (t.result || "").length, t.text, t.secs]),
     extra.todos, extra.compacted, (extra.liveOut || "").length, extra.status, extra.progress, extra.route, extra.fallbacks.length,
-    extra.files.length, extra.images.length, extra.teams.length, extra.reading]);
+    extra.files.length, extra.images.length, extra.teams.length, extra.cards.length, extra.reading]);
 }
 // Dónde empieza el texto que aún crece: tras la última tarjeta (cada tarjeta lleva la posición `at`).
 function tailStart(tools) {
@@ -1627,7 +1628,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
   const ctrl = new AbortController(); S.streaming = ctrl;
   setSending(true);
   let content = "", reasoning = "", tools = [], errorMsg = null, raf = 0;
-  const extra = { route: null, fallbacks: [], images: [], files: [], todos: [], teams: [], t0: Date.now(), reading: attachments.length };
+  const extra = { route: null, fallbacks: [], images: [], files: [], todos: [], teams: [], cards: [], t0: Date.now(), reading: attachments.length };
   // Mientras no llegue nada, «Pensando… N s» (y la fase: leyendo adjuntos, conectando…) para que nunca parezca colgado
   const waitTick = setInterval(() => { if ((!content && !reasoning && !tools.length && !extra.progress) || (tools.length && extra.last && Date.now() - extra.last > 1500)) paint(); }, 1000);
   const view = liveView();
@@ -1684,6 +1685,8 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "retract") { if (content.endsWith(ev.text)) content = content.slice(0, content.length - ev.text.length); }
       else if (ev.type === "file") extra.files.push(ev.path);
       else if (ev.type === "team_proposal") extra.teams.push(ev.team);
+      else if (ev.type === "option_cards") extra.cards.push(...ev.cards);
+      else if (ev.type === "model_change") applyModelChoice(ev.value);
       else if (ev.type === "compacted") extra.compacted = ev.messages;
       else if (ev.type === "route_fallback") extra.fallbacks.push(ev.message);
       else if (ev.type === "budget") toast(ev.pct >= 100 ? `Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000, ev.pct >= 100 ? "warn" : "info");
@@ -1874,4 +1877,113 @@ async function openProposalInTeam(t) {
   TEAM.data.name = t.name;
   TEAM.data.members = t.members.map((m) => ({ id: m.id, name: m.name, role: m.role, model: m.model, tools: m.tools }));
   drawTeamBar(); drawTeam();
+}
+
+// --- Tarjetas con botones (lote 20b): propuestas de la IA y resultados de manage_models -------------------
+// Pulsar un botón ES la confirmación de esa acción concreta: el servidor ejecuta lo guardado en la tarjeta.
+function optionCardsRow(cards, msgId) {
+  return h("div", { class: "opt-cards", role: "group", "aria-label": "Opciones propuestas por la IA" },
+    cards.map((c) => optionCard(c, msgId)));
+}
+function optionCard(c, msgId) {
+  const card = h("div", { class: "opt-card" + (c.chosen ? " chosen" : ""), "data-card": c.id });
+  const draw = () => {
+    card.innerHTML = "";
+    if (c.chosen) card.classList.add("chosen"); else card.classList.remove("chosen");
+    card.append(h("div", { class: "tp-head" },
+      h("span", { class: "tp-mico" }, ico(c.kind === "models" ? "cube" : "flask")),
+      h("div", { class: "grow" },
+        h("b", {}, c.title || ""),
+        c.subtitle ? h("div", { class: "muted small" }, c.subtitle) : null)));
+    if ((c.badges || []).length) card.append(h("div", { class: "opt-badges" },
+      c.badges.map((b) => h("span", { class: "tp-badge" }, b))));
+    if ((c.bullets || []).length) card.append(h("ul", { class: "opt-bullets" },
+      c.bullets.map((b) => h("li", {}, b))));
+    const acts = h("div", { class: "tp-acts" });
+    const activeDl = c.download && c.download.status !== "done";
+    for (const b of c.buttons || []) {
+      const dl = activeDl && b.args && b.args.action === "download" && b.args.repo === c.download.repo;
+      if (c.chosen && !dl) {   // ya se eligió: las demás opciones quedan atenuadas y sin función
+        acts.append(h("span", { class: "opt-btn-done" }, b.label));
+        continue;
+      }
+      if (dl) {   // estado en vivo: «Descargando…» (el sondeo añade el porcentaje); pulsarlo ya no hace nada
+        acts.append(h("span", { class: "opt-downloading tp-badge", "data-btn": b.id }, "Descargando…"));
+        continue;
+      }
+      acts.append(h("button", {
+        class: (b.tool ? "primary" : "ghost") + " small", title: b.show || b.label,
+        "data-btn": b.id, onclick: () => chooseCardOption(c, b, msgId, draw),
+      }, ico(b.tool ? "bolt" : "chat"), b.label));
+    }
+    // En propuestas de la IA, lo que hará cada botón de acción se ve SIEMPRE (en móvil no hay «hover»).
+    if (c.kind === "options" && !c.chosen) {
+      const shows = (c.buttons || []).filter((b) => b.tool && b.show);
+      if (shows.length) card.append(h("div", { class: "opt-show muted small" },
+        shows.map((b) => h("div", {}, ico("bolt"), " ", b.label + ": " + b.show))));
+    }
+    if (c.chosen) acts.append(h("span", { class: "tp-saved" }, ico("check"), "Elegiste: " + (c.chosen.label || "")));
+    card.append(acts);
+  };
+  draw();
+  return card;
+}
+async function chooseCardOption(c, b, msgId, redraw) {
+  if (!msgId) { toast("Espera a que termine la respuesta para elegir.", 5000); return; }
+  if (S.streaming && b.reply) { toast("Espera a que termine la respuesta.", 5000); return; }
+  try {
+    const r = await api("/api/chat/card-action", { method: "POST",
+      body: { message_id: msgId, card_id: c.id, button_id: b.id } });
+    if (r.confirm_required) {   // «Borrar» fuera de Control total o aviso fuerte: confirmación aparte, en la propia tarjeta
+      const sure = h("span", { class: "opt-confirm" }, `¿Seguro? ${r.what || ""} `,
+        h("button", { class: "primary small", onclick: async () => {
+          try {
+            const r2 = await api("/api/chat/card-action", { method: "POST",
+              body: { message_id: msgId, card_id: c.id, button_id: b.id, confirm: true } });
+            c.chosen = { button: b.id, label: b.label }; redraw();
+            toast(r2.result || "Hecho", 6000);
+          } catch (e) { toast(e.message, 6000); }
+        } }, b.label === "Borrar" ? "Sí, borrar" : "Sí, continuar"),
+        h("button", { class: "ghost small", onclick: () => { sure.remove(); } }, "Cancelar"));
+      sure.querySelectorAll("button")[0].classList.add("opt-danger");
+      (cardOf(c) || document.querySelector(`[data-card="${c.id}"]`))?.append(sure);
+      return;
+    }
+    c.chosen = { button: b.id, label: b.label }; redraw();
+    if (r.download) {   // el botón cambia en vivo: Descargando… → el sondeo añade el porcentaje
+      c.download = { ...r.download, status: r.download.status || "downloading" }; redraw();
+      DOWNLOADING_CARDS.set(c.id, r.download.repo); startCardsPoll();
+    }
+    if (r.model) applyModelChoice(r.model);
+    if (r.result && /^(Error|Bloqueado|Denegado)/.test(r.result)) toast(r.result, 7000);
+  } catch (e) { toast(e.message, 7000); }
+}
+function cardOf(c) { return document.querySelector(`[data-card="${c.id}"]`); }
+// Descargas empezadas desde tarjetas: id de tarjeta → repo. El sondeo actualiza el porcentaje en vivo.
+const DOWNLOADING_CARDS = new Map();
+// Sondeo ligero mientras haya tarjetas descargando: «Descargando 45 %» y, al acabar, se quita el estado.
+let cardsPollTimer = null;
+function startCardsPoll() {
+  if (cardsPollTimer) return;
+  cardsPollTimer = setInterval(async () => {
+    if (!DOWNLOADING_CARDS.size) { clearInterval(cardsPollTimer); cardsPollTimer = null; return; }
+    let dls = null;
+    try { dls = await api("/api/hub/downloads"); } catch { return; }   // sin conexión: se reintenta
+    for (const [cardId, repo] of [...DOWNLOADING_CARDS]) {
+      const el = document.querySelector(`[data-card="${cardId}"]`);
+      const d = (dls || []).find((x) => x.repo === repo && x.status !== "done" && x.status !== "error"
+        && x.status !== "cancelled");
+      if (!el || !d) { DOWNLOADING_CARDS.delete(cardId); continue; }
+      const btn = el.querySelector(".opt-downloading");
+      if (btn) btn.textContent = `Descargando ${d.total ? Math.round(100 * (d.done || 0) / d.total) : 0} %…`;
+    }
+  }, 1500);
+}
+// La IA (o un botón) cambió el modelo: mismo efecto que tocar el selector (sin cambiar el comportamiento).
+function applyModelChoice(value) {
+  if (!value) return;
+  store.set("model", value);
+  const sel = $("#model-select");
+  if (sel && [...sel.options].some((o) => o.value === value)) { sel.value = value; updateFavButton(); }
+  setTimeout(() => { if (typeof refreshContext === "function") refreshContext(); }, 0);
 }

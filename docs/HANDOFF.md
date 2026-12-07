@@ -14,6 +14,104 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-07 — Lote 20b (parte B): gestionar modelos hablando y tarjetas con botones (OpenCode)
+
+Se implementan las **secciones 3 y 4** de `docs/encargos/encargo_lote20b_buscador.md` en la rama `lote/20b`,
+reutilizando el catálogo, `recommend` y `search_filtered` de la parte A. Un worker anterior dejó a medias
+`tools.py` (especificaciones y campos de `ToolContext`) y `db.py` (`message_with_meta`/`mark_card_choice`);
+esta sesión los revisa, corrige y completa.
+
+- **`manage_models`** (`g3g3ai/tools.py`): acciones `recommend` (objetivo + equipo simulado o real → opciones
+  del catálogo con tarjetas), `search` (filtros del buscador; tarjetas con descarga Q4_K_M concreta), `list`
+  (descargados con GB/carga/tok/s, descargas en curso y proveedores de nube), `download` (sistema de descargas
+  existente de `hub`, deduplicada), `load`/`unload` (ranuras de `llama.py`), `use` (conversación / por defecto /
+  ayudante) y `delete`. Permisos como `app_settings`: en modos que preguntan, descargar/cargar/liberar/usar/borrar
+  piden confirmación; en **Control total** se hace solo, con la única excepción de una descarga que dejaría el
+  disco con menos de 5 GB libres (o que no cabe), que se pregunta siempre (aviso fuerte); en modo Plan sólo
+  recommend/search/list. El tamaño de la descarga sale del catálogo o de la lista de archivos de HF (caché 1 h).
+- **`use`**: cambia el modelo en la base de datos (`conversation_update`) y emite `model_change` para que la
+  interfaz ajuste su selector (misma lógica que tocarlo a mano); «por defecto» actualiza además el selector
+  global del navegador; «ayudante» carga el modelo en la segunda ranura y activa `local_helper_for_small`.
+- **`propose_options`** (`tools.py`): valida 1-6 tarjetas, 3 botones por tarjeta, textos cortos sin HTML
+  (se rechaza «<») y botones con `reply` o `tool`+`args` sólo de `manage_models`/`app_settings`, validados con
+  `precheck` igual que una llamada de la IA; el botón lleva `show` (qué cambiará) generado o escrito por la IA.
+- **Tarjetas en el chat**: el servidor guarda los eventos `option_cards` en `meta.option_cards` del mensaje
+  (se ven igual al reabrir, también en la app Android vía WebView) y los manda por SSE; `chat.js` los pinta en
+  fila desplazable (`.opt-cards`, CSS nuevo reutilizando `tp-*`). Nuevo `POST /api/chat/card-action`: ejecuta
+  EXACTAMENTE la acción guardada en la tarjeta (ids de tarjeta+botón; nada de lo que mande el cliente), marca la
+  elección (`mark_card_choice`; tarjeta con una sola elección) y devuelve el estado para el botón en vivo
+  («Descargando N %» con sondeo de `/api/hub/downloads`). «Borrar» fuera de Control total pide confirmación
+  aparte en la propia tarjeta. Los botones de `manage_models` se ejecutan con un `ToolContext` mínimo que lleva
+  el mismo `hub`/`llama`/hardware/conversación que el chat.
+- **Prompt del agente** (`agent_prompt.py`): dos líneas nuevas (modelos → `manage_models`; 2-4 alternativas →
+  `propose_options`). Etiquetas de herramientas en `models-ui.js`. `profiles.SMALL_TOOLS` incluye las dos
+  herramientas nuevas para modelos locales pequeños.
+- README: nueva sección «Gestionar modelos hablando y tarjetas con botones».
+- Tests: `tests/test_lote20b_tarjetas.py` (18): esquema y herramientas permitidas de `propose_options`,
+  guardado/recarga idéntica de tarjetas, ejecución exacta de la acción guardada (ignorando campos del cliente),
+  botón inexistente o ya usado → error, «Borrar» con confirmación aparte, recommend con equipo simulado,
+  download pide confirmación y respeta Control total (incluida la excepción de los 5 GB), `use` cambia la
+  conversación, `delete` según modo, Plan bloquea escrituras, list/search con tarjetas, prompt, y una prueba
+  Playwright que pulsa «Descargar» con descarga simulada (botón → «Descargando…»).
+
+### Revisión del director (Claude, 2026-12-07)
+Workers: parte A con `opencode/deepseek-v4.1-flash-free` (Go agotado); parte B empezada con el mismo (cuota
+gratis agotada a medias), NVIDIA GLM sin respuesta y terminada con `zai-coding-plan/glm-5.3-flash`.
+Arreglos del director tras revisar el diff y probar la interfaz en un servidor aislado:
+- **«Qué cambiará» lo genera siempre G3** (`_describe_action`), sin recortar cambios: antes la IA podía
+  escribir su propio `show` y un botón «Cambiará: tema» podía activar otra cosa (pulsar es la confirmación).
+- **Los avisos fuertes piden confirmación aparte** también al pulsar un botón (ajustes de seguridad como
+  `full_control`, descarga que deja < 5 GB): `card-action` devuelve `confirm_required`, como «Borrar».
+- **Una acción fallida ya no bloquea la tarjeta** (antes quedaba «Elegiste: …» aunque fallase) y dos
+  pulsaciones seguidas no la ejecutan dos veces (`CARD_BUSY`).
+- **«Poner por defecto» sólo en modelos descargados** (sin descargar fallaba y bloqueaba «Descargar»).
+- En propuestas de la IA, el «qué cambiará» de cada botón de acción se ve en la tarjeta (en móvil no hay
+  `title`/hover).
+- 4 tests nuevos en `tests/test_lote20b_tarjetas.py`. Comprobado a mano: tarjetas en escritorio y móvil
+  (fila con desplazamiento), buscador con el cuadro vacío contra Hugging Face real (40 resultados) y filtro
+  «Cabe en este equipo».
+- Pendiente menor: con filtros locales («Cabe», GB) cada página trae pocos resultados (p. ej. 3) y hay que
+  pulsar «Cargar más»; «Ver ficha» abre Modelos sin preseleccionar el modelo; el «chat directo» de Android no
+  pinta tarjetas (no habla con el servidor; la app principal sí, por WebView).
+
+---
+
+## 2026-12-07 — Lote 20b (parte A): catálogo de recomendados actualizable y buscador con filtros (OpenCode)
+
+Se implementan las **secciones 1 y 2** de `docs/encargos/encargo_lote20b_buscador.md` en la rama `lote/20b`.
+Las secciones 3 (`manage_models`) y 4 (tarjetas/`propose_options`) quedan para el siguiente encargo.
+
+- **Catálogo** (`g3g3ai/model_catalog.json` + nuevo `g3g3ai/model_catalog.py`): 18 modelos verificados en
+  Hugging Face (Gemma 4 E2B/E4B/12B/26B-A4B/31B, Qwen 3.5 2B/4B/9B/27B/35B-A3B, Qwen 3.8 27B, Qwen4 35B-A3B,
+  Granite 4.2 3B, SmolLM3 3B, Qwen3 Coder 30B-A3B, Qwen2.5 Coder 7B, Nomic Embed v1.5, BGE-M3) con archivo
+  Q4_K_M exacto, bytes, mmproj, capacidades y «para qué». `load()`/`refresh()` descargan como mucho una vez al
+  día desde `raw.githubusercontent.com/<repo del updater>/main/...`, con timeout de 5 s, caché en datos y
+  validación de esquema/versión; si falla se usa la copia incluida. Repos y archivos comprobados en
+  `.delegaciones/repos_comprobados.txt`.
+- Repos verificados contra la API real de Hugging Face (`/api/models/<repo>` y `/tree/main`):
+  `unsloth/gemma-4-E2B-it-GGUF`, `unsloth/gemma-4-E4B-it-GGUF`, `unsloth/gemma-4-12b-it-GGUF`,
+  `unsloth/gemma-4-26B-A4B-it-GGUF`, `unsloth/gemma-4-31B-it-GGUF`, `unsloth/Qwen3.5-2B-GGUF`,
+  `unsloth/Qwen3.5-4B-GGUF`, `unsloth/Qwen3.5-9B-GGUF`, `unsloth/Qwen3.5-27B-GGUF`,
+  `unsloth/Qwen3.5-35B-A3B-GGUF`, `unsloth/Qwen3.8-27B-GGUF`, `unsloth/Qwen4-35B-A3B-GGUF`,
+  `ibm-granite/granite-4.2-3b-GGUF`, `ggml-org/SmolLM3-3B-GGUF`,
+  `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`, `Qwen/Qwen2.5-Coder-7B-Instruct-GGUF`,
+  `nomic-ai/nomic-embed-text-v1.5-GGUF` y `gpustack/bge-m3-GGUF`.
+- **Recomendador** (`g3g3ai/hardware.py`): `PICKS`/`TIER_PICKS` salen ahora del catálogo con el mismo formato;
+  `recommend(hw, capabilities, max_gb)` añade `levels` (mejor + 2 alternativas por nivel), `best` y
+  `next_step` desde Gemma 4 E2B. `picks_for()` lee el catálogo actual.
+- **Buscador** (`g3g3ai/hub.py`, `server.py`, `static/index.html`, `static/js/local-models.js`,
+  `static/style.css`): búsqueda con el cuadro vacío, filtros combinables (cabe, tamaño, GB, denso/MoE,
+  capacidad, familia, autor, cuantización, licencia, idioma, actualizado), chips quitables, «Limpiar filtros»,
+  orden, «Cargar más» por cursor, filtros en `localStorage` y «Recomendaciones actualizadas el …». La API
+  `/api/hub/search` se mantiene igual; el UI usa la nueva `/api/hub/search/filtered`. Los archivos se piden con
+  caché de 1 h y solo para los resultados visibles.
+- Endpoints nuevos: `GET /api/hub/search/filtered` y `GET /api/models/catalog` (lanza la actualización diaria
+  en segundo plano). `packaging/g3g3ai.spec` incluye el JSON.
+- Tests: `tests/test_lote20b.py` (14). Suite completa `python -m pytest -q tests`: 448 passed, 6 skipped.
+  `node --check` del JS tocado: OK. Informe en `.delegaciones/informe_20b_A.md`.
+
+---
+
 ## 2026-12-06 (noche) — Prerelease 0.47.0 (`v0.47.0-pre`) (director: Claude Opus 5.5)
 
 Decisión del usuario: sacar cuanto antes un prerelease funcional con lo ya hecho (lotes 9-21, 20A y resto del 20);
