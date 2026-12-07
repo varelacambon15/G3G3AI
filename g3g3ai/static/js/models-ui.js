@@ -82,6 +82,7 @@ paintIcons();
 // Herramientas en lenguaje normal (como Claude Code): «Leyó app.py», «Ejecutó `pytest`»
 const TOOL_UI = {
   list_dir: ["folder", "Listó", "Listando", "path"], read_file: ["file", "Leyó", "Leyendo", "path"],
+  read_table: ["file", "Leyó la tabla", "Leyendo la tabla", "path"],
   grep_files: ["search", "Buscó", "Buscando", "pattern"], search_files: ["search", "Buscó archivos", "Buscando archivos", "query"],
   write_file: ["doc", "Escribió", "Escribiendo", "path"], edit_file: ["pencil", "Editó", "Editando", "path"],
   create_document: ["doc", "Creó", "Creando", "path"], run_command: ["terminal", "Ejecutó", "Ejecutando", "command"],

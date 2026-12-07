@@ -24,7 +24,7 @@ import httpx
 SYNC_KEYS = [
     "providers", "default_system_prompt", "temperature", "max_tokens",
     "router_mode", "router_fast", "router_strong", "ai_write", "ai_commands", "publish_confirm",
-    "web_provider", "web_api_key", "web_mode", "voice_engine", "voice_language", "voice_model", "hf_token", "github_token", "agent_profile", "agent_temperature", "local_thinking", "local_only", "command_allow", "commands_trusted", "team", "teams", "model_prices", "monthly_budget_usd", "memory_enabled", "memory_auto", "memory_api",
+    "web_provider", "web_api_key", "web_mode", "voice_engine", "voice_language", "voice_model", "hf_token", "github_token", "agent_profile", "agent_temperature", "local_thinking", "local_kv_q8", "local_only", "command_allow", "commands_trusted", "team", "teams", "model_prices", "monthly_budget_usd", "memory_enabled", "memory_auto", "memory_api",
     "vision_fallback", "context_budget", "image_provider", "image_model", "image_mode", "image_size",
     "music_provider", "music_model", "music_input", "video_provider", "video_model", "video_input",
     "video_confirm", "media_timeout_min", "replicate_api_key", "fal_api_key",

@@ -14,6 +14,77 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-07 — Tanda A1 del lote 22: revisión del director (Claude Opus 5.5, esfuerzo alto)
+
+Dos subagentes (Sonnet) en paralelo sobre archivos separados; integración y revisión del director:
+
+- **`kv_error` era demasiado amplio:** buscaba «flash_attn»/«type_v», que salen en el log NORMAL de llama-server, así que
+  cualquier fallo de carga habría disparado la recarga sólo con K. Ahora es una expresión regular con los mensajes de
+  rechazo reales («V cache quantization requires flash_attn», «unsupported cache type»…) y tiene prueba.
+- **`tools_tokens` conectado:** las dos llamadas a `builder.build` de `server.py` (pre-lectura y envío real) pasan
+  `builder.tools_tokens(cpid, ctx)`; así el presupuesto del historial descuenta las definiciones de herramientas y los dos
+  caminos recortan igual (el prefijo en caché sigue valiendo).
+- **La pre-lectura borraba los permisos guardados:** se saltaba la carga de «permitir siempre aquí» de la conversación,
+  pero `ToolContext` hacía `session_allow.setdefault(cid, set())` y dejaba un conjunto VACÍO; el primer envío tras abrir
+  G3 ya no recuperaba los permisos de la base de datos. Ahora la pre-lectura usa una copia y no toca el registro compartido
+  (`test_prewarm_keeps_saved_permissions_of_conversation`).
+- **Borrador DSpark (LiquidAI) no cargaba** (informe del usuario con LFM2.5-8B-A1B + `LFM2.5-8B-A1B-DSpark-Q8_0`): es un
+  acoplado (sin embeddings ni cabeza propios) y llama-server sólo lo acepta con `--spec-type draft-dspark`; G3 lo pasaba
+  como borrador clásico (`-md … --draft-max 16`). Ahora `draft_flags` detecta `--spec-type` en el `--help`, `is_dspark()`
+  reconoce el archivo por el nombre y `build_cmd` añade `--spec-type draft-dspark`; con un motor sin esa opción se carga
+  sin borrador en vez de fallar (`test_dspark_draft_needs_spec_type`). Queda para la tanda B: MTP de Qwen4
+  (`--spec-type draft-mtp`, sin archivo aparte) y la tabla n-gram de los Qwen4 de ISTA (descargarla como `…-00002-of-00002`).
+- Revisado sin cambios: `read_table` usa el mismo `files.resolve` (carpetas permitidas, rutas bloqueadas) que `read_file`;
+  la vista previa sólo se aplica con herramientas; la pre-lectura no guarda nada ni carga modelos.
+- Comprobado en el navegador (servidor aislado): la tarjeta del adjunto con vista previa lleva su aviso y el interruptor
+  «Memoria de contexto comprimida (8 bits)» aparece en Ajustes, activado por defecto.
+- **Pendiente en el Ultra 5 con llama-server real:** confirmar `-fa on` + `q8_0` en K y V con el motor instalado, que la
+  pre-lectura acierta en la caché (`cache_n` alto en el log al enviar) y medir el tiempo hasta la primera palabra con un
+  Excel grande antes y después.
+
+## 2026-12-07 — Tanda A1 (parte adjuntos): vista previa de adjuntos grandes, `read_table` y pre-lectura (Claude, subagente)
+
+- **Vista previa** (`server.expand_attachments(paths, preview)`): con herramientas (`use_tools`/perfil agente), un adjunto de
+  más de 12 000 caracteres de texto no se pega entero. Hojas de cálculo (xlsx/xlsm/xls/ods) y CSV/TSV: por hoja, nombre, filas
+  de datos, columnas, cabecera y 15 primeras filas (≤ 6 000 caracteres, `documents.table_preview`) + «Vista previa: el archivo
+  completo tiene N filas. Para leer más usa la herramienta read_table…». Resto (PDF/Word/PowerPoint/texto largo): primeros
+  8 000 caracteres + aviso de «read_file con este path (y start_line)». Sin herramientas: texto completo como antes. La meta
+  del adjunto lleva `"preview": true` (la tarjeta del chat avisa en su tooltip). `expand_attachments` ahora se llama
+  **después** de resolver perfil/agente (antes se llamaba al principio de `chat`).
+- **`read_table`** (`tools.py`, sólo lectura, mismo `files.resolve` que `read_file`): `path`, `sheet`, `rows` («1-50», por defecto
+  50), `columns` (nombres de cabecera o letras), `filter` (texto en la fila). Salida «Cabecera: … / n: a | b | c» + «filas X-Y de
+  N», acotada por `result_limit`/`READ_LIMIT_FOR_AI`. Soporta xlsx-familia, `.xls` (xlrd), `.ods` (parser nuevo
+  `documents._ods_sheets`), CSV/TSV (separador detectado, UTF-8 con/sin BOM y Latin-1). Está en `SMALL_TOOLS`,
+  `PARALLEL_TOOLS`, `FILE_TOOLS`, y **no** en un grupo de `TOOL_GROUPS` (como `read_file`, `_relevant` nunca la oculta).
+  Línea nueva en `agent_prompt.py`. `documents._xls` se reescribió sobre `_xls_rows` (misma salida).
+- **Pre-lectura** (`POST /api/chat/prewarm`): al adjuntar, `chat.js` (`schedulePrewarm`, 500 ms, sólo modelo local) llama al endpoint.
+  El servidor ejecuta `chat_turn(body, prewarm=True)` en segundo plano: el MISMO código que `/api/chat` (misma
+  `turn_system`, `compose_system`, `make_ctx`, `builder.build` y `local_run_opts`) pero con la conversación en memoria y el
+  mensaje de usuario = sólo el bloque de adjuntos, y manda a llama-server `max_tokens=1`, `cache_prompt`, mismas `tools`. El
+  turno real escribe `adjuntos + "\n\n" + texto`, así que el prefijo coincide. No guarda nada ni carga modelos; se omite con
+  imágenes/PDF escaneados, sin modelo cargado o si no es local. Si el usuario envía mientras aún se prepara el prompt, se cancela
+  la pre-lectura; si ya está en llama-server, el envío espera su turno y aprovecha la caché (`-np 1`).
+- **Herramientas opcionales (`TOOL_GROUPS`)** dependen del texto (`tc.focus`) y van al principio del prompt: ahora `focus` incluye los
+  nombres de los adjuntos, la pre-lectura deja fijos esos grupos y un chat nuevo los hereda por `prewarm_key`. **Límite conocido:** si el
+  texto que se escribe después activa un grupo NUEVO («correo», «excel»…), ese turno relee todo (caché perdida, sin error).
+- Tests: `tests/test_lote22_a1_adjuntos.py` (read_table, vista previa, prewarm vs envío real con `FAKE_LLAMA_LOG`).
+  **Pendiente:** probar con un llama-server real (comprobar en los logs que el turno real reutiliza el prefijo: `cache_n`).
+
+## 2026-12-07 — Tanda A1 (parte llama/contexto): caché KV en 8 bits y recorte de emergencia (Claude, subagente)
+
+- **Caché KV en 8 bits** (`local_kv_q8`, por defecto sí; Ajustes → Modelos, `selfconfig`, `sync`): `llama.build_cmd` añade
+  `--cache-type-k q8_0 --cache-type-v q8_0` salvo que los «Argumentos extra» ya fijen el tipo. Con V cuantizada se pasa
+  `-fa on` sólo si el `--help` del motor lo admite (`flash_attn_value`). Si el motor rechaza la caché (`kv_error` sobre
+  el log) se recuerda el modelo en `kv_k_only` y se recarga una vez con sólo K en 8 bits. El contexto automático
+  (`hardware.auto_ctx_info`) ya cuenta la caché en 8 bits.
+- **Contexto local lleno** (`providers._openai_chat`): si llama-server rechaza una petición por tamaño de contexto
+  (`is_context_error`) con herramientas en el historial, `_squeeze_openai` deja los resultados antiguos en un resumen
+  de 300 caracteres (y acorta el último si hace falta) y se repite el mismo paso UNA vez, con aviso «🗜 Recortando…».
+  Preventivo: por encima del 90 % de `n_ctx` (estimado) se recorta antes de enviar.
+- **`context.budget()`/`build()`** aceptan `tools_tokens` (se descuenta en local). Lo pasa `server.py` (revisión del
+  director, arriba).
+- Tests: `tests/test_lote22_a1_kv_contexto.py`. Sin probar con un llama-server real (la reserva V→K depende del texto del error).
+
 ## 2026-12-07 — G3 se abría en el navegador en el Ultra 5 (director: Claude Opus 5.5)
 
 - **Síntoma:** el portátil (`C:\Programas\G3`) abría el navegador. `datos\g3g3ai-console.log`:

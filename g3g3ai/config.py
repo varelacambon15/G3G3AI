@@ -101,6 +101,7 @@ DEFAULTS: dict = {
     "command_allow": [],        # comandos que el agente puede ejecutar sin preguntar (exactos o con comodines *)
     "agent_temperature": 0.3,   # temperatura de los modelos LOCALES cuando usan herramientas (llamar herramientas pide precisión)
     "local_thinking": False,    # dejar que los modelos locales «piensen» antes de responder (más lento; mejor en problemas difíciles)
+    "local_kv_q8": True,        # caché de contexto en 8 bits en modelos locales: mitad de RAM y más contexto, con una pérdida de precisión pequeña
     "agent_profile": "auto",    # auto | small | standard | full: cuánto se le exige al modelo
     # Perfiles de uso (personas): nombre, icono, modelo, instrucciones, temperatura, modo, herramientas y carpetas.
     "profiles": personas.defaults(),

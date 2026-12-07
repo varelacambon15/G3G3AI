@@ -2579,8 +2579,18 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         return db.get_conversation(cid)
 
     # --- Chat ---------------------------------------------------------------------
-    def expand_attachments(paths: list[str]) -> tuple[str, list[dict]]:
-        """Texto de los adjuntos + metadatos. Imágenes y PDF escaneados se envían aparte (context.py)."""
+    ATTACH_PREVIEW_OVER = 12_000    # con herramientas, un adjunto de más texto que esto se envía como vista previa
+    ATTACH_PREVIEW_TEXT = 8_000     # caracteres que se envían de un documento largo (el resto lo lee la IA si lo necesita)
+
+    def _cut_preview(text: str, total: str) -> str:
+        shown = f"{ATTACH_PREVIEW_TEXT:,}".replace(",", ".")
+        return (text[:ATTACH_PREVIEW_TEXT] + f"\n[Vista previa: se muestran {shown} caracteres de {total}. "
+                "Usa read_file con este path (y start_line) para leer el resto.]")
+
+    def expand_attachments(paths: list[str], preview: bool = False) -> tuple[str, list[dict]]:
+        """Texto de los adjuntos + metadatos. Imágenes y PDF escaneados se envían aparte (context.py).
+        preview=True (hay herramientas): un adjunto grande se sustituye por una vista previa y la IA lee el resto
+        con read_table / read_file; así el modelo no procesa decenas de miles de tokens antes de empezar."""
         parts, meta = [], []
         for p in paths:
             try:
@@ -2596,12 +2606,26 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     if not text.strip() and path.suffix.lower() == ".pdf":
                         meta.append({"name": path.name, "path": str(path), "kind": "pdf_scan"})
                         continue
+                    if preview and len(text) > ATTACH_PREVIEW_OVER:
+                        shown = D.table_preview(path) if path.suffix.lower() in D.SPREADSHEET_EXT else None
+                        if shown is None:
+                            shown = _cut_preview(text, f"{len(text):,}".replace(",", ".") + " en total")
+                        parts.append(f"Documento adjunto `{path}`:\n```\n{shown}\n```")
+                        meta.append({"name": path.name, "path": str(path), "kind": "document", "preview": True})
+                        continue
                     parts.append(f"Documento adjunto `{path}`:\n```\n{text}\n```")
                     meta.append({"name": path.name, "path": str(path), "kind": "document"})
                     continue
                 f = files.read_text(str(path), 60_000)
             except (FileAccessError, D.DocumentError) as e:
                 raise HTTPException(400, str(e)) from e
+            if preview and len(f["content"]) > ATTACH_PREVIEW_OVER:
+                shown = D.table_preview(path) if path.suffix.lower() in D.CSV_EXT else None
+                if shown is None:
+                    shown = _cut_preview(f["content"], f"un archivo de {path.stat().st_size:,} bytes".replace(",", "."))
+                parts.append(f"Archivo adjunto `{f['path']}`:\n```\n{shown}\n```")
+                meta.append({"name": f["name"], "path": f["path"], "kind": "text", "preview": True})
+                continue
             note = "\n[... truncado ...]" if f["truncated"] else ""
             parts.append(f"Archivo adjunto `{f['path']}`:\n```\n{f['content']}{note}\n```")
             meta.append({"name": f["name"], "path": f["path"], "kind": "text"})
@@ -2692,8 +2716,86 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         if not llama.ready:
             yield {"type": "error", "message": f"No se pudo cargar {name}: {(llama.error or 'error desconocido')[:400]}"}
 
+    async def prewarm_send(p: dict, model: str, msgs: list[dict], run_opts: dict, ctx) -> None:
+        """Manda a llama-server el prompt ya armado con max_tokens=1 y cache_prompt (sin herramientas ni streaming): sólo
+        sirve para que lo procese y lo deje en su caché. El cuerpo replica el de providers._openai_chat para el modelo local."""
+        msgs = list(msgs)
+        try:   # el mismo recorte que hace el turno real antes de enviar (si no, el prefijo podría diferir)
+            providers_mod._trim_openai(msgs, providers_mod._budget(run_opts), keep_steps=providers_mod.LOCAL_KEEP_STEPS,
+                                       target=providers_mod.LOCAL_TRIM_TO)
+        except AttributeError:
+            pass
+        payload = {"model": model, "messages": msgs, "stream": False, "max_tokens": 1, "cache_prompt": True,
+                   "temperature": run_opts.get("temperature")}
+        if not run_opts.get("thinking"):
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if ctx is not None:
+            payload["tools"] = ctx.openai_specs()
+        payload = {k: v for k, v in payload.items() if v is not None}
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=900), trust_env=False) as c:
+            r = await c.post(p["base_url"].rstrip("/") + "/chat/completions", json=payload, headers=providers_mod.auth_headers(p))
+            if r.status_code >= 400:
+                log.debug("Pre-lectura rechazada por el modelo local: HTTP %s", r.status_code)
+
+    # Pre-lectura de adjuntos (modelo local): ver prewarm_chat() más abajo.
+    PREWARM: dict[str, dict] = {}   # clave (conversación o prewarm_key) -> {"task": tarea, "phase": "building"|"sending"}
+
+    def prewarm_cancel(*keys) -> None:
+        """Una pre-lectura que aún está preparando el prompt se cancela (si siguiera, podría pisar la caché del turno
+        real); una que ya está leyendo en llama-server se deja terminar: el turno real espera su turno y aprovecha el prefijo."""
+        for k in keys:
+            e = PREWARM.get(k) if k else None
+            if e and e["phase"] == "building" and not e["task"].done():
+                e["task"].cancel()
+
     @app.post("/api/chat")
     async def chat(body: dict):
+        prewarm_cancel(body.get("conversation_id"), body.get("prewarm_key"))
+        return await chat_turn(body)
+
+    @app.post("/api/chat/prewarm")
+    async def prewarm_chat(body: dict):
+        """Mientras el usuario escribe, el modelo local ya procesa el adjunto: construye EXACTAMENTE el prompt que armaría
+        /api/chat (mismo sistema, mismas herramientas, mismo historial y el mismo bloque de adjuntos, con el texto vacío)
+        y se lo manda a llama-server con max_tokens=1 y cache_prompt. Al enviar de verdad, el prefijo ya está en la caché
+        del servidor y sólo se procesa lo que escribió. Responde al momento; el trabajo va en segundo plano."""
+        pid = body.get("provider") or LOCAL_PROVIDER
+        if pid != LOCAL_PROVIDER:
+            return {"ok": True, "started": False, "reason": "no es un modelo local"}
+        if not (body.get("attachments") or []):
+            return {"ok": True, "started": False, "reason": "sin adjuntos"}
+        want = resolve_local_model(body.get("model") or "local")
+        slot = llama.slot_of(want) if want else None
+        if not (slot and slot.ready) and not (llama.ready and not want):
+            return {"ok": True, "started": False, "reason": "el modelo local no está cargado"}
+        key = str(body.get("conversation_id") or body.get("prewarm_key") or "")
+        if not key:
+            return {"ok": True, "started": False, "reason": "falta prewarm_key"}
+        old = PREWARM.get(key)
+        if old and not old["task"].done():
+            old["task"].cancel()
+        entry = {"phase": "building"}
+
+        async def run() -> None:
+            try:
+                res = await chat_turn({**body, "_prewarm_entry": entry}, prewarm=True)
+                if isinstance(res, dict) and not res.get("started"):
+                    log.debug("Pre-lectura omitida: %s", res.get("reason"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001  (la pre-lectura nunca debe dar un error visible)
+                log.debug("Pre-lectura fallida: %s", str(e)[:200])
+            finally:
+                if PREWARM.get(key) is entry:
+                    PREWARM.pop(key, None)
+
+        entry["task"] = asyncio.create_task(run())
+        PREWARM[key] = entry
+        return {"ok": True, "started": True}
+
+    async def chat_turn(body: dict, prewarm: bool = False):
+        """Un turno de chat. Con prewarm=True hace todo lo que /api/chat hasta tener los mensajes y los manda a llama-server
+        sin guardar nada (ni conversación ni mensajes) ni ejecutar herramientas."""
         autoload = None
         cid = body.get("conversation_id")
         pid = body.get("provider") or LOCAL_PROVIDER
@@ -2706,11 +2808,6 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                      f"(máximo {MAX_MESSAGE_CHARS:,}). Acórtalo o divídelo en varios."
                                 .replace(",", "."))
         attachments = body.get("attachments") or []
-        t_attach = time.time()
-        attach_text, attach_meta = await asyncio.to_thread(expand_attachments, attachments)   # el OCR puede tardar
-        attach_secs = time.time() - t_attach
-        if not text and not attach_text and not body.get("continue"):
-            raise HTTPException(400, "Mensaje vacío")
         agent = bool(body.get("use_tools"))
         direct_image = None
         m_img = re.match(r"^/(imagen|img|image)\s+(.+)", text, re.S | re.I)
@@ -2728,8 +2825,6 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         mention_profile = personas.find(profiles_list, mention_name) if mention_name else None
         if mention_profile:
             text = mention_rest
-        if mention_profile and not text and not attach_text and not body.get("continue"):
-            raise HTTPException(400, "Mensaje vacío: escribe algo después del perfil")
         requested = body.get("profile") or (mention_profile or {}).get("id")
         explicit_profile = personas.find(profiles_list, requested) if requested else None
 
@@ -2748,6 +2843,17 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 agent = False
             if pcfg.get("permissions") and (explicit_profile or "mode" not in body):
                 perm_mode = pcfg["permissions"]
+        # Con herramientas (agent), un adjunto grande va como vista previa y la IA lee el resto con read_table/read_file.
+        t_attach = time.time()
+        attach_text, attach_meta = await asyncio.to_thread(expand_attachments, attachments, agent)   # el OCR puede tardar
+        attach_secs = time.time() - t_attach
+        if not text and not attach_text and not body.get("continue") and not prewarm:
+            raise HTTPException(400, "Mensaje vacío")
+        if mention_profile and not text and not attach_text and not body.get("continue") and not prewarm:
+            raise HTTPException(400, "Mensaje vacío: escribe algo después del perfil")
+        if prewarm and (direct_image is not None or not attach_text.strip()
+                        or any(a.get("kind") in ("image", "pdf_scan") for a in attach_meta)):
+            return {"ok": True, "started": False, "reason": "sin texto de adjunto que leer por adelantado"}
         if turn_profile and profile_web is not None:
             use_web = bool(profile_web)
         web_forced = True if use_web else (False if (turn_profile and profile_web is False) else None)
@@ -2757,6 +2863,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         # Último mensaje del usuario (para decidir la ruta al regenerar)
         last_user = text or next((m["content"] for m in reversed((conv or {}).get("messages", []))
                                   if m["role"] == "user"), "")
+        if prewarm and pid != LOCAL_PROVIDER:
+            return {"ok": True, "started": False, "reason": "no es un modelo local"}
         if direct_image is not None:
             candidates = []
         elif pid == AUTO_PROVIDER:
@@ -2774,6 +2882,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     model = cmodel
             want_path = resolve_local_model(model) if pid == LOCAL_PROVIDER else None
             slot = llama.slot_of(want_path) if want_path else None
+            if prewarm and (llama.state == "loading" or not (slot.ready if slot else llama.ready)):
+                return {"ok": True, "started": False, "reason": "el modelo local no está cargado"}   # nunca se carga uno por esto
             if pid == LOCAL_PROVIDER and llama.state != "loading":
                 if slot and slot.ready:
                     llama.active_idx = llama.slots.index(slot)  # su modelo ya está cargado: se reutiliza
@@ -2785,34 +2895,56 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 elif want_path:
                     autoload = want_path   # hay otro modelo cargado: cargar el pedido
             candidates = [(pid, model, None)]
-        if pid != AUTO_PROVIDER:
+        if pid != AUTO_PROVIDER and not prewarm:
             bs = costs.budget_block(cfg, db, pid, model)
             if bs["blocked"]:
                 return JSONResponse({"detail": bs["message"], "budget_stop": True, "spent": round(bs["spent"], 2),
                                      "limit": bs["limit"]}, status_code=402)
 
         turn_mid = None
-        if not conv:
-            proj_id = body.get("project_id") if body.get("project_id") and db.get_project(body["project_id"]) else None
-            conv = db.create_conversation(provider=pid, model=model, system=body.get("system"), project_id=proj_id,
-                                          kind=("temp" if body.get("temporary") else body.get("kind")))
-            cid = conv["id"]
-        if explicit_profile:
-            db.update_conversation(cid, profile=explicit_profile["id"])
-        if text or attach_text:
-            meta = ({"attachments": attach_meta, "expanded": f"{attach_text}\n\n{text}".strip() or text}
-                    if attach_meta else None)
-            turn_mid = db.add_message(cid, "user", text, meta=meta)
-            if conv["title"] == "Nueva conversación":
-                title = text or (attach_meta[0]["name"] if attach_meta else "Conversación")
-                db.update_conversation(cid, title=title[:60])
-        db.update_conversation(cid, provider=pid, model=model)
-        if "system" in body:
-            db.update_conversation(cid, system=body.get("system"))
-        if "workdir" in body:
-            db.update_conversation(cid, workdir=(body.get("workdir") or None))
-        conv = db.get_conversation(cid)
-        if cid and cid not in session_allow:
+        if prewarm:
+            # Nada se guarda: la conversación (o una nueva, aún sin crear) se arma en memoria con el mensaje del
+            # usuario = SÓLO el bloque de adjuntos. El turno real lo continúa con «\n\n» + lo que escriba.
+            if not conv:
+                proj_id = body.get("project_id") if body.get("project_id") and db.get_project(body["project_id"]) else None
+                conv = {"id": None, "title": "Nueva conversación", "provider": pid, "model": model, "system": body.get("system"),
+                        "project_id": proj_id, "kind": ("temp" if body.get("temporary") else body.get("kind")),
+                        "summary": None, "summary_upto": 0, "workdir": None, "messages": []}
+                cid = "prewarm:" + str(body.get("prewarm_key") or uuid.uuid4().hex[:8])
+            conv = dict(conv)
+            if "system" in body:
+                conv["system"] = body.get("system")
+            if "workdir" in body:
+                conv["workdir"] = body.get("workdir") or None
+            conv["messages"] = list(conv.get("messages") or []) + [
+                {"id": 10 ** 12, "role": "user", "content": "", "meta": {"attachments": attach_meta, "expanded": attach_text.strip()}}]
+        else:
+            if not conv:
+                proj_id = body.get("project_id") if body.get("project_id") and db.get_project(body["project_id"]) else None
+                conv = db.create_conversation(provider=pid, model=model, system=body.get("system"), project_id=proj_id,
+                                              kind=("temp" if body.get("temporary") else body.get("kind")))
+                cid = conv["id"]
+            if explicit_profile:
+                db.update_conversation(cid, profile=explicit_profile["id"])
+            if text or attach_text:
+                meta = ({"attachments": attach_meta, "expanded": f"{attach_text}\n\n{text}".strip() or text}
+                        if attach_meta else None)
+                turn_mid = db.add_message(cid, "user", text, meta=meta)
+                if conv["title"] == "Nueva conversación":
+                    title = text or (attach_meta[0]["name"] if attach_meta else "Conversación")
+                    db.update_conversation(cid, title=title[:60])
+            db.update_conversation(cid, provider=pid, model=model)
+            if "system" in body:
+                db.update_conversation(cid, system=body.get("system"))
+            if "workdir" in body:
+                db.update_conversation(cid, workdir=(body.get("workdir") or None))
+            conv = db.get_conversation(cid)
+            # Las herramientas opcionales que activó la pre-lectura del adjunto (chat nuevo: aún no había id) se
+            # heredan, para que el turno real ofrezca las MISMAS herramientas y el prefijo en caché siga valiendo.
+            pre_state = session_state.pop("prewarm:" + str(body.get("prewarm_key")), None) if body.get("prewarm_key") else None
+            if pre_state and pre_state.get("sticky_tools"):
+                state_for(cid, conv).setdefault("sticky_tools", set()).update(pre_state["sticky_tools"])
+        if cid and cid not in session_allow and not prewarm:
             # «Permitir siempre aquí» persistido en la conversación: se recupera tras un reinicio (B2)
             session_allow[cid] = set(db.conv_allow(cid))
 
@@ -2846,7 +2978,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 return None
             delegate = local_complete if (agent and chosen_pid != LOCAL_PROVIDER and llama.ready) else None
             tc = ToolContext(run_files, cfg, delegate, agent=agent, web=web_forced,
-                             session_allow=session_allow.setdefault(cid, set()), memory=mem, source=cid,
+                             session_allow=(set(session_allow.get(cid) or ()) if prewarm else session_allow.setdefault(cid, set())),
+                             memory=mem, source=cid,
                              image_gen=img, state=state_for(cid, conv), perm_mode=perm_mode,
                              workdir=conv.get("workdir") or None, checkpoint=turn_mid or last_user_id,
                              on_allow=lambda name: db.add_conv_allow(cid, name))   # se guarda en la conversación
@@ -2879,7 +3012,13 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             tc.vision = builder.supports_vision(chosen_pid)   # la captura del navegador se le enseña si ve imágenes
             tc.compact_specs = chosen_pid == LOCAL_PROVIDER
             recent = [m["content"] or "" for m in (conv.get("messages") or []) if m["role"] == "user"][-3:]
-            tc.focus = " ".join(recent + [text or ""])[-4000:]
+            # Qué herramientas opcionales se ofrecen depende de este texto (TOOL_GROUPS._relevant) y las herramientas van
+            # al principio del prompt: si cambiaran entre la pre-lectura del adjunto y el envío, la caché del modelo
+            # local no valdría. Por eso los nombres de los adjuntos cuentan también aquí: la pre-lectura activa los
+            # grupos que esos nombres piden (se quedan fijos en la conversación) y el envío los reutiliza. Límite
+            # conocido: si lo que se escribe después activa un grupo NUEVO («correo», «excel»…), ese turno se relee entero.
+            names = " ".join(a.get("name", "") for a in attach_meta)
+            tc.focus = " ".join(recent + [names, text or ""])[-4000:]
             tc.unattended = unattended
             tc.task_level = body.get("task_level") if unattended else None
             tc.task_create_only = bool(scope.get("create_only")) if (unattended and isinstance(scope, dict)) else False
@@ -3073,6 +3212,59 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 tc.result_limit = max(3000, n_ctx)
             return tc
 
+        async def turn_system(cpid: str, cmodel: str, shown: str):
+            """(ctx, prompt de sistema) de este turno. Lo usan el turno real y la pre-lectura de adjuntos: si el prompt
+            y las herramientas no fueran idénticos en los dos, la caché de prefijo del modelo local no serviría."""
+            ctx = make_ctx(cpid, cmodel)
+            mem_text = memory.prompt() if memory_for(cpid) else ""
+            proj_text = ""
+            if project:
+                # Presupuesto: ~30 % del contexto en los modelos locales; 80 000 caracteres en las APIs
+                n_ctx = int((llama.params or {}).get("ctx") or 8192)
+                budget = int(n_ctx * 0.3 * 3) if cpid == LOCAL_PROVIDER else 80_000
+                proj_text = await asyncio.to_thread(projects.context, project, files, budget)
+            skills_text = ""
+            if ctx and "skill" in ctx.names():
+                sk = plugins.skills()
+                skills_text = ("## Habilidades instaladas (plugins)\nCuando la tarea encaje con una de estas habilidades, "
+                               "cárgala primero con la herramienta skill y sigue sus instrucciones:\n"
+                               + "\n".join(f"- {s['name']}: {s['description']}" for s in sk[:60]))
+            system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text, model=shown,
+                                    persona_text=pcfg.get("instructions") or "")
+            return ctx, system
+
+        def local_run_opts(ctx) -> dict:
+            """Opciones de la petición al modelo local (las mismas en el turno real y en la pre-lectura)."""
+            run_opts = {**opts, "n_ctx": int((llama.params or {}).get("ctx") or 8192),
+                        "thinking": bool(cfg["local_thinking"])}
+            model_temp = local_setting("temperature") if "temperature" not in body else None
+            if model_temp is not None:
+                run_opts["temperature"] = float(model_temp)
+            if ctx is not None and "temperature" not in body:
+                base_temp = float(model_temp if model_temp is not None else (opts.get("temperature") or 0.7))
+                if turn_profile is None:
+                    base_temp = min(base_temp, float(cfg["agent_temperature"] or 0.3))
+                run_opts["temperature"] = base_temp
+            return run_opts
+
+        if prewarm:
+            entry = body.get("_prewarm_entry") or {}
+            cpid, cmodel, _ = candidates[0]
+            shown = llama.status()["model"] or "local"
+            ctx, system = await turn_system(cpid, cmodel, shown)
+            history = []
+            async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048,
+                                          tools_tokens=builder.tools_tokens(cpid, ctx)):
+                if ev["type"] == "_history":
+                    history = ev["messages"]
+            if not history or history[-1]["role"] != "user" or not isinstance(history[-1]["content"], str):
+                return {"ok": True, "started": False, "reason": "el último mensaje no es sólo texto"}
+            msgs = ([{"role": "system", "content": system}] if system else []) + history
+            run_opts = local_run_opts(ctx)
+            entry["phase"] = "sending"
+            await prewarm_send(provider_for(cpid), cmodel, msgs, run_opts, ctx)
+            return {"ok": True, "started": True}
+
         async def auto_title(answer: str, title_pid: str, title_model: str) -> None:
             """Título y etiquetas de la primera respuesta, sin bloquearla (pequeña espera antes de empezar)."""
             await asyncio.sleep(titling.DELAY)
@@ -3208,26 +3400,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     log_note(f"Modelo: {shown} ({'local' if cpid == LOCAL_PROVIDER else cpid})" + (f" — {why}" if why else ""))
                     if why:
                         yield sse({"type": "route", **route})
-                    ctx = make_ctx(cpid, cmodel)
+                    ctx, system = await turn_system(cpid, cmodel, shown)
                     turn_ctx = ctx
-                    mem_text = memory.prompt() if memory_for(cpid) else ""
-                    proj_text = ""
-                    if project:
-                        # Presupuesto: ~30 % del contexto en los modelos locales; 80 000 caracteres en las APIs
-                        n_ctx = int((llama.params or {}).get("ctx") or 8192)
-                        budget = int(n_ctx * 0.3 * 3) if cpid == LOCAL_PROVIDER else 80_000
-                        proj_text = await asyncio.to_thread(projects.context, project, files, budget)
-                    skills_text = ""
-                    if ctx and "skill" in ctx.names():
-                        sk = plugins.skills()
-                        skills_text = ("## Habilidades instaladas (plugins)\nCuando la tarea encaje con una de estas habilidades, "
-                                       "cárgala primero con la herramienta skill y sigue sus instrucciones:\n"
-                                       + "\n".join(f"- {s['name']}: {s['description']}" for s in sk[:60]))
-                    system = compose_system(conv, cpid, ctx, mem_text, proj_text, skills_text, model=shown,
-                                            persona_text=pcfg.get("instructions") or "")
                     try:
                         history = []
-                        async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048):
+                        async for ev in builder.build(conv, cpid, cmodel, system, opts["max_tokens"] or 2048,
+                                          tools_tokens=builder.tools_tokens(cpid, ctx)):
                             if ev["type"] == "_history":
                                 history = ev["messages"]
                             else:
@@ -3264,16 +3442,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         msgs = ([{"role": "system", "content": system}] if system else []) + history
                         run_opts = opts
                         if cpid == LOCAL_PROVIDER:  # ajustes propios de los modelos locales
-                            run_opts = {**opts, "n_ctx": int((llama.params or {}).get("ctx") or 8192),
-                                        "thinking": bool(cfg["local_thinking"])}
-                            model_temp = local_setting("temperature") if "temperature" not in body else None
-                            if model_temp is not None:
-                                run_opts["temperature"] = float(model_temp)
-                            if ctx is not None and "temperature" not in body:
-                                base_temp = float(model_temp if model_temp is not None else (opts.get("temperature") or 0.7))
-                                if turn_profile is None:
-                                    base_temp = min(base_temp, float(cfg["agent_temperature"] or 0.3))
-                                run_opts["temperature"] = base_temp
+                            run_opts = local_run_opts(ctx)
                         async for ev in with_keepalive(chat_stream(p, cmodel, msgs, run_opts, ctx)):
                             if ev is None:  # latido: evita que proxies/túneles cierren una conexión en silencio
                                 yield ": ping\n\n"

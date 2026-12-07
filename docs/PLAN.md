@@ -49,6 +49,17 @@ Orden: 20b → 22 → 23 → 25 → 26 → 27 (Android independiente) → 24 (co
      5. En tareas largas con herramientas, resumir/recortar resultados viejos de herramientas al acercarse al límite
         en vez de rechazar el mensaje (con 32 k de contexto se rechazaban mensajes; una respuesta gastó 172 k), y
         que el presupuesto del historial descuente el tamaño real de las definiciones de herramientas.
+   - **Elegir modelo local en el chat = cargarlo** (pedido el 2026-12-07): al seleccionar un modelo local en el
+     selector del chat, si no está cargado se carga solo (con progreso visible) y se liberan los demás modelos
+     locales. Comprobar antes qué hace hoy (llama.py ya libera uno si no caben dos).
+     - **Varios modelos a la vez: por decidir con el usuario.** Ideas: modo «uno solo» por defecto y un ajuste
+       para mantener fijo un segundo modelo (p. ej. el medio para correo/adjuntos en Automatizar) mientras se
+       chatea con otro, siempre que quepan en RAM.
+   - **Equipo de modelos del usuario** (elegido el 2026-12-07, para recomendaciones y pruebas): Qwen4 35B-A3B ISTA
+     GSQ-RCO IQ3_XXS (máxima calidad; tabla n-gram como 2.º archivo), Inkling 2 Mini ISTA GSQ-RCO IQ3_S (diario),
+     LFM2.5-8B-A1B UD-Q6_K_XL + DSpark (medio: correo, adjuntos, consultas), Ministral 3 3B Reasoning Q8_0
+     (ligero). Valorar añadirlos al catálogo de recomendados y comprobar que el motor de G3 carga Inkling
+     (arquitectura nueva), la tabla n-gram de Qwen4 y los borradores DSpark/MTP.
    - **Excel/CSV adjuntos resumidos** (pedido el 2026-12-07): hoy `expand_attachments` (server.py) mete hasta
      60.000 caracteres de todas las hojas en el mensaje (una nómina ≈ 49 k tokens con el prompt, minutos de
      lectura en el portátil con Qwen4 35B). Enviar sólo hojas, columnas y primeras filas, y que la IA lea el resto

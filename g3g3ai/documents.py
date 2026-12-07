@@ -207,8 +207,8 @@ def _truncated(text: str, limit: int, path: Path) -> str:
     return cut + note
 
 
-def _xls(path: Path, only: str | None = None) -> str:
-    """Excel antiguo (.xls, formato binario de Excel 97-2003)."""
+def _xls_rows(path: Path, only: str | None = None) -> list[tuple[str, list[list[str]]]]:
+    """[(hoja, filas como listas de celdas)] de un Excel antiguo (.xls, formato binario de Excel 97-2003)."""
     try:
         import xlrd
     except ImportError as e:
@@ -221,7 +221,7 @@ def _xls(path: Path, only: str | None = None) -> str:
     for sh in book.sheets():
         if only is not None and sh.name.strip().lower() != only.strip().lower():
             continue
-        out.append(f"--- Hoja {sh.name} ---")
+        rows = []
         for r in range(sh.nrows):
             cells = []
             for c in sh.row(r):
@@ -235,7 +235,17 @@ def _xls(path: Path, only: str | None = None) -> str:
                         pass
                 cells.append(str(v) if v not in ("", None) else "")
             if any(cells):
-                out.append(" | ".join(cells))
+                rows.append(cells)
+        out.append((sh.name, rows))
+    return out
+
+
+def _xls(path: Path, only: str | None = None) -> str:
+    """Excel antiguo (.xls, formato binario de Excel 97-2003)."""
+    out = []
+    for name, rows in _xls_rows(path, only):
+        out.append(f"--- Hoja {name} ---")
+        out += [" | ".join(r) for r in rows]
     return "\n".join(out)
 
 
@@ -398,3 +408,130 @@ def extract_text(path: Path, limit: int = TEXT_LIMIT, sheet: str | None = None) 
         if macros:
             text += f"\n\n--- Macros VBA (sólo lectura, no se ejecutan) ---\n{macros}"
     return text
+
+
+# --- Tablas (hojas de cálculo y CSV): lectura por filas, sin pasar el libro entero al modelo -----------------
+SPREADSHEET_EXT = EXCEL_EXT | {".xls", ".ods"}
+CSV_EXT = {".csv", ".tsv"}
+TABLE_EXT = SPREADSHEET_EXT | CSV_EXT
+CSV_MAX_BYTES = 60_000_000
+
+
+def _ods_sheets(path: Path, only: str | None = None) -> list[tuple[str, list[list[str]]]]:
+    """[(hoja, filas)] de una hoja de cálculo OpenDocument (.ods)."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            root = ET.fromstring(z.read("content.xml"))
+    except (zipfile.BadZipFile, KeyError, ET.ParseError) as e:
+        raise DocumentError(f"No se pudo leer {path.name}: formato no válido") from e
+    t = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+    tx = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+    out = []
+    for tbl in root.iter(f"{t}table"):
+        name = tbl.get(f"{t}name") or str(len(out) + 1)
+        if only is not None and name.strip().lower() != only.strip().lower():
+            continue
+        rows = []
+        for row in tbl.iter(f"{t}table-row"):
+            cells = []
+            for c in row:
+                if c.tag not in (f"{t}table-cell", f"{t}covered-table-cell"):
+                    continue
+                val = "\n".join("".join(p.itertext()) for p in c.iter(f"{tx}p")).strip()
+                if not val:
+                    val = c.get("{urn:oasis:names:tc:opendocument:xmlns:office:1.0}value") or ""
+                rep = min(int(c.get(f"{t}number-columns-repeated") or 1), 200)
+                cells += [val] * rep
+            while cells and not cells[-1]:
+                cells.pop()
+            if cells:
+                rows.append(cells)
+        out.append((name, rows))
+    return out
+
+
+def csv_rows(path: Path) -> list[list[str]]:
+    """Filas de un CSV/TSV: detecta el separador y acepta UTF-8 (con o sin BOM) y Latin-1."""
+    import csv
+    if path.stat().st_size > CSV_MAX_BYTES:
+        raise DocumentError(f"{path.name} es demasiado grande para leerlo como tabla ({path.stat().st_size // 1_000_000} MB).")
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    sample = text[:20_000]
+    delim = "\t" if path.suffix.lower() == ".tsv" else None
+    if delim is None:
+        try:
+            delim = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        except csv.Error:
+            first = sample.splitlines()[0] if sample.splitlines() else ""
+            delim = max(",;\t|", key=first.count) if first else ","
+    csv.field_size_limit(10_000_000)
+    return [[c.strip() for c in r] for r in csv.reader(io.StringIO(text, newline=""), delimiter=delim) if any(c.strip() for c in r)]
+
+
+_TABLE_CACHE: dict[tuple, list[tuple[str, list[list[str]]]]] = {}
+
+
+def table_sheets(path: Path, only: str | None = None) -> list[tuple[str, list[list[str]]]]:
+    """[(hoja, filas)] de una hoja de cálculo o CSV; las filas son listas de celdas (la primera con datos suele ser la cabecera).
+    Con only, sólo esa hoja (sin distinguir mayúsculas). Se guarda en caché por fecha de modificación."""
+    ext = path.suffix.lower()
+    if ext not in TABLE_EXT:
+        raise DocumentError(f"{path.name} no es una hoja de cálculo ni un CSV (usa read_file).")
+    key = (str(path), path.stat().st_mtime, path.stat().st_size)
+    if key not in _TABLE_CACHE:
+        if len(_TABLE_CACHE) > 4:
+            _TABLE_CACHE.clear()
+        if ext in CSV_EXT:
+            _TABLE_CACHE[key] = [(path.stem, csv_rows(path))]
+        elif ext == ".xls":
+            _TABLE_CACHE[key] = _xls_rows(path)
+        elif ext == ".ods":
+            _TABLE_CACHE[key] = _ods_sheets(path)
+        else:
+            try:
+                with zipfile.ZipFile(path) as z:
+                    _TABLE_CACHE[key] = [(n, [r.split(" | ") for r in rows]) for n, rows in xlsx_sheets(z)]
+            except (zipfile.BadZipFile, KeyError, ET.ParseError) as e:
+                raise DocumentError(f"No se pudo leer {path.name}: formato no válido") from e
+    sheets = _TABLE_CACHE[key]
+    if only is None:
+        return sheets
+    return [(n, r) for n, r in sheets if n.strip().lower() == only.strip().lower()]
+
+
+def _row_line(cells: list[str], width: int = 400) -> str:
+    return " | ".join((c if len(c) <= 120 else c[:117] + "...") for c in cells)[:width]
+
+
+def table_preview(path: Path, rows_per_sheet: int = 15, budget: int = 6000) -> str | None:
+    """Vista previa compacta de una hoja de cálculo/CSV: por hoja, filas de datos, columnas, cabecera y primeras filas.
+    None si no se puede leer como tabla."""
+    try:
+        sheets = table_sheets(path)
+    except (DocumentError, OSError):
+        return None
+    total = sum(max(len(r) - 1, 0) for _, r in sheets)
+    out, used = [], 0
+    for i, (name, rows) in enumerate(sheets):
+        if not rows:
+            out.append(f"--- Hoja «{name}»: vacía ---")
+            continue
+        head = f"--- Hoja «{name}»: {len(rows) - 1} filas de datos, {max(len(r) for r in rows)} columnas ---"
+        if used > budget or i >= 40:
+            out.append(head)
+            continue
+        block = [head, "Cabecera: " + _row_line(rows[0])]
+        block += [f"{n}: {_row_line(r)}" for n, r in enumerate(rows[1:1 + rows_per_sheet], 1)]
+        text = "\n".join(block)
+        if used + len(text) > budget and used:
+            out.append(head)
+            continue
+        used += len(text)
+        out.append(text[:budget])
+    out.append(f"Vista previa: el archivo completo tiene {total} filas. Para leer más usa la herramienta read_table "
+               "(hoja, filas, columnas o un filtro).")
+    return "\n".join(out)

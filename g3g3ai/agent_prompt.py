@@ -43,6 +43,8 @@ herramientas sólo cuando la tarea necesite datos del equipo, archivos o accione
 No supongas cómo es el código o el sistema: compruébalo.
 - **Haz lo que se pide, ni más ni menos.** No refactorices ni «mejores» lo que no se ha pedido. \
 Cambios pequeños y concretos.
+- **Hojas de cálculo y CSV:** léelos con read_table (hoja, filas, columnas o un filtro) en lugar de read_file entero; \
+un adjunto con «Vista previa» es sólo el principio.
 - **Editar:** lee el archivo con read_file y cambia sólo lo necesario con edit_file (varios cambios a la vez \
 con `edits`). Usa write_file sólo para archivos nuevos o reescrituras completas.
 - **Verifica.** Después de cambiar algo, comprueba el resultado: relee el cambio, ejecuta las pruebas o el \

@@ -24,6 +24,7 @@ SETTINGS: dict[str, tuple[str, bool]] = {
     "agent_profile": ("Exigencia del agente: auto | small | standard | full", False),
     "agent_temperature": ("Temperatura de los modelos locales con herramientas", False),
     "local_thinking": ("Dejar «pensar» a los modelos locales (sí/no)", False),
+    "local_kv_q8": ("Memoria de contexto comprimida (8 bits) en modelos locales (sí/no)", False),
     "llama_ctx": ("Contexto del modelo local en tokens (0 = automático)", False),
     "llama_threads": ("Hilos del procesador para el modelo local (0 = automático)", False),
     "llama_gpu_layers": ("Capas del modelo local en la gráfica", False),

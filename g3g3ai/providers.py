@@ -302,6 +302,47 @@ def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS,
     _trim_results(holders, budget, keep_steps, target)
 
 
+SQUEEZE_HEAD = 300                       # lo que queda de un resultado antiguo al recortar a la fuerza
+SQUEEZE_MARK = "[resultado recortado para que quepa en el contexto"
+LOCAL_SQUEEZE_AT = 0.9                   # con más del 90 % del contexto ocupado se recorta antes de enviar
+
+
+def is_context_error(msg: str) -> bool:
+    """¿El error es de llama-server (u otro) por exceder el tamaño del contexto?"""
+    return bool(re.search(r"exceed_context_size|context (length|size|window)|n_ctx|too many tokens", msg, re.I)
+                or (re.search(r"exceed", msg, re.I) and re.search(r"context", msg, re.I)))
+
+
+def _squeeze_openai(msgs: list[dict], n_ctx: int, tools: list | None, reply_tokens: int = 0,
+                    force: bool = False) -> bool:
+    """Recorte agresivo de resultados de herramientas cuando el contexto local se llena: los de pasos
+    anteriores quedan en un resumen corto y, si aun así no cabe, también se acorta el último. Devuelve si
+    cambió algo."""
+    last_asst = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), default=-1)
+    changed = False
+    for i, m in enumerate(msgs):
+        if m.get("role") != "tool" or i > last_asst:
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and len(c) > SQUEEZE_HEAD + 100 and not c.startswith(SQUEEZE_MARK):
+            m["content"] = f"{SQUEEZE_MARK}: {c[:SQUEEZE_HEAD].rstrip()}…]"
+            changed = True
+    limit = int((n_ctx or 8192) * 0.8) - reply_tokens
+    over = (_prompt_estimate(msgs, tools) - max(512, limit)) * 4   # caracteres de más
+    latest = [m for i, m in enumerate(msgs) if m.get("role") == "tool" and i > last_asst
+              and isinstance(m.get("content"), str)]
+    if force and latest:   # el servidor ya dijo que no cabe aunque la estimación diga que sí: se acorta a la mitad
+        over = max(over, sum(len(m["content"]) for m in latest) // 2)
+    if over > 0 and latest:
+        for m in latest:
+            c = m["content"]
+            keep = max(SQUEEZE_HEAD, len(c) - over // len(latest) - 200)
+            if keep < len(c):
+                m["content"] = f"{SQUEEZE_MARK}: {c[:keep].rstrip()}…]"
+                changed = True
+    return changed
+
+
 def _trim_anthropic(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
     holders, step = [], 0
     for m in msgs:
@@ -689,9 +730,13 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
         for _ in range(steps_for(ctx)):
             # Un paso nuevo (tras herramientas o un aviso) empieza párrafo; una continuación por longitud, no.
             sep_pending, after_length = bool(tail) and not after_length, False
+            squeezed = False   # el recorte de emergencia se intenta una sola vez por paso
             if local:
                 # Historial de sólo añadir: no se toca lo ya enviado salvo compactación, y ésta es de golpe.
                 _trim_openai(msgs, _budget(opts), keep_steps=LOCAL_KEEP_STEPS, target=LOCAL_TRIM_TO)
+                n_ctx = int(opts.get("n_ctx") or 0)
+                if n_ctx and used_tools and _prompt_estimate(msgs, tools_spec) > n_ctx * LOCAL_SQUEEZE_AT                         and _squeeze_openai(msgs, n_ctx, tools_spec, max_tokens):
+                    yield {"type": "status", "text": "🗜 Recortando resultados antiguos para que quepa…"}
             else:
                 _trim_openai(msgs, _budget(opts))
             body = {"model": model, "messages": msgs, "stream": True,
@@ -795,6 +840,13 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                         max_tokens = body["max_tokens"] = smaller
                         yield {"type": "status", "text": f"↪ El proveedor limita la respuesta a {smaller} tokens; reintentando…"}
                         continue
+                    if (local and not squeezed and isinstance(e, ProviderError) and is_context_error(str(e))
+                            and not content and not calls and any(m.get("role") == "tool" for m in msgs)):
+                        # El contexto local se llenó en pleno turno: se recorta de golpe y se repite el MISMO paso.
+                        squeezed = True
+                        if _squeeze_openai(msgs, int(opts.get("n_ctx") or 0), tools_spec, max_tokens, force=True):
+                            yield {"type": "status", "text": "🗜 Recortando resultados antiguos para que quepa…"}
+                            continue
                     if isinstance(e, httpx.TransportError) and (content or calls):
                         yield {"type": "finish", "reason": "dropped", "truncated": True}
                         yield {"type": "content", "text": "\n\n[⚠ Se perdió la conexión con el modelo y la respuesta quedó "

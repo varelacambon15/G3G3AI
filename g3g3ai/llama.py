@@ -24,6 +24,14 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 KV_UNIFIED = False   # medido: con -np 1 + --cache-ram la caché de prompts ya reutiliza el prefijo sin este flag
 FLASH_ATTN = ""      # medido: «-fa on» no mejora el prefill en esta iGPU (se deja el valor automático del motor)
 
+# Errores de llama-server cuando no admite la caché KV cuantizada (V cuantizada exige flash attention).
+# Sólo frases de error: «flash_attn = auto» o «type_v» salen también en el arranque normal.
+_KV_ERR = re.compile(r"v cache quantization requires|quantized v cache.*requires|requires flash.?attn|"
+                     r"requires flash attention|(unsupported|invalid|unknown) cache type|"
+                     r"cache.type.*(not supported|unsupported|invalid)", re.I)
+_KV_FLAGS_K = ("--cache-type-k", "-ctk")
+_KV_FLAGS_V = ("--cache-type-v", "-ctv")
+
 # Caché de la ruta del binario: `status()` la pedía en cada sondeo (45 ms con un engine/ grande).
 _binary_cache: dict[tuple, str | None] = {}
 
@@ -134,6 +142,17 @@ def llama_help_text(binary: str) -> str:
     return text
 
 
+def kv_error(text: str) -> bool:
+    """¿El fallo de arranque se debe a la caché KV cuantizada / flash attention?"""
+    return bool(_KV_ERR.search(text or ""))
+
+
+def flash_attn_value(binary: str) -> str:
+    """«on» si el motor acepta `-fa on` (según su --help); vacío si no se sabe (se deja el automático)."""
+    text = llama_help_text(binary)
+    return "on" if re.search(r"--flash-attn\s+\[on", text) else ""
+
+
 def draft_flags(binary: str) -> dict:
     """Opciones de borrador especulativo que el motor realmente tiene (según su --help).
 
@@ -149,8 +168,17 @@ def draft_flags(binary: str) -> dict:
     model = pick("--model-draft", "-md")
     if not model:
         return {}
-    return {"model": model, "max": pick("--draft-max", "--draft-n", "--draft"),
-            "ngl": pick("--gpu-layers-draft", "--n-gpu-layers-draft", "-ngld")}
+    out = {"model": model, "max": pick("--draft-max", "--draft-n", "--draft"),
+           "ngl": pick("--gpu-layers-draft", "--n-gpu-layers-draft", "-ngld")}
+    if has("--spec-type"):
+        out["spec_type"] = "--spec-type"   # borradores especiales (DSpark): ver build_cmd
+    return out
+
+
+def is_dspark(path: str | None) -> bool:
+    """Borrador DSpark (LiquidAI): no es un modelo completo sino un acoplado que comparte las palabras y la salida
+    del modelo principal; llama-server sólo lo carga con `--spec-type draft-dspark`."""
+    return bool(path) and "dspark" in Path(str(path)).name.lower()
 
 
 def find_model_file(cfg, name: str) -> str | None:
@@ -187,8 +215,11 @@ def draft_size(cfg, model_path: str) -> int:
 def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, gpu_layers: int,
               extra: str, mmproj: str | None, cache_reuse: bool = True, cache_ram_mib: int | None = None,
               kv_unified: bool = False, flash_attn: str = "", draft_path: str | None = None,
-              draft_opts: dict | None = None) -> list[str]:
-    """Argumentos de llama-server. `extra` («Argumentos extra» del usuario) manda sobre los automáticos."""
+              draft_opts: dict | None = None, kv_q8: bool = False, kv_k_only: bool = False) -> list[str]:
+    """Argumentos de llama-server. `extra` («Argumentos extra» del usuario) manda sobre los automáticos.
+
+    `kv_q8`: caché KV en 8 bits (K y V; sólo K con `kv_k_only`, el modo de reserva). Si el usuario ya fija
+    el tipo de caché en `extra`, no se toca."""
     cmd = [
         binary, "-m", model_path,
         "--host", "127.0.0.1", "--port", str(port),
@@ -209,6 +240,12 @@ def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, g
     if kv_unified and not any(f in (extra or "").split() for f in ("--kv-unified", "-kvu")):
         # Con -np 1 el servidor no activa la caché de prompts en RAM salvo que el KV sea unificado.
         cmd += ["--kv-unified"]
+    if kv_q8:
+        words = (extra or "").split()
+        if not any(f in words for f in _KV_FLAGS_K):
+            cmd += ["--cache-type-k", "q8_0"]
+        if not kv_k_only and not any(f in words for f in _KV_FLAGS_V):
+            cmd += ["--cache-type-v", "q8_0"]
     if flash_attn and not any(f in (extra or "").split() for f in ("-fa", "--flash-attn")):
         cmd += ["-fa", flash_attn]
     if not any(f in (extra or "").split() for f in ("-b", "--batch-size")):
@@ -218,9 +255,14 @@ def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, g
     if mmproj and "--mmproj" not in (extra or ""):
         cmd += ["--mmproj", mmproj]
     # Borrador especulativo: sólo con las opciones que el motor tiene de verdad (draft_opts sale de su --help).
+    dspark = is_dspark(draft_path)
+    if dspark and not (draft_opts or {}).get("spec_type"):
+        draft_path = None   # motor sin --spec-type: un DSpark haría fallar la carga, así que va sin borrador
     if draft_path and draft_opts and draft_opts.get("model") \
             and not any(f in (extra or "").split() for f in ("-md", "--model-draft")):
         cmd += [draft_opts["model"], draft_path]
+        if dspark and "--spec-type" not in (extra or ""):
+            cmd += [draft_opts["spec_type"], "draft-dspark"]
         if draft_opts.get("max"):
             cmd += [draft_opts["max"], "16"]
         if draft_opts.get("ngl"):
@@ -241,6 +283,9 @@ class LlamaManager:
         self.started_at: float | None = None
         self.logs: deque[str] = deque(maxlen=2000)
         self.no_cache_reuse: set[str] = set()  # modelos que no admiten --cache-reuse (híbridos/recurrentes)
+        self.kv_k_only: set[str] = set()  # modelos/motores que no admiten V cuantizada: sólo K en 8 bits
+        self._load_args: dict | None = None  # argumentos de la última carga (para reintentar sin V cuantizada)
+        self._kv_retry_done = False
         self._lock = asyncio.Lock()
         self.binary: str | None = None
         self.load_progress: dict = {}
@@ -359,6 +404,8 @@ class LlamaManager:
         if gpu_layers is None and ms.get("gpu_layers") not in (None, "", "auto"):
             gpu_layers = ms["gpu_layers"]
         draft_name = str(ms.get("draft") or "") if draft is None else str(draft)
+        self._load_args = dict(model_path=model_path, ctx=ctx, threads=threads, gpu_layers=gpu_layers,
+                               extra_args=extra_args, draft=draft)
         if isinstance(ctx, str) and ctx.strip().lower() == "auto":
             ctx = None
         async with self._lock:
@@ -396,8 +443,8 @@ class LlamaManager:
             if draft_name:
                 draft_path = find_model_file(self.cfg, draft_name)
                 draft_opts = await asyncio.to_thread(draft_flags, binary) if draft_path else None
-                if not draft_opts:
-                    draft_path = None   # motor sin borrador o archivo ausente: se carga sin él
+                if not draft_opts or (is_dspark(draft_path) and not draft_opts.get("spec_type")):
+                    draft_path = None   # motor sin borrador (o sin DSpark) o archivo ausente: se carga sin él
             port = self.port
             free = False
             for _ in range(5):  # el puerto tarda un instante en liberarse tras cerrar el motor anterior
@@ -422,6 +469,16 @@ class LlamaManager:
             gpu_layers = gpu_layers_want
             extra = extra_args if extra_args is not None else self.cfg["llama_extra_args"]
             ctx = int(ctx or self.cfg["llama_ctx"] or 0)
+            kv_q8 = bool(self.cfg.get("local_kv_q8", True)) and not (
+                any(f in (extra or "").split() for f in _KV_FLAGS_K) and any(f in (extra or "").split() for f in _KV_FLAGS_V))
+            k_only = model_path in self.kv_k_only
+            # Mismo cálculo de contexto automático que el real: la caché en 8 bits ocupa la mitad.
+            extra_eff = (extra or "") + ("" if not kv_q8 else
+                                         (" --cache-type-k q8_0" if not any(f in (extra or "").split() for f in _KV_FLAGS_K) else "")
+                                         + (" --cache-type-v q8_0" if not k_only and not any(f in (extra or "").split() for f in _KV_FLAGS_V) else ""))
+            fa = FLASH_ATTN
+            if kv_q8 and not k_only and not fa:
+                fa = await asyncio.to_thread(flash_attn_value, binary)  # V cuantizada exige flash attention
             ctx_info = None
             if not ctx:  # automático: metadatos GGUF + memoria real (VRAM dedicada o RAM compartida)
                 from . import hardware
@@ -436,7 +493,7 @@ class LlamaManager:
                 ctx_info = hardware.auto_ctx_info(
                     Path(model_path).stat().st_size + (Path(draft_path).stat().st_size if draft_path else 0),
                     gpu_layers, vram,
-                    extra_args=extra or "", model_path=model_path, ram_total_bytes=hw.get("ram") or 0,
+                    extra_args=extra_eff, model_path=model_path, ram_total_bytes=hw.get("ram") or 0,
                     ram_free_bytes=hw.get("ram_free") or None,
                     shared_gpu=bool(integrated) and not dedicated)  # la integrada usa la RAM compartida
                 ctx = int(ctx_info["tokens"])
@@ -450,7 +507,8 @@ class LlamaManager:
                             extra or "", mmproj, cache_reuse=model_path not in self.no_cache_reuse,
                             cache_ram_mib=(ctx_info["cache_ram_mib"] if ctx_info and "cache_ram_mib" in ctx_info
                                            else (cache_ram_mib(ram_bytes) or None)), kv_unified=KV_UNIFIED,
-                            flash_attn=FLASH_ATTN, draft_path=draft_path, draft_opts=draft_opts)
+                            flash_attn=fa, draft_path=draft_path, draft_opts=draft_opts,
+                            kv_q8=kv_q8, kv_k_only=k_only)
             self.params = {"ctx": ctx, "threads": threads, "gpu_layers": gpu_layers, "extra_args": extra,
                            "mmproj": mmproj, "draft": Path(draft_path).name if draft_path else None,
                            "draft_req": draft_name}
@@ -497,6 +555,18 @@ class LlamaManager:
                 if proc.poll() is not None:
                     await asyncio.sleep(0.3)  # deja que el lector capture las últimas líneas
                     tail = "\n".join(list(self.logs)[-15:])
+                    mp = self.model_path or ""
+                    if (self._load_args and not self._kv_retry_done and mp not in self.kv_k_only
+                            and self.cfg.get("local_kv_q8", True) and kv_error(tail)):
+                        # El motor no admite la V cuantizada: se recuerda y se recarga una vez sólo con K en 8 bits.
+                        self.kv_k_only.add(mp)
+                        self._kv_retry_done = True
+                        args = dict(self._load_args)
+                        try:
+                            await self.load(**args)
+                        finally:
+                            self._kv_retry_done = False
+                        return
                     self.state, self.error = "error", f"llama-server terminó (código {proc.returncode}).\n{tail}"
                     return
                 try:

@@ -83,6 +83,7 @@ const FIELDS = [
   ["agent_temperature", "Modelos locales: temperatura con herramientas", "number", "Más baja = llamadas a herramientas más fiables. 0.2–0.4 suele ir bien."],
   ["local_only", "Solo modelos locales (sin nube)", "checkbox", "Oculta los proveedores de la nube y el servidor se niega a usarlos en chat, tareas, equipo y comparar. Si falla la conexión con un proveedor, se puede cambiar a un modelo local con un botón."],
   ["local_thinking", "Modelos locales: dejarles «pensar»", "checkbox", "Qwen3 y similares razonan antes de responder: mejor en problemas difíciles pero mucho más lento. Desactivado = respuestas directas."],
+  ["local_kv_q8", "Memoria de contexto comprimida (8 bits)", "checkbox", "Ocupa la mitad de RAM con el mismo contexto y lee más rápido; pierde un poco de precisión. Se aplica al volver a cargar el modelo."],
   ["agent_profile", "Exigencia del agente según el modelo", "profile", "Automático ajusta herramientas y reglas a la potencia del modelo (pequeño, mediano, grande). Fuérzalo si un modelo local rinde mejor o peor de lo esperado."],
   ["localhost_without_token", "Este mismo ordenador entra sin contraseña", "checkbox"],
   ["archive_after_days", "Archivar solas las conversaciones sin actividad en N días", "number", "0 = desactivado. Las archivadas desaparecen de la lista principal y siguen en «Archivadas»."],
@@ -439,7 +440,7 @@ const ADVANCED_KEYS = new Set(("context_budget vision_fallback memory_api image_
 // Cada campo va a la suya; las claves de configuración no cambian.
 const SETTINGS_SECTION = {};
 for (const [sec, keys] of Object.entries({
-  models: "context_budget vision_fallback temperature max_tokens router_mode router_fast router_strong models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_idle_unload llama_extra_args autoload_last_model local_max_loaded local_helper_for_small local_only agent_temperature local_thinking hf_token",
+  models: "context_budget vision_fallback temperature max_tokens router_mode router_fast router_strong models_dir llama_server_path llama_ctx llama_threads llama_gpu_layers llama_idle_unload llama_extra_args autoload_last_model local_max_loaded local_helper_for_small local_only agent_temperature local_thinking local_kv_q8 hf_token",
   media: "image_provider image_model image_mode image_size image_dir sd_steps sd_cfg sd_max_side voice_engine voice_language voice_binary music_provider music_model music_command music_input music_dir video_provider video_model video_confirm video_input video_dir replicate_api_key fal_api_key media_timeout_min",
   perms: "full_control file_roots ai_write publish_confirm ai_commands ai_email ai_mcp agent_max_steps agent_workdir ai_game_write commands_trusted command_allow write_roots blocked_paths command_sandbox agent_profile",
   data: "monthly_budget_usd budget_monthly budget_hard_stop model_prices upload_max_mb undo_max_mb undo_max_days mail_paths mcp_servers mcp_default_model github_token web_mode web_provider web_api_key localhost_without_token port host llama_port",

@@ -156,8 +156,10 @@ class HistoryBuilder:
 
     # Historial -------------------------------------------------------------------------
     async def build(self, conv: dict, pid: str, model: str, system: str, max_tokens: int,
-                    force: bool = False) -> AsyncIterator[dict]:
-        """Genera eventos para la interfaz y termina con {"type": "_history", "messages": [...]}."""
+                    force: bool = False, tools_tokens: int = 0) -> AsyncIterator[dict]:
+        """`tools_tokens`: tamaño real de las definiciones de herramientas (`self.tools_tokens(pid, ctx)`); en local
+        se descuenta del presupuesto. Los llamadores de server.py aún no lo pasan (0 = comportamiento anterior).
+        Genera eventos para la interfaz y termina con {"type": "_history", "messages": [...]}."""
         vision = self.supports_vision(pid)
         msgs = conv["messages"]
         upto = conv.get("summary_upto") or 0
@@ -239,7 +241,7 @@ class HistoryBuilder:
             history[idx]["content"] = (history[idx]["content"] or "") + note
 
         # Resumen automático si no cabe
-        budget = self.budget(pid, max_tokens)
+        budget = self.budget(pid, max_tokens, tools_tokens)
         sys_msg = [{"role": "system", "content": system}] if system else []
         summary_msg = ([{"role": "user", "content": f"[Resumen de la conversación anterior]\n{conv['summary']}"},
                         {"role": "assistant", "content": "Entendido, continúo a partir de ese resumen."}]
@@ -315,10 +317,11 @@ class HistoryBuilder:
     def local_ctx(self) -> int:
         return int((self.llama.params or {}).get("ctx") or self.cfg["llama_ctx"] or 8192)
 
-    def budget(self, pid: str, max_tokens: int) -> int:
+    def budget(self, pid: str, max_tokens: int, tools_tokens: int = 0) -> int:
         if pid == "local":
             # Antes se restaba el «Máx. tokens» entero (8192): con contextos de 5–17k el presupuesto salía negativo y se
             # resumía en cada turno. La respuesta local nunca pide más de 1/4 del contexto (ver providers).
             ctx = self.local_ctx()
-            return max(1024, int(ctx * 0.9) - local_reply_tokens(ctx, max_tokens))
+            # Las definiciones de herramientas (miles de tokens) también ocupan contexto: se descuentan si se conocen.
+            return max(1024, int(ctx * 0.9) - local_reply_tokens(ctx, max_tokens) - max(0, int(tools_tokens)))
         return int(self.cfg["context_budget"] or 60000)

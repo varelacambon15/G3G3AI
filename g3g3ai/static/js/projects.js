@@ -12,6 +12,7 @@ function renderAttachments() {
 function addAttachment(path) {
   if (!S.attachments.some((a) => a.path === path)) S.attachments.push({ path, name: baseName(path) });
   renderAttachments();
+  if (typeof schedulePrewarm === "function") schedulePrewarm();   // modelo local: ya va leyendo el adjunto
 }
 async function attachLocalFiles(fileList) {
   if (!fileList || !fileList.length) return;

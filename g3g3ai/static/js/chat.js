@@ -875,7 +875,7 @@ function messageEl(m, pos = -1) {
       h("img", { src: fileUrl(a.path), alt: a.name, loading: "lazy", onclick: () => previewFile(a.path) }))));
     if (docs.length) el.append(h("div", { class: "msg-files" }, docs.map((a) => {
       const ext = (a.name.split(".").pop() || "").toUpperCase().slice(0, 4);
-      return h("button", { class: "att-card", title: a.path, onclick: () => previewFile(a.path) },
+      return h("button", { class: "att-card", title: a.preview ? "Se ha enviado una vista previa; la IA lee el resto si lo necesita" : a.path, onclick: () => previewFile(a.path) },
         h("span", { class: "att-ext", "data-ext": ext }, ext),
         h("span", { class: "att-name" }, a.name));
     })));
@@ -1472,7 +1472,7 @@ function liveMd(v, body) {
   v.tail.innerHTML = md(body.slice(prefix.length));
   return true;
 }
-const TOOL_LABELS = { run_command: "un comando", read_file: "una lectura", write_file: "una escritura", edit_file: "una edición",
+const TOOL_LABELS = { run_command: "un comando", read_file: "una lectura", read_table: "una lectura", write_file: "una escritura", edit_file: "una edición",
   grep_files: "una búsqueda", list_dir: "un listado", web_search: "una búsqueda web", fetch_url: "una página", github: "GitHub",
   build_exe: "la compilación", delegate: "un ayudante", team_delegate: "un miembro del equipo", create_document: "un documento",
   browser: "el navegador" };
@@ -1609,6 +1609,30 @@ function stopActive() {
   if (cid && ctrl.cid !== "__attach") api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" }).catch(() => {});
   ctrl.abort();
 }
+// Pre-lectura del adjunto (sólo modelo local): mientras escribes, el modelo ya procesa el adjunto para que, al enviar,
+// sólo quede tu texto. Sin avisos ni errores visibles; se repite (con 500 ms de espera) cuando cambian los adjuntos.
+let prewarmTimer = 0;
+function schedulePrewarm() {
+  clearTimeout(prewarmTimer);
+  if (!S.attachments?.length) return;
+  prewarmTimer = setTimeout(() => {
+    try {
+      const { provider, model } = S.modelOverride || currentModel();
+      if (provider !== "local" || S.streaming) return;
+      if (!S.convId && !S.prewarmKey) S.prewarmKey = Math.random().toString(36).slice(2, 12);
+      const body = { conversation_id: S.convId, attachments: S.attachments.map((a) => a.path), provider, model,
+        use_tools: $("#tools-toggle").checked, mode: $("#mode-select").value,
+        profile: typeof profileValue === "function" ? profileValue() : null, prewarm_key: S.convId ? null : S.prewarmKey };
+      if (S.workdir !== undefined) body.workdir = S.workdir;
+      if (S.system !== undefined) body.system = S.system;
+      if (!S.convId && S.projectId) body.project_id = S.projectId;
+      if (!S.convId) body.kind = space();
+      if (!S.convId && S.temp) body.temporary = true;
+      api("/api/chat/prewarm", { method: "POST", body }).catch(() => {});
+    } catch { /* la pre-lectura nunca debe molestar */ }
+  }, 500);
+}
+
 async function send(text, attachments, isContinue = false, attach = null) {
   $("#chat-error")?.remove();
   const { provider, model } = S.modelOverride || currentModel();
@@ -1709,6 +1733,8 @@ async function send(text, attachments, isContinue = false, attach = null) {
     if (!S.convId && S.projectId) body.project_id = S.projectId;
     if (!S.convId) body.kind = space();
     if (!S.convId && S.temp) body.temporary = true;
+    if (!S.convId && S.prewarmKey) body.prewarm_key = S.prewarmKey;
+    S.prewarmKey = null;
     let r;
     if (attach) {
       r = await fetch(`/api/chat/${encodeURIComponent(attach)}/stream?after=0`, { signal: ctrl.signal });

@@ -75,9 +75,9 @@ def pending_approvals() -> list[dict]:
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-FILE_TOOLS = {"list_dir", "read_file", "search_files", "grep_files"}
+FILE_TOOLS = {"list_dir", "read_file", "read_table", "search_files", "grep_files"}
 WRITE_TOOLS = {"write_file", "edit_file", "create_document", "mail_save_attachments"}
-PARALLEL_TOOLS = {"team_delegate", "delegate", "delegate_edit", "list_dir", "read_file", "search_files", "grep_files", "web_search", "fetch_url"}
+PARALLEL_TOOLS = {"team_delegate", "delegate", "delegate_edit", "list_dir", "read_file", "read_table", "search_files", "grep_files", "web_search", "fetch_url"}
 COMMAND_TOOLS = {"run_command", "run_app", "build_exe"}
 WEB_TOOLS = {"web_search", "fetch_url"}
 MEMORY_TOOLS = {"memory_save", "memory_delete"}
@@ -230,6 +230,16 @@ ALL_SPECS = {
                            "max_lines": {"type": "integer", "description": "Cuántas líneas leer"},
                            "sheet": {"type": "string", "description": "Excel: nombre de la hoja que quieres leer (p.ej. «SEM 47»)"}},
                           ["path"])),
+    "read_table": ("Lee una hoja de cálculo (Excel, .xls, .ods) o un CSV/TSV POR FILAS, sin cargar el archivo entero: devuelve "
+                   "la cabecera y las filas pedidas («n: a | b | c») y «filas X-Y de N». Úsala en lugar de read_file cuando "
+                   "el archivo sea una tabla grande. Sin sheet lee la primera hoja (y lista las demás).",
+                   _schema({"path": {"type": "string"},
+                            "sheet": {"type": "string", "description": "Nombre de la hoja (opcional)"},
+                            "rows": {"type": "string", "description": "Filas de datos, p.ej. «1-50» (por defecto las 50 primeras)"},
+                            "columns": {"type": "array", "items": {"type": "string"},
+                                        "description": "Columnas a mostrar: nombres de la cabecera o letras (A, B…). Opcional"},
+                            "filter": {"type": "string", "description": "Sólo las filas que contengan este texto (sin distinguir mayúsculas)"}},
+                           ["path"])),
     "search_files": ("Busca archivos o carpetas por NOMBRE (admite comodines * y ?). Para buscar texto dentro de "
                      "los archivos usa grep_files.",
                      _schema({"query": {"type": "string", "description": "Texto o patrón, p.ej. '*.pdf'"},
@@ -880,7 +890,7 @@ class ToolContext:
         out = []
         plan = self.perm_mode == "plan"  # modo Plan: sólo lectura
         if self.agent:
-            out += ["list_dir", "read_file", "search_files", "grep_files", "compare_dirs", "todo_write", "system_info", "attach_file"]
+            out += ["list_dir", "read_file", "read_table", "search_files", "grep_files", "compare_dirs", "todo_write", "system_info", "attach_file"]
             if getattr(self, "project_search", None):
                 out.append("project_search")
             if not plan and self.mode("write_file") != "off" and self.files.write_roots:
@@ -1660,6 +1670,8 @@ class ToolContext:
                                  "lines": f"{start}-{last}", "snippet": " ".join(out[:3])[:200]})
             what = f", hoja «{sheet}»" if sheet else ""
             return f"Fuente [{n}]: Archivo: {res['path']}{what} ({len(lines)} líneas)\n{index}" + "\n".join(out) + note
+        if name == "read_table":
+            return self._read_table(a)
         if name == "search_files":
             res = f.search(a["query"], a.get("path"))
             out = ["[D] " + r["path"] if r["is_dir"] else r["path"] for r in res["results"]]
@@ -1977,6 +1989,117 @@ class ToolContext:
                     out.append("\n[… adjuntos recortados por longitud]")
                     break
         return "\n" + "".join(out) if out else ""
+
+    @staticmethod
+    def _col_letters_to_index(token: str) -> int | None:
+        t = token.strip().upper()
+        if not t.isalpha() or len(t) > 3:
+            return None
+        n = 0
+        for ch in t:
+            n = n * 26 + (ord(ch) - 64)
+        return n - 1
+
+    def _read_table(self, a: dict) -> str:
+        """read_table: filas de una hoja de cálculo o CSV (cabecera + filas pedidas), con el mismo acceso que read_file."""
+        from . import documents as D
+        path = self.files.resolve(a["path"])
+        if not path.is_file():
+            return f"Error: no es un archivo: {path}"
+        if path.suffix.lower() not in D.TABLE_EXT:
+            return f"Error: {path.name} no es una hoja de cálculo ni un CSV; léelo con read_file."
+        want = str(a["sheet"]).strip() if a.get("sheet") not in (None, "") else None
+        try:
+            sheets = D.table_sheets(path)
+        except D.DocumentError as e:
+            return f"Error: {e}"
+        if not sheets:
+            return f"Error: {path.name} no tiene hojas."
+        if want is None:
+            name, rows = sheets[0]
+        else:
+            hit = next(((n, r) for n, r in sheets if n.strip().lower() == want.lower()), None)
+            if hit is None:
+                return (f"Error: no hay ninguna hoja «{want}» en {path.name}. Hojas: "
+                        + ", ".join(f"«{n}»" for n, _ in sheets))
+            name, rows = hit
+        if not rows:
+            return f"La hoja «{name}» de {path.name} está vacía."
+        header, data = rows[0], rows[1:]
+        width = max([len(header)] + [len(r) for r in data[:2000]])
+        header = header + [""] * (width - len(header))
+        # Columnas pedidas: nombres de la cabecera (sin distinguir mayúsculas) o letras de Excel
+        idx = list(range(width))
+        cols = a.get("columns")
+        if isinstance(cols, str):
+            cols = [c for c in re.split(r"[,;]", cols) if c.strip()]
+        if cols:
+            idx = []
+            for c in cols:
+                c = str(c).strip()
+                j = next((i for i, h in enumerate(header) if h.strip().lower() == c.lower()), None)
+                if j is None:
+                    j = self._col_letters_to_index(c)
+                if j is None or j >= width:
+                    return (f"Error: no existe la columna «{c}». Cabecera: "
+                            + " | ".join(f"{self._letters(i)}={h}" for i, h in enumerate(header)))
+                idx.append(j)
+        # Filtro por texto contenido en la fila
+        numbered = list(enumerate(data, 1))
+        flt = str(a.get("filter") or "").strip().lower()
+        if flt:
+            numbered = [(n, r) for n, r in numbered if flt in " | ".join(r).lower()]
+        total = len(numbered)
+        m = re.match(r"^\s*(\d+)\s*(?:[-–:]\s*(\d+))?\s*$", str(a.get("rows") or "1-50"))
+        if not m:
+            return "Error: rows debe ser un rango como «1-50»."
+        first = max(int(m.group(1)), 1)
+        last = max(int(m.group(2) or m.group(1)), first)
+        if not m.group(2) and a.get("rows"):
+            last = first
+        limit = READ_LIMIT_FOR_AI
+        if self.result_limit:
+            limit = max(1200, min(READ_LIMIT_FOR_AI, self.result_limit - 600))
+
+        def cells(r: list[str]) -> str:
+            r = r + [""] * (width - len(r))
+            return " | ".join((r[i] if len(r[i]) <= 300 else r[i][:297] + "...") for i in idx)
+
+        out = ["Cabecera: " + cells(header)]
+        size, shown_last, shown = len(out[0]), first - 1, 0
+        for k in range(first - 1, min(last, total)):
+            n, r = numbered[k]
+            line = f"{n}: {cells(r)}"
+            if size + len(line) > limit and shown:
+                break
+            out.append(line)
+            size += len(line) + 1
+            shown_last, shown = k + 1, shown + 1
+        sheet_note = ""
+        if len(sheets) > 1 and want is None:
+            sheet_note = ("\nHojas del libro: " + ", ".join(f"«{n}» ({max(len(r) - 1, 0)} filas)" for n, r in sheets[:60])
+                          + ". Elige otra con sheet.")
+        head = f"Archivo: {path} — hoja «{name}»" if len(sheets) > 1 or want else f"Archivo: {path}"
+        info = (f"filas {first}-{shown_last} de {total}" if shown else f"ninguna fila en {first}-{last} (hay {total})")
+        if flt:
+            info += f" que contienen «{a.get('filter')}» (la tabla tiene {len(data)})"
+        more = ""
+        if shown_last < min(last, total):
+            more = f"\n[… Salida recortada: para seguir pide rows=\"{shown_last + 1}-{shown_last + 50}\".]"
+        elif shown_last < total:
+            more = f"\n[Quedan {total - shown_last} filas más: pide rows=\"{shown_last + 1}-{shown_last + 50}\".]"
+        n_src = self.add_source({"kind": "file", "path": str(path), "title": path.name, "lines": f"{first}-{shown_last}",
+                                 "snippet": " ".join(out[:3])[:200]})
+        return f"Fuente [{n_src}]: {head} ({info}){sheet_note}\n" + "\n".join(out) + more
+
+    @staticmethod
+    def _letters(i: int) -> str:
+        s = ""
+        i += 1
+        while i:
+            i, r = divmod(i - 1, 26)
+            s = chr(65 + r) + s
+        return s
 
     def _compare_dirs(self, a: dict) -> str:
         from . import compare as C
