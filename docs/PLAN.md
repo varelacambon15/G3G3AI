@@ -13,6 +13,46 @@ Orden: 20b → 22 → 23 → 25 → 26 → 27 (Android independiente) → 24 (co
 ## Lote 22 — Trabajo avanzado
 1. Investigación a fondo (varias búsquedas, fuentes citadas, informe).
 2. Análisis de datos con gráficos (CSV/Excel → tablas y gráficos).
+   - **Leer el contexto más rápido con modelos locales** (pedido el 2026-12-07; medir antes/después en el
+     portátil con Qwen4 35B-A3B y la nómina de ejemplo):
+     1. Pre-lectura del adjunto al adjuntarlo (prefill en segundo plano con la caché de prompts), no al enviar.
+     2. Documentos grandes resumidos (ver el punto del Excel) y lectura por partes con herramientas.
+     3. `-ub` mayor (1024/2048) para modelos MoE si mejora el prefill en la iGPU (hoy `-b 2048 -ub 512`, llama.py).
+     4. Guardar en disco el KV del prompt de sistema + herramientas (`--slot-save-path`) y restaurarlo al cargar.
+     5. Enviar sólo las herramientas relevantes al mensaje (añadir las demás si se piden a mitad), sin perder
+        capacidades.
+     6. KV en 8 bits (`--cache-type-k/v q8_0`) **activado por defecto**, con interruptor en Ajustes (el usuario
+        acepta perder un poco de calidad a cambio de velocidad y más contexto).
+   - **Razonamiento por mensaje** (pedido el 2026-12-07): hoy `local_thinking` es un interruptor global
+     (Ajustes, o pidiéndoselo a la IA vía app_settings). Añadir:
+     - botón «Pensar» junto al cuadro de escribir que lo activa sólo para ese mensaje;
+     - que se active solo cuando el usuario lo pide expresamente en el mensaje («piénsalo bien», «razona»,
+       «tómate tu tiempo»…), sin cambiar el ajuste general;
+     - el ajuste general se queda como valor por defecto.
+   - **Catálogo: añadir gpt-oss-20b** (pedido el 2026-12-07; ~12 GB, MoE ~3,6 B activos, niveles de razonamiento):
+     verificar el GGUF y su tamaño en Hugging Face, y compararlo en el portátil con Qwen4 35B-A3B y Gemma 4 26B-A4B
+     (lectura de contexto, velocidad de respuesta y calidad con la misma nómina). Prueba del usuario 2026-12-07:
+     Gemma 4 26B-A4B va «ligeramente más lento» que Qwen4 35B-A3B (cuadra: ~4 B activos frente a ~3 B).
+   - **Ayudante MTP de Qwen4** (pedido el 2026-12-07): `unsloth/Qwen4-35B-A3B-GGUF` trae
+     `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2 GB) para generar varios tokens por paso. Comprobar si el llama-server de
+     G3 lo admite (ya hay soporte de modelo borrador en llama.py) y medir la velocidad de respuesta sin pérdida de calidad.
+   - **Memoria y contexto en el portátil** (pedido el 2026-12-07, tras pruebas reales en Core Ultra 5 325, 32 GB,
+     iGPU Intel: Qwen4 35B-A3B genera a 11-12 tok/s pero lee el contexto a ~39 tok/s, 11.206 tokens en 287 s, con
+     2,9 GB libres y 3,3 GB de paginación; probablemente por paginación al tocar todos los expertos en el prefill):
+     1. Etiqueta realista para MoE que no caben enteros en RAM («funciona; lento con documentos largos») en vez de
+        «demasiado grande».
+     2. «Medir velocidad» mide también la lectura de contexto (prefill), no sólo la generación.
+     3. Aviso cuando el modelo cargado deja < ~4 GB libres / Windows pagina, sugiriendo contexto menor, KV 8 bits o
+        modelo más ligero.
+     4. Que la IA use los datos reales de los modelos (manage_models) y no los deduzca: en una prueba inventó
+        velocidades, contextos y que Nemotron/Gemma no ven imágenes.
+     5. En tareas largas con herramientas, resumir/recortar resultados viejos de herramientas al acercarse al límite
+        en vez de rechazar el mensaje (con 32 k de contexto se rechazaban mensajes; una respuesta gastó 172 k), y
+        que el presupuesto del historial descuente el tamaño real de las definiciones de herramientas.
+   - **Excel/CSV adjuntos resumidos** (pedido el 2026-12-07): hoy `expand_attachments` (server.py) mete hasta
+     60.000 caracteres de todas las hojas en el mensaje (una nómina ≈ 49 k tokens con el prompt, minutos de
+     lectura en el portátil con Qwen4 35B). Enviar sólo hojas, columnas y primeras filas, y que la IA lea el resto
+     con sus herramientas (hoja/rango) cuando lo necesite. Objetivo: unos 5 k tokens para «¿qué es este documento?».
 3. Editar documentos y código sobre la marcha (panel tipo Canvas).
 4. Editar imágenes.
 5. **Programar con G3** (añadido el 2026-12-06), objetivo: muy bueno en scripts, automatizar el PC y arreglos

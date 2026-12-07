@@ -14,6 +14,17 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-07 — G3 se abría en el navegador en el Ultra 5 (director: Claude Opus 5.5)
+
+- **Síntoma:** el portátil (`C:\Programas\G3`) abría el navegador. `datos\g3g3ai-console.log`:
+  `Failed to resolve Python.Runtime.Loader.Initialize from ...\_internal\pythonnet\runtime\Python.Runtime.dll`.
+- **Causa probable:** la marca «descargado de Internet» (Zone.Identifier) que Windows pone al descomprimir el zip;
+  .NET Framework no carga DLL marcadas. Desde el código la ventana propia funciona en el PC de desarrollo.
+- **Arreglo:** `desktop._unblock_own_dlls()` quita la marca de las DLL de `_internal\{pythonnet,clr_loader,webview}`
+  antes de importar pywebview (sólo en el .exe de Windows). Test: `tests/test_desktop_unblock.py`.
+- **Pendiente:** confirmar en el Ultra 5 (al usuario se le dio `Unblock-File` como arreglo inmediato). Si sigue
+  fallando, sospechar de Sophos.
+
 ## 2026-12-07 — Lote 20b (parte B): gestionar modelos hablando y tarjetas con botones (OpenCode)
 
 Se implementan las **secciones 3 y 4** de `docs/encargos/encargo_lote20b_buscador.md` en la rama `lote/20b`,

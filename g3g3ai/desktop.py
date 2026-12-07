@@ -64,6 +64,31 @@ def _claim_instance(data_dir) -> bool:
         return True
 
 
+def _unblock_own_dlls(base=None) -> int:
+    """Quita la marca «descargado de Internet» (Zone.Identifier) a las DLL .NET de la ventana propia.
+
+    Al descomprimir el zip portátil con el Explorador, Windows marca cada archivo; .NET Framework se niega
+    entonces a cargar Python.Runtime.dll («Failed to resolve Python.Runtime.Loader.Initialize») y G3 acaba
+    en el navegador. Sólo toca las DLL del propio programa. Devuelve cuántas marcas quitó."""
+    if base is None:
+        if sys.platform != "win32" or not getattr(sys, "frozen", False):
+            return 0
+        from pathlib import Path
+        base = Path(sys.executable).resolve().parent / "_internal"
+    quitadas = 0
+    for sub in ("pythonnet", "clr_loader", "webview"):
+        d = base / sub
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*.dll"):
+            try:
+                os.remove(f"{p}:Zone.Identifier")
+                quitadas += 1
+            except OSError:
+                pass                               # sin marca, o no se puede: se intenta abrir igual
+    return quitadas
+
+
 def _notice(text: str) -> None:
     """Aviso legible (el .exe no tiene consola): ventana de Windows o, si no, la salida estándar."""
     print(text)
@@ -153,6 +178,8 @@ def main() -> None:
             print(f"No se pudieron preparar los extras de escritorio: {e}")
     if not args.browser and not os.environ.get("G3G3AI_NO_WEBVIEW"):
         try:
+            if _unblock_own_dlls():
+                print("Quitada la marca «descargado de Internet» de las piezas de la ventana propia.")
             import webview  # pywebview
 
             # text_select=True: pywebview desactiva por defecto la selección de texto (no se podría copiar)
