@@ -1,22 +1,47 @@
 {
   "id": "archivar_correo",
   "name": "Archivar adjuntos del correo",
-  "description": "Guarda los adjuntos del correo en carpetas organizadas",
+  "description": "Guarda los adjuntos nuevos de unos remitentes en tu archivo, siguiendo su estructura de carpetas, sin repetir lo ya guardado y descomprimiendo los zips.",
   "category": "correo",
   "kind": "daily",
   "when": "09:00",
-  "days": [1, 4],
+  "days": [
+    1,
+    4
+  ],
   "what": "edit",
-  "write_roots": "{{carpeta_destino}}",
-  "prompt": "Busca los correos con adjuntos recibidos desde la última ejecución. Para cada adjunto, guárdalo en la carpeta de destino organizada por fecha (AAAA-MM) y nombre del remitente. Si el adjunto es un documento (PDF, Word, Excel), renómbralo con el asunto del correo y la fecha. Al final, hazme un resumen de cuántos adjuntos archivaste y en qué carpetas.",
+  "write_roots": "{{carpeta_raiz}}",
+  "prompt": "Archiva los documentos nuevos que he recibido por correo.\nCarpeta raíz del archivo: {{carpeta_raiz}}\nRemitentes: {{remitentes}}\nReparto por nombre de archivo (texto que aparece en el nombre = carpeta de destino): {{reparto}}\nDías hacia atrás: {{dias_atras}}\n\n1. Mira la estructura de la carpeta raíz con list_dir, por niveles, para entender cómo se ordena (año, mes, semana o quincena).\n2. Busca con mail_search los correos de esos remitentes de los últimos {{dias_atras}} días que tengan adjuntos.\n3. Para cada correo, decide la subcarpeta que le toca siguiendo la estructura que ya existe y la fecha del correo. Guarda sus adjuntos con mail_save_attachments usando unzip=true, skip_if_in={{carpeta_raiz}} (para no repetir nada de lo ya archivado) y, si he indicado un reparto, routes con una entrada {\"contains\": texto, \"folder\": carpeta} por cada línea.\n4. No renombres los archivos. Si no estás seguro de dónde va algo, NO lo guardes: ponlo en una lista de dudas.\n5. Termina con un resumen: qué guardaste y dónde, qué ya estaba archivado y las dudas.",
   "fields": [
     {
-      "key": "carpeta_destino",
-      "label": "Carpeta de destino",
+      "key": "carpeta_raiz",
+      "label": "Carpeta raíz del archivo",
       "type": "folder",
       "default": "",
-      "help": "Carpeta donde guardar los adjuntos archivados",
-      "required": true
+      "required": true,
+      "help": "Donde está tu archivo organizado. Las carpetas del reparto deben estar dentro."
+    },
+    {
+      "key": "remitentes",
+      "label": "Remitentes (uno por línea)",
+      "type": "list",
+      "default": "",
+      "required": true,
+      "help": "Nombre o dirección de quien te envía los documentos."
+    },
+    {
+      "key": "reparto",
+      "label": "Reparto por nombre (opcional, uno por línea: texto = carpeta)",
+      "type": "list",
+      "default": "",
+      "help": "Por ejemplo: oficiales = D:\\\\Archivo\\\\Oficiales"
+    },
+    {
+      "key": "dias_atras",
+      "label": "Días hacia atrás",
+      "type": "number",
+      "default": 15,
+      "help": "Cuánto mira cada vez."
     }
   ]
 }
