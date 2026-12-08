@@ -197,3 +197,17 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 ## 27. Tarea de archivado semanal de correo
 
 **Hecho cuando.** Hay una plantilla en `docs/plantillas/archivado_correo.md` con el encargo de la tarea programada, usando `mail_save_attachments` con `unzip`, `skip_if_in` y `routes`. Los valores van marcados entre < >.
+
+## 28. Buscador múltiple sin claves (para más adelante)
+
+**Decisión del usuario (08/12/2026):** nada de SearXNG ni Docker. G3 hace lo mismo por su cuenta.
+
+**Hecho cuando.**
+- `web_search` consulta en paralelo, sin claves, DuckDuckGo (lo que ya hay), Bing (HTML), Mojeek y Wikipedia.
+- Elimina duplicados por URL normalizada y ordena con `rank_results`: fuentes oficiales primero y, si se pide lo último, lo reciente primero.
+- Si un buscador falla o bloquea, se salta durante 10 minutos sin romper la búsqueda.
+- `show_images` añade dos fuentes:
+  - la imagen principal (`og:image`) de las páginas leídas con `fetch_url`;
+  - las imágenes de Bing, cuando Wikipedia no tiene foto.
+- Brave y Tavily siguen siendo opcionales, con clave.
+- Pruebas con respuestas HTML simuladas de cada buscador.
