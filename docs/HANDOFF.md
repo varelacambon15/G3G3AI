@@ -1195,3 +1195,8 @@ Encargos de `docs/ENCARGOS_G3.md` (1-12) y `.delegaciones/encargo_0482_c.md` (13
 
 ## 2026-12-08 · Relevo del director
 La cuenta de Claude que dirigía el proyecto se quedó sin cuota. Todo lo pendiente y cómo seguir está en `docs/RELEVO_OPUS.md`. Publicadas 0.48.1, 0.48.2 y 0.48.3; encargos 22 a 32 en `docs/ENCARGOS_G3.md`.
+
+## 2026-12-08 · 0.48.4 (puerto del motor ocupado al recargar)
+- **Síntoma:** medir con borrador (que recarga el motor varias veces seguidas) daba «El puerto 8801 ya está ocupado por otro programa».
+- **Causa:** `LlamaManager.load` esperaba 1,5 s a que se liberase el puerto; un modelo grande en Windows tarda más en soltarlo.
+- **Arreglo:** espera hasta ~18 s; si sigue ocupado por un `llama-server` huérfano, lo cierra (`port_owner`, `kill_pid`); si lo ocupa otro programa, el aviso dice cuál (nombre y PID). `netstat` se interpreta sin depender del idioma de Windows. Prueba: `tests/test_lote26_puerto.py`.
