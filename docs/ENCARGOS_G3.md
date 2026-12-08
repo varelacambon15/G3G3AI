@@ -407,3 +407,20 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 14. Pestaña Plan enlazada con la lista de tareas de la IA, con casillas que se marcan solas.
 
 **Orden recomendado:** 1, 3 y 4 (se notan desde el primer día), después el lote 2 (es lo que hace seguro el relevo) y después el 3. Cada punto se reparte en encargos pequeños para GLM Flash o Qwen4, con revisión del director.
+
+
+## 36. Varios chats trabajando a la vez en la misma ventana
+
+**Petición del usuario (08/12/2026).** Poder escribir en varios chats a la vez.
+
+**Cómo está hoy.** El servidor ya admite varias respuestas a la vez, una por conversación (`RUNS` en `server.py`). La interfaz solo controla una: `S.streaming` es único (`chat.js`). Si cambias de conversación, la respuesta sigue en el servidor y avisa al terminar, pero para enviar otro mensaje mientras trabaja se encola en la misma conversación. El motor local atiende una petición a la vez (`-np 1`), así que dos chats locales siempre irían por turnos.
+
+**Hecho cuando.**
+- `S.streaming` y `S.live` pasan a ser un mapa por conversación. Se puede enviar en otra conversación mientras la primera responde, con modelos de la nube en paralelo.
+- La barra lateral marca las conversaciones que están trabajando (anillo) y las que terminaron sin que las vieras (punto).
+- Con el modelo local, el segundo chat muestra «En cola: el modelo local está atendiendo otra conversación» y arranca cuando queda libre; no se pierde ni se mezcla ningún mensaje.
+- Parar solo para la respuesta de la conversación abierta.
+- Límite de respuestas simultáneas configurable (por defecto 3) para no agotar la cuota de un proveedor.
+- Pruebas con Playwright: dos conversaciones con modelo de la nube a la vez, y una local en cola.
+
+**Aviso.** Es un cambio grande en `chat.js` (muchos sitios usan `S.streaming`). Se reparte en encargos pequeños y se revisa cada uno.
