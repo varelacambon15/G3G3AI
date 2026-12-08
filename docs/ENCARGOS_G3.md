@@ -194,7 +194,7 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 
 **Hecho cuando.** En el registro y en «Comprobar todo» se separa el tiempo de lectura de disco del tiempo de copia a la gráfica, a partir de las líneas de tiempo de `llama-server.log`.
 
-## 27. Tarea de archivado semanal de correo
+## 27. Tarea de archivado semanal de correo (pasa a ser la primera plantilla del encargo 33)
 
 **Hecho cuando.** Hay una plantilla en `docs/plantillas/archivado_correo.md` con el encargo de la tarea programada, usando `mail_save_attachments` con `unzip`, `skip_if_in` y `routes`. Los valores van marcados entre < >.
 
@@ -210,6 +210,7 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - la imagen principal (`og:image`) de las páginas leídas con `fetch_url`;
   - las imágenes de Bing, cuando Wikipedia no tiene foto.
 - Brave y Tavily siguen siendo opcionales, con clave.
+- **Google Imágenes queda descartado** (pregunta del usuario, 08/12/2026): no tiene API gratuita y su HTML exige JavaScript, consentimiento de cookies y bloquea a los programas; saltarse un captcha no está permitido. Bing Imágenes (campo `murl` del HTML) y DuckDuckGo Imágenes dan resultados parecidos sin clave.
 - Pruebas con respuestas HTML simuladas de cada buscador.
 
 ## 29. MTP para Qwen4 en llama.cpp (prioritario)
@@ -305,3 +306,41 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 **Reutilizar, no duplicar:** `g3g3ai/team.py`, `router.py`, `costs.py` y `subagent.py`, y las herramientas `team_delegate` y `suggest_team`. Revisarlos antes de diseñar.
 
 **Orden de trabajo:** primero el 31 (git y programar), luego este 32, y encima el 30 (Claude como un proveedor más).
+
+
+## 33. Plantillas de automatización (galería en «Automatizar»)
+
+**Decisión del usuario (08/12/2026).** La tarea de archivar correo no es un documento suelto: es **una plantilla a escoger** dentro de «Automatizar», junto con muchas otras que se irán creando (sincronizar dos carpetas y otras funciones rutinarias programables). El usuario elige una, rellena unos pocos datos y queda programada.
+
+**Cómo encaja con lo que ya hay.** Las tareas programadas existen (`g3g3ai/tasks.py`, rutas `/api/tasks` de `server.py`). Una tarea tiene nombre, encargo (`prompt`), programación, modelo, carpeta de trabajo, `mode` («plan» solo lee, «edits» puede editar), `write_roots`, `timeout_min` y `keep_runs`. Los encargos aceptan variables en tiempo de ejecución como `{fecha}`, `{semana}` y `{mes}` (`render_prompt`). **Una plantilla es una tarea a medio rellenar**: no hace falta otro motor de ejecución.
+
+**Hecho cuando.**
+- **Formato de plantilla:** un archivo por plantilla en `g3g3ai/automation_templates/<id>.json` (las incluidas con G3) y en la carpeta de datos del usuario (las suyas). Campos:
+  - `id`, `name`, `description`, `category` (Correo, Archivos, Copias, Resúmenes…), `icon`;
+  - `fields`: lista de `{key, label, type, default, help, required}`. Tipos: `text`, `folder` (con «Elegir…»), `list` (uno por línea), `number` y `select`;
+  - `prompt`, con los campos como `{{clave}}` (distintos de `{fecha}`, que se resuelve al ejecutar);
+  - `schedule` por defecto, `mode` y `needs` (por ejemplo, `mail_enabled`, carpetas que deben estar entre las modificables);
+  - `min_model`: nivel mínimo recomendado, para avisar de que LFM no vale.
+- **Interfaz:** en «Automatizar», un botón «Desde plantilla» que abre la galería con tarjetas agrupadas por categoría y buscador. Al elegir una:
+  1. se genera el formulario a partir de `fields`;
+  2. G3 comprueba los requisitos (correo activado, carpetas con permiso) y ofrece arreglarlos con un clic, reutilizando `request_folder_access`;
+  3. muestra el encargo final para revisarlo y, si el usuario quiere, editarlo;
+  4. tiene dos botones, **«Probar sin cambiar nada»** (se ejecuta una vez con `mode` «plan»: la IA cuenta qué haría) y **«Programar»**.
+- **Guardar como plantilla:** cualquier tarea existente se puede convertir en plantilla propia, marcando qué partes son campos.
+- **Seguridad de las plantillas que tocan archivos:**
+  - nunca borran: mueven o copian, y lo que se sustituye se guarda aparte (se aprovecha «Deshacer cambios»);
+  - cada ejecución termina con un resumen de lo hecho, que queda en el historial de la tarea.
+- **Plantillas iniciales (las dos que pidió el usuario):**
+  1. **Archivar adjuntos del correo.** Usa `mail_save_attachments` con `unzip`, `skip_if_in` y `routes` (reparto por nombre: «oficiales», «complementos»…). Campos: carpeta raíz del archivo, remitentes, reglas de reparto, días hacia atrás.
+  2. **Sincronizar dos carpetas.** Campos: carpeta A, carpeta B, sentido (de A a B, o en los dos sentidos), frecuencia. **Decisión de diseño pendiente:** esta plantilla debería ser una acción de código (`kind: "builtin"`), no un encargo a un modelo. Es más rápida, no gasta modelo y no se equivoca. Reutiliza la lógica de `compare_dirs`. Para el resto de plantillas, el modelo decide.
+- **Ideas para después** (cada una es un archivo `.json` nuevo, sin tocar código):
+  - resumen diario de los correos importantes;
+  - limpiar Descargas moviendo por tipo;
+  - copia de seguridad con fecha de una carpeta a otra;
+  - avisar cuando aparezcan archivos nuevos en una carpeta;
+  - resumen de noticias de un tema cada mañana;
+  - informe semanal de uso y gasto de G3;
+  - renombrar archivos por un patrón.
+- **Pruebas** en `tests/`: carga y validación de las plantillas incluidas, sustitución de `{{clave}}` (con un campo que falta), creación de la tarea desde una plantilla y que «Probar» ejecute con `mode` «plan».
+
+**Orden.** Primero el formato y las dos plantillas iniciales; después la galería; las demás, de una en una.
