@@ -18,7 +18,7 @@ Documento para que **otra cuenta de Claude, con Opus,** continúe esta semana el
 - **Idioma:** español. El mensaje final de cada turno debe entenderse solo (el usuario lo lee a veces desde el móvil).
 - **Permisos concedidos por el usuario para G3:** commit, push y prereleases sin preguntar, **siempre con las pruebas en verde**. Para cualquier otra cosa (borrados masivos, `reset --hard`, instalar dependencias, secretos) sí hay que preguntar.
 - **Secretos:** nunca imprimas ni toques `.env`, claves ni tokens. El usuario pega sus claves él mismo.
-- **Modelos prohibidos en la nube** (entrenan con nuestros datos): `iceman*` y `muse-spark*`. En local no hay problema, solo que Muse Spark es enorme y no cabe.
+- **Modelos «prohibidos» por entrenar con los datos del usuario (`iceman*`, `muse-spark*`): regla RETIRADA por el usuario el 09/12/2026.** Ya no hay que evitar ningún proveedor por esa razón. Siguen vigentes las reglas de **coste** (gratuitos primero; Vercel solo `-free`; OpenRouter solo `:free`). Sentido común con los datos de terceros (por ejemplo, correos con datos personales de otras personas): mejor modelos locales.
 - **Orden de uso de modelos de trabajo:** primero los gratuitos, después los de pago bajo cuota. Vercel solo con modelos terminados en `-free`; OpenRouter solo `:free`.
 
 ## 2. Estado real a las 17:00 del 08/12/2026
