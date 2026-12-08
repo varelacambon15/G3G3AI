@@ -250,4 +250,14 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - Los permisos de G3 (carpetas modificables, preguntar antes, «Libertad amplia») deben seguir mandando.
 - **Fase 3: alternativa inversa, opcional.** Guía «Usar Claude Code con los modelos de G3» (variables `ANTHROPIC_BASE_URL` y `ANTHROPIC_AUTH_TOKEN` apuntando a G3), con prueba de que el motor admite `/v1/messages`.
 
+**Objetivo de fondo (aclarado por el usuario el 08/12/2026).** Poder trabajar desde G3 como se trabaja ahora con Claude Code: un director (Claude) que planifica, reparte y revisa. Cuando se acabe la cuota de Claude, otros modelos continúan **temporalmente**, sin perder el hilo. Por eso este encargo vuelve a ser prioritario: el selector con Claude es la base, y la continuidad es lo que lo hace útil.
+
+- **Fase 4: continuidad sin cuota.**
+  - Detectar que Claude se quedó sin cuota (el error de `claude -p`) y distinguirlo de un fallo normal.
+  - Cadena de respaldo configurable en Configuración, con el orden que el usuario ya usa: primero modelos gratuitos, después los de pago bajo cuota, y los de la nube solo si el usuario los activó. Respetar las listas de modelos prohibidos y los límites de cada proveedor.
+  - Al cortarse, G3 avisa («Te quedaste sin cuota de Claude. Continúo con X, más limitado») y sigue en **la misma conversación**: el historial, las instrucciones del proyecto y el rol de director pasan al nuevo modelo.
+  - Modo temporal: mientras dure, no se toman decisiones difíciles de deshacer (estructura de guardado, API pública, publicar). Se anotan como pendientes para cuando vuelva Claude.
+  - Cuando se renueve la cuota, G3 ofrece volver a Claude con un resumen de lo hecho mientras tanto.
+  - G3 ya tiene piezas que reutilizar: el modo automático de proveedores (`AUTO_PROVIDER`), el respaldo sin conexión y `team_delegate` para repartir en modelos de trabajo. No duplicarlas.
+
 **Pruebas.** Sustituir el ejecutable `claude` por uno falso que emita el formato de `stream-json`. Casos a cubrir: respuesta normal, sin instalar, sin sesión, cuota agotada y cancelación.
