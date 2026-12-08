@@ -30,6 +30,11 @@ async function openModelSettings(m) {
     { key: "vision", label: "Visión (ver imágenes)", type: "checkbox", value: cur.vision !== false,
       help: "Activada, el modelo carga su proyector de visión (--mmproj, ~1 GB de memoria) y puede ver imágenes. "
         + "Desactivada ahorra memoria; el modelo no verá imágenes. Se aplica al recargar el modelo." },
+    ...(m.mtp ? [{ key: "mtp", label: "Acelerar con MTP (predicción de varias palabras)", type: "select",
+      value: cur.mtp === true ? "on" : cur.mtp === false ? "off" : "",
+      options: [["", "Automático"], ["on", "Activado"], ["off", "Desactivado"]],
+      help: "El modelo trae una capa MTP dentro: el motor propone varias palabras y las comprueba, sin modelo borrador aparte. "
+        + "«Automático» decide al medir la velocidad (solo se activa si va un 10 % más rápido). Excluyente con el modelo borrador." }] : []),
     { key: "system_prompt", label: "Instrucciones para este modelo", type: "textarea", rows: 4, value: cur.system_prompt || "",
       help: "Se añaden a las instrucciones de la conversación, solo cuando uses este modelo." },
   ], { aceptar: "Guardar" });
@@ -58,7 +63,7 @@ async function measureModelSpeed(m, btn) {
   try {
     toast("Midiendo la velocidad de " + m.name + " (puede cargarlo antes)…", 6000);
     const r = await api("/api/models/local/speed", { method: "POST", body: { name: m.name } });
-    toast(`${m.name}: ${speedText(r)}`, 9000); refreshModels();
+    toast(`${m.name}: ${speedText(r)}` + (r.mtp?.message ? `. ${r.mtp.message}` : ""), 9000); refreshModels();
   } catch (e) { toast(e.message, 8000); btn.disabled = false; btn.textContent = old; }
 }
 // Comparación procesador/gráfica con el modelo cargado (el mismo endpoint de «Comprobar todo»).
@@ -92,6 +97,17 @@ async function openDraftDialog(m) {
     const r = await api("/api/models/local/draft", { method: "POST", body: { name: m.name, draft: v.draft } });
     await uiAlert(r.message); refreshModels();
   } catch (e) { toast(e.message, 8000); }
+}
+// MTP (lote 25): la capa de predicción que el propio modelo trae dentro, sin modelo borrador aparte.
+// Mide con y sin MTP y lo deja activo sólo si mejora un 10 % o más.
+async function probarMtp(m, btn) {
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "Midiendo…";
+  try {
+    toast("Midiendo con y sin MTP… (puede tardar un rato, recarga el modelo dos veces)", 10000);
+    const r = await api("/api/models/local/mtp", { method: "POST", body: { name: m.name } });
+    await uiAlert(r.message); refreshModels();
+  } catch (e) { toast(e.message, 8000); }
+  btn.disabled = false; btn.textContent = old;
 }
 function renderLlamaStatus() {
   const l = S.status.llama, box = $("#llama-status"); box.innerHTML = "";
@@ -382,6 +398,11 @@ async function refreshModels() {
         onclick: (ev) => probarConGrafica(ev.currentTarget) }, "Probar con la gráfica") : null,
       chat ? h("button", { class: "ghost small", title: "Usa un modelo pequeño de la misma familia para escribir más rápido",
         onclick: () => openDraftDialog(m) }, m.settings?.draft ? "Borrador: sí" : "Acelerar con modelo borrador") : null,
+      m.mtp && chat ? h("button", { class: "ghost small",
+        title: "El modelo trae una capa MTP dentro: mide con y sin ella y la activa si va un 10 % más rápido",
+        onclick: (ev) => probarMtp(m, ev.currentTarget) }, "Acelerar con MTP") : null,
+      m.mtp && chat && m.settings?.mtp === true ? h("span", { class: "badge ok" }, "MTP activo") : null,
+      m.mtp && chat && m.settings?.mtp === false ? h("span", { class: "badge", title: "Medido: no llega a mejorar un 10 %" }, "MTP probado: no mejora") : null,
       image ? h("button", { class: "ghost small", title: "Usar este modelo para generar imágenes en local (stable-diffusion.cpp)",
         onclick: async () => {
           const st = await api("/api/settings");

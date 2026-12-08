@@ -214,6 +214,36 @@ def draft_flags(binary: str) -> dict:
     return out
 
 
+def mtp_flags(binary: str) -> dict:
+    """Opciones MTP que el motor realmente tiene (según su --help).
+
+    «draft-mtp» usa la capa de predicción que el propio modelo trae dentro (`nextn_predict_layers`),
+    sin modelo borrador aparte. Devuelve {"spec_type", "max"} con el nombre real de cada opción;
+    vacío si el motor no admite `--spec-type draft-mtp`."""
+    text = llama_help_text(binary)
+    if "draft-mtp" not in text:
+        return {}
+
+    def has(flag: str) -> bool:
+        return re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", text) is not None
+
+    if not has("--spec-type"):
+        return {}
+    max_flag = next((n for n in ("--draft-max", "--draft-n", "--draft") if has(n)), "")
+    return {"spec_type": "--spec-type", "max": max_flag}
+
+
+def gguf_has_mtp(path: str) -> bool:
+    """¿El GGUF trae capa MTP (predicción de varias palabras) dentro? En los metadatos:
+    `nextn_predict_layers` > 0 (lector de hardware.py)."""
+    from . import hardware
+    try:
+        meta = hardware.gguf_metadata(path) or {}
+        return int(meta.get("nextn_predict_layers") or 0) > 0
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def checkpoint_flags(binary: str, extra: str = "", ctx: int = 0) -> list[str]:
     """Puntos de control de la caché (modelos híbridos/recurrentes): con memoria recurrente el servidor no puede
     rebobinar la caché, así que guarda «instantáneas» del estado; con más instantáneas, un prompt que difiere sólo
@@ -277,11 +307,13 @@ def draft_size(cfg, model_path: str) -> int:
 def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, gpu_layers: int,
               extra: str, mmproj: str | None, cache_reuse: bool = True, cache_ram_mib: int | None = None,
               kv_unified: bool = False, flash_attn: str = "", draft_path: str | None = None,
-              draft_opts: dict | None = None, kv_q8: bool = False, kv_k_only: bool = False) -> list[str]:
+              draft_opts: dict | None = None, kv_q8: bool = False, kv_k_only: bool = False,
+              mtp_opts: dict | None = None) -> list[str]:
     """Argumentos de llama-server. `extra` («Argumentos extra» del usuario) manda sobre los automáticos.
 
     `kv_q8`: caché KV en 8 bits (K y V; sólo K con `kv_k_only`, el modo de reserva). Si el usuario ya fija
-    el tipo de caché en `extra`, no se toca."""
+    el tipo de caché en `extra`, no se toca. `mtp_opts` (de `mtp_flags`) activa el MTP del propio modelo;
+    es excluyente con el borrador: si hay `draft_path`, no se añade."""
     cmd = [
         binary, "-m", model_path,
         "--host", "127.0.0.1", "--port", str(port),
@@ -330,6 +362,14 @@ def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, g
             cmd += [draft_opts["max"], "16"]
         if draft_opts.get("ngl"):
             cmd += [draft_opts["ngl"], str(gpu_layers)]
+    # MTP: la capa de predicción que el modelo trae dentro (`--spec-type draft-mtp`, sin modelo borrador
+    # aparte). Excluyente con el borrador: el llamador ya decidió (mtp_opts sólo llega si no hay draft_path).
+    if mtp_opts and mtp_opts.get("spec_type") and not draft_path:
+        words = (extra or "").split()
+        if not any(f in words for f in ("--spec-type", "-md", "--model-draft")):
+            cmd += [mtp_opts["spec_type"], "draft-mtp"]
+            if mtp_opts.get("max") and not any(w.split("=")[0] == mtp_opts["max"] for w in words):
+                cmd += [mtp_opts["max"], "3"]   # punto de partida; probar 2 y 4 exige recargar el motor (caro)
     return cmd
 
 
@@ -475,8 +515,9 @@ class LlamaManager:
 
     async def load(self, model_path: str, ctx: int | None = None, threads: int | None = None,
                    gpu_layers: int | None = None, extra_args: str | None = None,
-                   draft: str | None = None) -> dict:
-        """`draft`: None = el borrador guardado del modelo; "" = sin borrador; nombre = ese borrador."""
+                   draft: str | None = None, mtp: bool | None = None) -> dict:
+        """`draft`: None = el borrador guardado del modelo; "" = sin borrador; nombre = ese borrador.
+        `mtp`: None = lo que diga el ajuste guardado («mtp»); True/False = forzar con o sin MTP."""
         model_path = str(Path(model_path).expanduser())
         check_model_complete(model_path)   # antes de parar nada: un modelo incompleto no debe tumbar el que está cargado
         ms = model_settings(self.cfg, model_path)
@@ -486,8 +527,9 @@ class LlamaManager:
         if gpu_layers is None and ms.get("gpu_layers") not in (None, "", "auto"):
             gpu_layers = ms["gpu_layers"]
         draft_name = str(ms.get("draft") or "") if draft is None else str(draft)
+        use_mtp = (ms.get("mtp") is True) if mtp is None else bool(mtp)
         self._load_args = dict(model_path=model_path, ctx=ctx, threads=threads, gpu_layers=gpu_layers,
-                               extra_args=extra_args, draft=draft)
+                               extra_args=extra_args, draft=draft, mtp=mtp)
         if isinstance(ctx, str) and ctx.strip().lower() == "auto":
             ctx = None
         async with self._lock:
@@ -506,6 +548,7 @@ class LlamaManager:
                         and (threads is None or int(threads) == int(p.get("threads") or 0))
                         and (gl_want is None or gl_want == int(p.get("gpu_layers") or 0))
                         and draft_name == str(p.get("draft_req") or "")
+                        and use_mtp == bool(p.get("mtp"))
                         and (extra_args is None or str(extra_args) == str(p.get("extra_args") or "")))
                 if same:
                     return self.status()
@@ -537,6 +580,13 @@ class LlamaManager:
                 draft_opts = await asyncio.to_thread(draft_flags, binary) if draft_path else None
                 if not draft_opts or (is_dspark(draft_path) and not draft_opts.get("spec_type")):
                     draft_path = None   # motor sin borrador (o sin DSpark) o archivo ausente: se carga sin él
+            mtp_opts = None
+            if use_mtp and not draft_path:
+                # MTP: la capa de predicción que el propio modelo trae dentro. Excluyente con el borrador
+                # (si hay draft_path, no se activa). Sólo con las opciones que el motor tiene de verdad.
+                mtp_opts = await asyncio.to_thread(mtp_flags, binary)
+                if not mtp_opts or not await asyncio.to_thread(gguf_has_mtp, model_path):
+                    mtp_opts = None   # motor sin draft-mtp o GGUF sin capa nextn: se carga normal
             port = self.port
             free = False
             for _ in range(5):  # el puerto tarda un instante en liberarse tras cerrar el motor anterior
@@ -617,10 +667,10 @@ class LlamaManager:
                             cache_ram_mib=(ctx_info["cache_ram_mib"] if ctx_info and "cache_ram_mib" in ctx_info
                                            else (cache_ram_mib(ram_bytes) or None)), kv_unified=KV_UNIFIED,
                             flash_attn=fa, draft_path=draft_path, draft_opts=draft_opts,
-                            kv_q8=kv_q8, kv_k_only=k_only)
+                            kv_q8=kv_q8, kv_k_only=k_only, mtp_opts=mtp_opts)
             self.params = {"ctx": ctx, "threads": threads, "gpu_layers": gpu_layers, "extra_args": extra,
                            "mmproj": mmproj, "draft": Path(draft_path).name if draft_path else None,
-                           "draft_req": draft_name}
+                           "draft_req": draft_name, "mtp": bool(mtp_opts)}
             if ctx_info:  # elegido automáticamente: se guarda el motivo para mostrarlo en Modelos
                 self.params.update(ctx_auto=True, ctx_reason=ctx_info.get("reason") or "")
             self.logs.clear()
@@ -1027,9 +1077,10 @@ class LlamaSlots:
 
     async def load(self, model_path: str, ctx: int | None = None, threads: int | None = None,
                    gpu_layers: int | None = None, extra_args: str | None = None,
-                   draft: str | None = None, exclusive: bool = False) -> dict:
+                   draft: str | None = None, exclusive: bool = False, mtp: bool | None = None) -> dict:
         """`exclusive`: sólo lo usan el selector del chat y Configuración → Modelos: libera siempre los demás
-        modelos locales (uno a la vez), aunque cupieran dos. Sin él (tareas, Automatizar, envíos) manda `local_max_loaded`."""
+        modelos locales (uno a la vez), aunque cupieran dos. Sin él (tareas, Automatizar, envíos) manda `local_max_loaded`.
+        `mtp`: None = lo que diga el ajuste guardado («mtp»); True/False = forzar con o sin MTP."""
         model_path = str(Path(model_path).expanduser())
         check_model_complete(model_path)   # ANTES de liberar ningún modelo cargado y sin lanzar llama-server
         snap = LlamaManager._snapshot_mem(self.slots)   # RAM antes de liberar nada (contexto automático)
@@ -1049,14 +1100,14 @@ class LlamaSlots:
                 notice = f"Se ha liberado {', '.join(freed)} para cargar {Path(model_path).name.removesuffix('.gguf')} (un modelo local a la vez)."
             if already is None:
                 self.active_idx = 0
-                st = await self.slots[0].load(model_path, ctx, threads, gpu_layers, extra_args, draft)
+                st = await self.slots[0].load(model_path, ctx, threads, gpu_layers, extra_args, draft, mtp=mtp)
                 return self._status_with(st, notice)
             if already.state == "loading":   # ya se está cargando: no se reinicia
                 self.active_idx = self.slots.index(already)
                 return self._status_with(already.status(), notice)
         if already:  # volver a un chat con su modelo: nada que recargar si es el mismo archivo
             self.active_idx = self.slots.index(already)
-            st = await already.load(model_path, ctx, threads, gpu_layers, extra_args, draft)
+            st = await already.load(model_path, ctx, threads, gpu_layers, extra_args, draft, mtp=mtp)
             return self._status_with(st, notice)
         if max_loaded(self.cfg) >= 2:
             free = next((s for s in self.slots if s.state in ("stopped", "error")), None)
@@ -1084,7 +1135,7 @@ class LlamaSlots:
         else:
             target = self.slots[0]
         self.active_idx = self.slots.index(target)
-        st = await target.load(model_path, ctx, threads, gpu_layers, extra_args, draft)
+        st = await target.load(model_path, ctx, threads, gpu_layers, extra_args, draft, mtp=mtp)
         return self._status_with(st, notice)
 
     def _status_with(self, st: dict, notice: str | None) -> dict:

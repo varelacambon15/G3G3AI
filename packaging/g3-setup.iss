@@ -1,5 +1,5 @@
 ; Instalador de G3 para Windows (Inno Setup 6.5 o posterior: usa GetSHA256OfFile).
-;   ISCC /DAppVersion=0.48.2 packaging\g3-setup.iss
+;   ISCC /DAppVersion=0.48.3 packaging\g3-setup.iss
 ; - Instala por usuario sin pedir administrador (PrivilegesRequired=lowest) en {localappdata}\Programs\G3.
 ; - El programa va de la carpeta dist\G3 (compilación en modo carpeta); los componentes opcionales
 ;   se DESCARGAN durante la instalación desde su fuente oficial, con versión y SHA-256 fijados en

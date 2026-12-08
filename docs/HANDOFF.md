@@ -14,6 +14,23 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-08 — MTP para Qwen4 en llama.cpp (encargo 29, lote 25)
+
+Quién: GLM (worker, encargo de Claude). Sin commit.
+
+Qwen4-35B-A3B trae capa MTP dentro: el motor (build 13046) la aprovecha con `--spec-type draft-mtp`, sin modelo borrador aparte. Modelado sobre el mecanismo del borrador (lote 20c):
+
+- **Detección** (`hardware.py`): el lector GGUF guarda ahora `nextn_predict_layers` (`.nextn_predict_layers` en `_GGUF_WANTED`); `llama.gguf_has_mtp()` = capa > 0.
+- **Opción del motor** (`llama.py`): `mtp_flags()` comprueba en `--help` que hay `--spec-type` y el valor `draft-mtp` (y el nombre real de `--draft-max`). `build_cmd(..., mtp_opts=…)` añade `--spec-type draft-mtp --draft-max 3`; excluyente con el borrador (no se añade si hay `draft_path` ni si el usuario ya fija `--spec-type`/`-md` en argumentos extra). `load()` admite `mtp=None/True/False` (None = ajuste guardado), también vía `LlamaSlots`.
+- **Ajuste por modelo**: `local_model_settings[nombre]["mtp"]` = true/false (ausente = automático); se valida en `_clean_model_settings` («on»/«off»/«auto»). En automático, «Medir velocidad» (`POST /api/models/local/speed`) mide sin y con MTP (`_mtp_measure`) y SÓLO activa si mejora un 10 % o más; si no, guarda `mtp: false`. Con MTP activado deja el modelo cargado con él. Si la carga con MTP falla, se informa de qué dijo el motor y se ofrece desactivar la visión (mmproj puede no ir con MTP).
+- **Endpoint nuevo** `POST /api/models/local/mtp` (botón de la ficha) y exclusión en los dos sentidos: `POST /api/models/local/draft` rechaza (409) con MTP activado, y la medición de MTP rechaza (409) con borrador configurado; en la carga, si hubiera ambos en la configuración, manda el borrador.
+- **Interfaz** (`local-models.js`): en la ficha de modelos con MTP, botón «Acelerar con MTP» (mide con y sin y activa sólo si mejora) y al lado el estado «MTP activo» / «MTP probado: no mejora»; en «Ajustes de este modelo», selector automático/activado/desactivado (sólo si el GGUF trae la capa). El aviso de «Medir velocidad» incluye el resultado del MTP. README actualizado.
+- **Pruebas**: `tests/test_lote25_mtp.py` (detección GGUF/`--help`, comando, ajustes guardados, medición activada y no activada, medición automática en «Medir velocidad», exclusiones con borrador). Pasan `test_lote20c.py`, `test_lote22_a1_kv_contexto.py` y el resto de la suite (592 passed, 6 skipped).
+- **Verificar**: `.venv\Scripts\python -m pytest -q -p no:cacheprovider tests\test_lote20c.py tests\test_lote22_a1_kv_contexto.py tests\test_lote25_mtp.py` → 31 passed.
+- **Pendiente/decisión**: `--draft-max` empieza en 3; probar también 2 y 4 exige recargar el motor por cada valor (caro con un 35B) y no se hace — el valor se puede fijar a mano con «Argumentos extra».
+
+---
+
 ## 2026-12-07 — Botón Pensar por mensaje (GLM)
 
 Quién: GLM (worker, encargo de Claude). Rama `lote/22a4`, sobre los cambios sin commit de A2/A4. Sin commit.

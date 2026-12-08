@@ -245,7 +245,7 @@ _GGUF_SCALAR = {0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2), 4: ("<I"
 _GGUF_STRING, _GGUF_ARRAY = 8, 9
 _GGUF_WANTED = (".block_count", ".attention.head_count_kv", ".attention.key_length", ".attention.value_length",
                 ".embedding_length", ".attention.head_count", ".context_length", ".full_attention_interval",
-                ".parameter_count", ".expert_count", ".expert_used_count")
+                ".parameter_count", ".expert_count", ".expert_used_count", ".nextn_predict_layers")
 
 # Bytes por elemento de caché KV según su cuantización (q8_0 = 34 bytes por bloque de 32).
 _CACHE_ELEM = {"f16": 2.0, "bf16": 2.0, "f32": 4.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32,
@@ -334,7 +334,9 @@ def gguf_metadata(path: str | Path) -> dict | None:
            "key_length": get("attention.key_length"), "value_length": get("attention.value_length"),
            "context_length": get("context_length"), "full_attention_interval": get("full_attention_interval"),
            "parameter_count": get("parameter_count"), "expert_count": get("expert_count"),
-           "expert_used_count": get("expert_used_count")}
+           "expert_used_count": get("expert_used_count"),
+           # Capa MTP que el modelo trae dentro (predicción de varias palabras): > 0 si la tiene.
+           "nextn_predict_layers": get("nextn_predict_layers")}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 

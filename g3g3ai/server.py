@@ -34,7 +34,7 @@ from .files import FileAccessError, Files, ReadOnlyFiles
 from .hub import Hub
 from .logsetup import install_asyncio_exception_handler, setup_logging
 from .memory import Memory, MemoryRejected
-from .llama import LlamaManager, LlamaSlots, ModelIncompleteError, clear_binary_cache, default_threads, draft_flags, find_llama_server
+from .llama import LlamaManager, LlamaSlots, ModelIncompleteError, clear_binary_cache, default_threads, draft_flags, find_llama_server, gguf_has_mtp, mtp_flags
 from . import router, sandbox
 from . import backup, catalog, costs, mcp_server, profiles, subagent, team
 from . import diag_export
@@ -4408,6 +4408,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             item["settings"] = dict((cfg["local_model_settings"] or {}).get(m["name"]) or {}) \
                 if isinstance(cfg["local_model_settings"], dict) else {}
             item["family"] = _model_family(m["name"])
+            try:
+                # ¿Trae capa MTP dentro (predicción de varias palabras)? Sólo para GGUF que se puedan cargar.
+                item["mtp"] = (not m["mmproj"] and not m.get("partial") and not m.get("incomplete")
+                               and bool(await asyncio.to_thread(gguf_has_mtp, m["path"])))
+            except Exception:  # noqa: BLE001  la lista no se rompe por un GGUF ilegible
+                item["mtp"] = False
             if m["mmproj"] or m.get("partial") or m.get("incomplete"):
                 item["fit"] = ""            # proyectores, descargas a medias y modelos divididos incompletos: sin insignia
                 item["fit_code"] = "incomplete" if m.get("incomplete") else ""
@@ -4508,6 +4514,15 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 out["system_prompt"] = v.strip()
         if "draft" in body and empty(body["draft"]):
             out.pop("draft", None)   # activar un borrador sólo se hace midiendo (POST /api/models/local/draft)
+        if "mtp" in body:
+            # «Acelerar con MTP» (lote 25): automático (sin clave), activado o desactivado. El «automático»
+            # decide al medir (Medir velocidad o el botón «Acelerar con MTP»), nunca el ajuste a mano.
+            v = body["mtp"]
+            if empty(v):
+                out.pop("mtp", None)
+            else:
+                out["mtp"] = bool(v is True or (isinstance(v, str) and v.strip().lower()
+                                                in ("on", "true", "1", "sí", "si", "activado", "activada")))
         if "vision" in body:
             # «Visión» por modelo: activada por defecto (sin clave). Desactivada, el modelo carga sin --mmproj.
             if body["vision"] in (None, True, "on", "activada", ""):
@@ -4576,7 +4591,17 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         tests = dict(cfg["local_speed_tests"] or {}) if isinstance(cfg["local_speed_tests"], dict) else {}
         tests[m["name"]] = rec
         cfg.set("local_speed_tests", tests)
-        return {"ok": True, "name": m["name"], **rec}
+        out = {"ok": True, "name": m["name"], **rec}
+        # MTP en automático (lote 25): si el modelo trae la capa, el motor la admite, no hay borrador y
+        # todavía no se ha probado, se mide también con MTP y se decide (sólo se activa si mejora un 10 %).
+        st = dict((cfg["local_model_settings"] or {}).get(m["name"]) or {}) \
+            if isinstance(cfg["local_model_settings"], dict) else {}
+        binary = find_llama_server(cfg["llama_server_path"])
+        if st.get("mtp") is None and not st.get("draft") and binary \
+                and await asyncio.to_thread(mtp_flags, binary) \
+                and await asyncio.to_thread(gguf_has_mtp, m["path"]):
+            out["mtp"] = await _mtp_measure(m, st)
+        return out
 
     @app.get("/api/models/local/draft")
     async def local_model_draft_options(name: str):
@@ -4598,6 +4623,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         draft = str(body.get("draft") or "").strip()
         allm = cfg["local_model_settings"] if isinstance(cfg["local_model_settings"], dict) else {}
         st = dict(allm.get(m["name"]) or {})
+        if st.get("mtp") is True:
+            raise HTTPException(409, "Este modelo tiene MTP activado y no puede usar además un modelo borrador. "
+                                     "Pon «Acelerar con MTP» en automático o desactivado en «Ajustes de este modelo» "
+                                     "y vuelve a probar.")
         if not draft:
             st.pop("draft", None)
             _save_model_settings(m["name"], st)
@@ -4648,6 +4677,66 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         st.pop("draft", None)
         _save_model_settings(m["name"], st)
         return {"ok": True, "message": "Borrador quitado."}
+
+    async def _mtp_measure(m: dict, st: dict) -> dict:
+        """Mide el modelo sin MTP y con MTP (la capa de predicción que trae dentro) y decide: sólo se activa
+        si la escritura mejora un 10 % o más; si no, se guarda desactivado. Guarda el ajuste («mtp») y devuelve
+        {"enabled", "message", "base_tps", "mtp_tps"}. Con MTP activado deja el modelo cargado con él.
+
+        `st` son los ajustes actuales del modelo (se le añade «mtp»); nunca lleva borrador: son excluyentes."""
+        fail: list[str] = []
+
+        async def measure(use_mtp: bool) -> float | None:
+            await llama.load(m["path"], draft="", mtp=use_mtp)
+            if not await _local_ready(240):
+                # Antes de recargar sin MTP (que borra el registro): qué dijo el motor.
+                lines = [ln for ln in list(llama.logs)[-40:] if any(k in ln.lower() for k in
+                                                                    ("error", "failed", "unknown", "invalid", "abort"))]
+                fail.append(str(llama.error or "") or " | ".join(lines[-4:]) or "el motor no arrancó")
+                log.warning("MTP para %s: %s", m["name"], fail[-1][:800])
+                return None
+            r = await llama.quick_bench(64)
+            return float((r or {}).get("tokens_per_second") or 0) or None
+
+        base = await measure(False)
+        with_mtp = await measure(True) if base else None
+        enabled = bool(base and with_mtp and with_mtp >= base * 1.10)
+        st2 = dict(st)
+        st2["mtp"] = enabled
+        _save_model_settings(m["name"], st2)
+        if enabled:
+            message = f"Activado: {with_mtp:.1f} tok/s con MTP frente a {base:.1f} sin él."
+        elif base is None or with_mtp is None:
+            await llama.load(m["path"], draft="", mtp=False)   # se deja el modelo como estaba: sin MTP
+            vision = ""
+            if m.get("vision") and st2.get("vision") is not False:
+                vision = (" Puede ser la visión: el proyector --mmproj puede no ir con MTP en esta versión del motor; "
+                          "desactívala en «Ajustes de este modelo» y prueba otra vez.")
+            message = "No se pudo medir con MTP; no se activa." + (
+                f" El motor dijo: {fail[-1][:300]}" if fail else "") + vision
+        else:
+            await llama.load(m["path"], draft="", mtp=False)   # se deja el modelo como estaba: sin MTP
+            message = f"No mejora ({with_mtp:.1f} vs {base:.1f} tok/s); no se activa."
+        return {"enabled": enabled, "message": message, "base_tps": base, "mtp_tps": with_mtp}
+
+    @app.post("/api/models/local/mtp")
+    async def local_model_mtp(body: dict):
+        """Prueba el MTP del propio modelo (botón «Acelerar con MTP»): mide sin y con, y SÓLO lo activa
+        si la escritura mejora un 10 % o más."""
+        m = _downloaded_model(body.get("name"))
+        st = dict((cfg["local_model_settings"] or {}).get(m["name"]) or {}) \
+            if isinstance(cfg["local_model_settings"], dict) else {}
+        if st.get("draft"):
+            raise HTTPException(409, "Este modelo ya usa un modelo borrador y MTP es excluyente con él. "
+                                     "Quita el borrador («Acelerar con modelo borrador») y vuelve a probar.")
+        binary = find_llama_server(cfg["llama_server_path"])
+        if not binary or not await asyncio.to_thread(mtp_flags, binary):
+            raise HTTPException(409, "El motor llama.cpp instalado no admite MTP (--spec-type draft-mtp). "
+                                     "Actualízalo en Modelos → Motor.")
+        if not await asyncio.to_thread(gguf_has_mtp, m["path"]):
+            raise HTTPException(409, "Este modelo no trae capa MTP dentro (metadatos nextn_predict_layers).")
+        out = await _mtp_measure(m, st)
+        return {"ok": True, "name": m["name"], **out}
 
     @app.delete("/api/models/local")
     async def delete_local(path: str):
