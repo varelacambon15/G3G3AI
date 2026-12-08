@@ -77,6 +77,7 @@ timeout 3600 opencode run --auto --agent coder --model zai-coding-plan/glm-5.3-f
 - Lánzalo con `run_in_background`; al terminar, **borra tu línea** de `glm_en_uso.md`.
 - Un worker a la vez en el mismo árbol: dos escribiendo a la vez se pisan.
 - Cuando acabe, lee el informe del `.log` y, de verdad, `git diff`. Los workers a veces dejan textos desactualizados o pruebas que fijaban el comportamiento antiguo: pasa la batería completa antes de publicar.
+- **Preferencia del usuario (09/12/2026): cuando se renueve la cuota de OpenCode Go, usar mucho más DeepSeek de pago (`opencode-go/deepseek-v4.1-flash`) como trabajador principal**, por delante de los gratuitos (sale muy barato y rinde bastante más). Los `-free` quedan para tareas triviales o cuando la cuota se agote. Los modelos caros siguen restringidos.
 - Si GLM no está disponible: `opencode-go/hy4-flash-free`, `opencode/deepseek-v4.1-flash-free` o `opencode/mimo-v2.6-flash-free`. Nemotron 3 Ultra también funciona gratis por `console-nvidia/nvidia/nemotron-3-ultra-550b-a55b` (probado).
 - El modo automático puede denegar `taskkill`: para parar un trabajo en segundo plano usa `TaskStop`.
 
