@@ -425,3 +425,12 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - Pruebas con Playwright: dos conversaciones con modelo de la nube a la vez, y una local en cola.
 
 **Aviso.** Es un cambio grande en `chat.js` (muchos sitios usan `S.streaming`). Se reparte en encargos pequeños y se revisa cada uno.
+
+
+### Principio de diseño del director (aclarado por el usuario el 09/12/2026, aplica a los encargos 30, 31, 32, 34 y 35)
+
+El usuario quiere **un orquestador barato, sencillo y centralizado** que dirija al resto, con la mayor autonomía posible y sin trabas innecesarias. Traducción a diseño:
+- **Un solo sitio:** el chat de G3 es el centro. El director (cualquier modelo del nivel elegido) planifica, reparte con `team_delegate`, revisa y decide; no hace falta salir a otras herramientas.
+- **Barato por defecto, potente solo si se atasca:** el director de diario es un modelo económico o gratuito de buen manejo de herramientas (candidatos: GLM 5.3 Flash, DeepSeek Flash, Nemotron 3 Ultra por el acceso gratuito de NVIDIA). Sube de nivel tras dos fallos seguidos o ante una decisión difícil de deshacer.
+- **Autonomía con red de seguridad, no con prohibiciones:** en vez de preguntar por todo, G3 trabaja en una rama de git, con presupuesto y tiempo máximo, con un registro de lo hecho y con deshacer. Los niveles Seguro, Amplio y Total (encargo 34) deciden cuánto pregunta; lo irreversible y los secretos siguen protegidos.
+- **Supervisor incluido:** un miembro «Revisor» comprueba lo importante antes de darlo por bueno; el director no se corrige solo.
