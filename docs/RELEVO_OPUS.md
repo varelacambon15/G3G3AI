@@ -168,7 +168,8 @@ El usuario deja el trabajo **en pausa el resto de la semana** y quiere que cualq
 
 **Directores de reserva, de más a menos recomendable:**
 1. **Otra cuenta de Claude** (como esta).
-2. **Un director de pago por uso, sin corte por ventanas:** clave de API de Anthropic, OpenAI o Gemini, o una sola clave de OpenRouter con crédito (da acceso a casi todos). Pago por uso = no se paraliza, solo se agota el crédito; ponerle un límite mensual.
+2. **Una segunda suscripción de otra familia, con el programa de su fabricante** (decisión del usuario, 09/12/2026: el pago por uso de las API «quema dinero» con un director que relee contextos largos). Candidatos: Kimi Code (de 19 $/mes; en los planes nuevos, ventana móvil de 5 h sin tope semanal), ChatGPT con Codex, GLM Coding Plan. Se usa leyendo este mismo relevo, sin G3 de por medio. Comprobar siempre las condiciones del fabricante.
+   - **El pago por uso (clave de API, OpenRouter) queda solo como colchón pequeño y con límite**, nunca como director de diario.
 3. **GLM 5.4 con el plan de Z.ai** (cuidado con su cuota: ver `glm_en_uso.md`).
 4. **Modelo local (Qwen4)** para lo ligero.
 
