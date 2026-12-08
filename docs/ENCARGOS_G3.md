@@ -351,3 +351,19 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - **Paso A, servidor:** módulo `g3g3ai/task_templates.py`, carpeta `g3g3ai/automation_templates/` con las plantillas incluidas, rutas `GET/POST /api/task-templates`, `DELETE /api/task-templates/{id}` y `POST /api/task-templates/{id}/fill`, y pruebas. Sin tocar la interfaz.
 - **Paso B, lista en la pantalla:** sustituir `TASK_TEMPLATES` por la lista del servidor, siempre visible, con «Usar» (pide los campos y rellena el formulario).
 - **Paso C, crear y editar:** «Guardar como plantilla» desde el formulario y «Editar» o «Eliminar» en las plantillas propias.
+
+
+## 34. Nivel de acceso en el chat: Seguro, Amplio y Total en un solo selector
+
+**Petición del usuario (08/12/2026).** «Libertad amplia» y «Control total» están en Configuración → Permisos, entre muchísimas opciones, y para cambiar de uno a otro hay que ir allí. Quiere tenerlas dentro del chat, como el resto de opciones del desplegable, agrupadas y sin tantas casillas.
+
+**Hecho cuando.**
+- **Un selector «Acceso» en el menú «+» del cuadro de mensaje** (donde ya están «Modo» y «Permisos»), con tres opciones y una frase cada una:
+  - **Seguro:** los valores de siempre (carpetas de trabajo; la IA pregunta).
+  - **Amplio:** el preajuste «Libertad amplia» (ver y editar la carpeta del usuario, preguntando cada vez).
+  - **Total:** el «Control total» (sin preguntas, con lo destructivo bloqueado).
+- **El chip actual** «Control total» (`stateChip` en `g3g3ai/static/js/models-ui.js`, línea ~587) pasa a mostrar el nivel activo, y al pulsarlo abre este mismo selector. Con «Seguro» no se muestra nada.
+- **Una sola fuente de verdad:** el selector llama a `POST /api/settings/preset` (`libertad_amplia`, `seguro`) y a `full_control`; el estado se calcula con la misma función que usa la pestaña de Permisos (`presetStatus` en `settings.js`).
+- **Permisos de Configuración,** simplificados: arriba, el mismo selector con su estado; las casillas y campos sueltos quedan bajo «Avanzado», plegados.
+- **Se aplica a la siguiente respuesta,** sin reiniciar nada ni volver arriba la página.
+- **Pruebas** con Playwright, como `tests/test_lote28_preajuste_ui.py`.
