@@ -418,6 +418,7 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 **Hecho cuando.**
 - `S.streaming` y `S.live` pasan a ser un mapa por conversación. Se puede enviar en otra conversación mientras la primera responde, con modelos de la nube en paralelo.
 - La barra lateral marca las conversaciones que están trabajando (anillo) y las que terminaron sin que las vieras (punto).
+- **Caso principal pedido por el usuario: uno en la nube y otro local a la vez.** Corren de verdad en paralelo, porque usan motores distintos y no se esperan entre sí.
 - Con el modelo local, el segundo chat muestra «En cola: el modelo local está atendiendo otra conversación» y arranca cuando queda libre; no se pierde ni se mezcla ningún mensaje.
 - Parar solo para la respuesta de la conversación abierta.
 - Límite de respuestas simultáneas configurable (por defecto 3) para no agotar la cuota de un proveedor.
