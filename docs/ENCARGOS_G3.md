@@ -344,3 +344,10 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - **Pruebas** en `tests/`: carga y validación de las plantillas incluidas, sustitución de `{{clave}}` (con un campo que falta), creación de la tarea desde una plantilla y que «Probar» ejecute con `mode` «plan».
 
 **Orden.** Primero el formato y las dos plantillas iniciales; después la galería; las demás, de una en una.
+
+**Dónde está hoy (referencias para quien lo haga).** La pantalla «Tareas programadas» ya tiene cuatro ejemplos fijos en `g3g3ai/static/js/panels.js`: la constante `TASK_TEMPLATES`, `renderTaskTemplates(tasks)` (solo se muestran cuando aún no hay tareas) y `applyTaskTemplate(tpl)`, que rellena el formulario `#task-form` (`name`, `prompt`, `kind`, `when`, `days`, `what`, `write_roots`). Los valores de `what` son `read`, `create`, `edit` y `editcmd`. La lista de plantillas debe verse **siempre** en esa pantalla, no solo con cero tareas, y esos cuatro ejemplos pasan a ser plantillas incluidas.
+
+**Reparto en pasos pequeños** (decisión del 08/12/2026; cada paso se revisa antes del siguiente):
+- **Paso A, servidor:** módulo `g3g3ai/task_templates.py`, carpeta `g3g3ai/automation_templates/` con las plantillas incluidas, rutas `GET/POST /api/task-templates`, `DELETE /api/task-templates/{id}` y `POST /api/task-templates/{id}/fill`, y pruebas. Sin tocar la interfaz.
+- **Paso B, lista en la pantalla:** sustituir `TASK_TEMPLATES` por la lista del servidor, siempre visible, con «Usar» (pide los campos y rellena el formulario).
+- **Paso C, crear y editar:** «Guardar como plantilla» desde el formulario y «Editar» o «Eliminar» en las plantillas propias.
