@@ -227,3 +227,27 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - Si `--mmproj` (visión) y MTP no pueden ir juntos en esta versión del motor, se prueba la carga. Si falla, se informa de qué dijo el motor (como ya hace el borrador) y se ofrece desactivar la visión.
 - **Pruebas** con `llama_help_text` simulado y GGUF de prueba, al estilo de `tests/test_lote20c.py`: detección, comando, medición y exclusión con borrador.
 - **Resultado.** Que G3 muestre «Activado: X tok/s con MTP frente a Y sin él».
+
+## 30. Claude como proveedor de G3 (suscripción vía Claude Code) — diseño primero
+
+**Decisión del usuario (08/12/2026).** G3 sirve para modelos locales y para modelos en la nube, ya sea con API o con suscripción. Los modelos de Claude (Opus, Sonnet, Haiku) deben aparecer en el selector de modelos del chat, junto a los locales y los de API.
+
+**Esto no se delega a un modelo flash sin diseño previo.** Toca proveedores, selector, permisos y herramientas (3+ módulos). Primero lo diseña el director (Opus); después se reparte en encargos pequeños.
+
+**Idea base.** G3 usa el programa `claude` (Claude Code) que el usuario ya tiene instalado y con su sesión iniciada, ejecutado en su propio equipo en modo no interactivo (`claude -p --output-format stream-json`, con la opción para mensajes parciales y `--model`). G3 nunca lee, copia ni guarda el token de la suscripción: la sesión es de Claude Code, no de G3.
+
+**Antes de implementar, comprobar** los términos vigentes de Anthropic sobre el uso de la suscripción desde aplicaciones de terceros. Si no lo permiten, esta vía se queda como «usar tu propia instalación de Claude Code» y se documenta. La vía con clave de API (proveedor `anthropic`) ya existe y no cambia.
+
+**Hecho cuando (por fases).**
+- **Fase 1: chat.**
+  - Proveedor nuevo «Claude (suscripción)» en `g3g3ai/providers.py`.
+  - Detecta si `claude` está instalado y con sesión iniciada; si no, muestra cómo hacerlo.
+  - Los modelos salen en el selector con su nombre y la etiqueta «suscripción»: opus, sonnet, haiku.
+  - Respuesta en streaming y conversación continuada.
+  - Si se acaba la cuota, G3 lo dice con claridad y propone cambiar de modelo, sin errores crudos.
+- **Fase 2: herramientas y permisos.**
+  - Decidir si Claude usa sus propias herramientas o las de G3 (el servidor MCP de G3 en `/mcp`).
+  - Los permisos de G3 (carpetas modificables, preguntar antes, «Libertad amplia») deben seguir mandando.
+- **Fase 3: alternativa inversa, opcional.** Guía «Usar Claude Code con los modelos de G3» (variables `ANTHROPIC_BASE_URL` y `ANTHROPIC_AUTH_TOKEN` apuntando a G3), con prueba de que el motor admite `/v1/messages`.
+
+**Pruebas.** Sustituir el ejecutable `claude` por uno falso que emita el formato de `stream-json`. Casos a cubrir: respuesta normal, sin instalar, sin sesión, cuota agotada y cancelación.
