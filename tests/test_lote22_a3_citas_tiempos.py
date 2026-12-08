@@ -88,4 +88,4 @@ console.log(JSON.stringify(out));
 def test_chat_js_no_pinta_razonamiento_vacio():
     """Comprobación estática: el desplegable sólo se crea con razonamiento no vacío (sin playwright)."""
     js = (ROOT / "g3g3ai/static/js/chat.js").read_text(encoding="utf-8")
-    assert re.search(r"const r = \[reasoning, think\]\.filter\(\(x\) => x && x\.trim\(\)\)", js)
+    assert re.search(r"const r = \[reasoning, think\]\.filter\(\(x\) => x && !piensaVacio\(x\)\)", js)

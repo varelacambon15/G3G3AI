@@ -1771,8 +1771,8 @@ def test_auto_ctx_con_metadatos_gguf(tmp_path):
     info = H.auto_ctx_info(int(2.5 * G), 99, vram_bytes=4 * G, model_path=dense)
     assert 4096 <= info["tokens"] <= 8192 and info["source"] == "gguf" and "GB libres" in info["reason"]
 
-    # Híbrido con pocas capas de atención: 32 GB de RAM compartida y modelo de 20 GB. La caché de prompts
-    # (4,8 GB) se descuenta del presupuesto: con un modelo tan grande apenas queda sitio para el contexto.
+    # Híbrido con pocas capas de atención: 32 GB de RAM compartida y modelo de 20 GB. Con capas en GPU el
+    # presupuesto es la mitad de la RAM total (16 GB): un modelo de 20 GB no cabe ahí → contexto mínimo.
     hybrid = tmp_path / "híbrido.gguf"
     _write_gguf(hybrid, {"general.architecture": "qwen3next", "qwen3next.block_count": 48,
                          "qwen3next.attention.head_count_kv": 4, "qwen3next.attention.head_count": 16,
@@ -1782,10 +1782,10 @@ def test_auto_ctx_con_metadatos_gguf(tmp_path):
     assert hmeta["full_attention_interval"] == 4
     assert H.kv_cache_bytes_per_token(hmeta) == 12 * 4 * (128 + 128) * 2
     info = H.auto_ctx_info(20 * G, 99, vram_bytes=0, model_path=hybrid, ram_total_bytes=32 * G, shared_gpu=True)
-    assert info["tokens"] >= 65536 and info["cache_ram_mib"] == 0   # el contexto manda; la caché, con lo que sobre
-    # Con un modelo que deja margen, el contexto sí crece y el motivo explica el descuento del caché
+    assert info["tokens"] == 4096 and info["cache_ram_mib"] == 0   # sin sitio: mínimo, y la caché de prompts, 0
+    # Con un modelo que deja margen, el contexto sí crece y el motivo explica el presupuesto compartido
     info = H.auto_ctx_info(12 * G, 99, vram_bytes=0, model_path=hybrid, ram_total_bytes=32 * G, shared_gpu=True)
-    assert info["tokens"] >= 16384 and "RAM compartida" in info["reason"]
+    assert info["tokens"] >= 16384 and "RAM compartida" in info["reason"] and info["free_gb"] == 4.0
     # Una lista por capa con ceros (capas SSM) también cuenta sólo las de atención
     layers = tmp_path / "capas.gguf"
     _write_gguf(layers, {"general.architecture": "x", "x.block_count": 8,
@@ -2711,6 +2711,41 @@ def test_request_folder_access_and_save_attachments(env, monkeypatch):
     out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [mid], "folder": str(dest)}))
     assert (dest / "cedula 1 (2).pdf").read_bytes() == b"%PDF-1.4\n"                    # no se pisa lo que ya había
     assert ctx.precheck("mail_save_attachments", {"ids": [mid], "folder": str(tmp / "fuera")})[0].startswith("Error")
+    # zip: se descomprime con sus subcarpetas y lo ya archivado en cualquier subcarpeta no se repite
+    import base64, io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Semana 47/nomina.xlsx", b"xlsx-47")
+        z.writestr("../fuera.txt", b"malo")
+        z.writestr("PAGOS OFICIALES S47.pdf", b"of")
+        z.writestr("Pagos Complementos S47.pdf", b"co")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    rawz = "\n".join([
+        "From: Javier Moreno <jmoreno@i2m.net>", "To: yo@x.com", "Subject: Semanal",
+        "Date: Mon, 24 Nov 2026 10:00:00 +0100", "MIME-Version: 1.0",
+        "Content-Type: multipart/mixed; boundary=XX", "", "--XX", "Content-Type: text/plain", "", "va",
+        "--XX", "Content-Type: application/zip", 'Content-Disposition: attachment; filename="semana.zip"',
+        "Content-Transfer-Encoding: base64", "", b64, "--XX--", ""])
+    with open(tmp / "b9" / "Inbox", "ab") as f:
+        f.write(("From jmoreno@i2m.net Mon Nov 24 10:00:00 2026\n" + rawz + "\n").encode())
+    idx.index_all()
+    zid = next(r["id"] for r in idx.search(sender="jmoreno") if r["id"] != mid)
+    arch = docs / "Archivo"
+    out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [zid], "folder": str(arch / "2026"), "unzip": True}))
+    assert (arch / "2026" / "Semana 47" / "nomina.xlsx").read_bytes() == b"xlsx-47"
+    assert not (arch / "fuera.txt").exists() and not (arch / "2026" / "semana.zip").exists()
+    out = asyncio.run(ctx.run("mail_save_attachments", {"ids": [zid], "folder": str(arch / "nueva"), "unzip": True,
+                                                        "skip_if_in": str(arch)}))
+    assert "ya archivado" in out and not (arch / "nueva" / "Semana 47" / "nomina.xlsx").exists()
+    # reparto por nombre: oficiales y complementos a su carpeta; el resto, a «folder»
+    rep = docs / "Reparto"
+    out = asyncio.run(ctx.run("mail_save_attachments", {
+        "ids": [zid], "folder": str(rep / "Otros"), "unzip": True,
+        "routes": [{"contains": "oficiales", "folder": str(rep / "Oficiales")},
+                   {"contains": "complementos", "folder": str(rep / "Complementos")}]}))
+    assert (rep / "Oficiales" / "PAGOS OFICIALES S47.pdf").read_bytes() == b"of"
+    assert (rep / "Complementos" / "Pagos Complementos S47.pdf").read_bytes() == b"co"
+    assert (rep / "Otros" / "Semana 47" / "nomina.xlsx").is_file() and "Oficiales" in out
     # los resultados de búsqueda avisan de que el extracto no es el correo completo
     assert "INCOMPLETOS" in asyncio.run(ctx.run("mail_search", {"sender": "jmoreno"}))
 
@@ -4700,8 +4735,8 @@ def test_los_prompts_exigen_calcular_con_python():
 
 def test_llama_cache_ram_y_cache_reuse(env):
     from g3g3ai import llama
-    assert llama.cache_ram_mib(32 * 1024 ** 3) == 4915      # 15 % de 32 GB de RAM
-    assert llama.cache_ram_mib(64 * 1024 ** 3) == 8192      # tope de 8192 MiB
+    assert llama.cache_ram_mib(32 * 1024 ** 3) == 2048      # 15 % de 32 GB serían 4915: el tope es 2048 MiB
+    assert llama.cache_ram_mib(64 * 1024 ** 3) == 2048      # tope de 2048 MiB (antes 8192 se comía el contexto)
     assert llama.cache_ram_mib(1024 ** 3) == 512            # mínimo con RAM desconocida o pequeña
     cmd = llama.build_cmd("llama-server", "m.gguf", 8080, 8192, 8, 99, "", None, True, 4915)
     assert cmd[cmd.index("-np") + 1] == "1"                 # una sola ranura, siempre

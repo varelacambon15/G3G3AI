@@ -142,7 +142,7 @@ async function localModelInfo() {
   if (l.model) return { ok: true };
   try {
     const files = await api("/api/models/local");
-    const chat = files.filter((m) => !m.mmproj && !isNonChatModel(m.name) && !isImageModel(m.name));
+    const chat = files.filter((m) => !m.mmproj && !m.dspark && !isNonChatModel(m.name) && !isImageModel(m.name));
     if (chat.length) return { ok: true };
   } catch { /* sin lista: se marca como no disponible */ }
   return { ok: false, reason: "sin modelo — carga uno en Modelos" };
@@ -190,7 +190,8 @@ async function loadProviders() {
   const entries = [];
   let files = [];
   try { files = await api("/api/models/local"); } catch { /* sin lista: sólo la entrada genérica */ }
-  const chat = files.filter((m) => !m.mmproj && !m.partial && !isNonChatModel(m.name) && !isImageModel(m.name) && !isEmbeddingModel(m.name));
+  // DSpark: borradores para acelerar (no son modelos de chat); los otros filtros, igual que en el panel.
+  const chat = files.filter((m) => !m.mmproj && !m.dspark && !m.partial && !isNonChatModel(m.name) && !isImageModel(m.name) && !isEmbeddingModel(m.name));
   for (const f of chat) {
     entries.push({ value: `local::${f.path}`, path: f.path, label: f.label || f.name.replace(/\.gguf$/i, ""),
       group: "En este equipo", pid: "local", size: f.size, fit: f.fit || "", fitDetail: f.fit_detail || "",

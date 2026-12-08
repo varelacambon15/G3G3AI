@@ -23,15 +23,29 @@ async function openModelSettings(m) {
       help: "Más baja = respuestas más sobrias; más alta = más creativas. Vacío = la de siempre." },
     { key: "ctx", label: "Contexto (tokens)", value: cur.ctx ?? "", placeholder: "auto",
       help: "Cuánto texto recuerda el modelo. «auto» lo calcula según tu memoria." },
-    { key: "gpu_layers", label: "Capas en la gráfica", value: cur.gpu_layers ?? "", placeholder: "auto",
-      help: "0 = solo procesador. «auto» usa el ajuste general." },
+    { key: "gpu_layers", label: "Capas en la gráfica", value: cur.gpu_layers ?? "",
+      placeholder: cur.gpu_layers ? "" : `auto (usa el general: ${S.settings?.llama_gpu_layers ?? "auto"})`,
+      help: cur.gpu_layers ? `propio de este modelo: ${cur.gpu_layers} manda sobre el general. «auto» vuelve a usar el general.`
+        : "0 = solo procesador. «auto» usa el ajuste general. El cambio se aplica al recargar el modelo." },
+    { key: "vision", label: "Visión (ver imágenes)", type: "checkbox", value: cur.vision !== false,
+      help: "Activada, el modelo carga su proyector de visión (--mmproj, ~1 GB de memoria) y puede ver imágenes. "
+        + "Desactivada ahorra memoria; el modelo no verá imágenes. Se aplica al recargar el modelo." },
     { key: "system_prompt", label: "Instrucciones para este modelo", type: "textarea", rows: 4, value: cur.system_prompt || "",
       help: "Se añaden a las instrucciones de la conversación, solo cuando uses este modelo." },
   ], { aceptar: "Guardar" });
   if (!v) return;
   try {
     const r = await api("/api/models/local/settings?" + qs({ name: m.name }), { method: "PUT", body: v });
-    toast(r.message || "Guardado"); refreshModels();
+    // Contexto y capas sólo valen con el modelo recargado: se ofrece hacerlo en el momento
+    const afecta = ["ctx", "gpu_layers"].some((k) => String(v[k] ?? "") !== String(cur[k] ?? ""));
+    if (r.loaded && afecta) {
+      const recargar = await uiConfirm("Se aplica al recargar el modelo.\n\n¿Recargar " + m.name + " ahora?", { aceptar: "Recargar ahora", cancelar: "Más tarde" });
+      if (recargar) {
+        await api("/api/llama/load", { method: "POST", body: { path: m.path, exclusive: true } });
+        toast("Recargando " + m.name + " con los ajustes nuevos…", 6000);
+      }
+    } else toast(r.message || "Guardado");
+    refreshModels();
   } catch (e) { toast(e.message, 7000); }
 }
 // «responde a X tok/s · lee a Y tok/s» (escritura y lectura de contexto medidas).
@@ -46,6 +60,18 @@ async function measureModelSpeed(m, btn) {
     const r = await api("/api/models/local/speed", { method: "POST", body: { name: m.name } });
     toast(`${m.name}: ${speedText(r)}`, 9000); refreshModels();
   } catch (e) { toast(e.message, 8000); btn.disabled = false; btn.textContent = old; }
+}
+// Comparación procesador/gráfica con el modelo cargado (el mismo endpoint de «Comprobar todo»).
+async function probarConGrafica(btn) {
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "Probando…";
+  try {
+    toast("Probando procesador y gráfica con una generación corta… (tarda un rato)", 8000);
+    const r = await api("/api/llama/vulkan-test", { method: "POST" });
+    const f = (x) => x != null ? `${Number(x).toFixed(1)} tok/s` : "—";
+    toast(`procesador ${f(r.cpu?.tokens_per_second)} · gráfica ${f(r.vulkan?.tokens_per_second)}. ${r.message}`, 12000);
+    refreshModels(); refreshStatus();
+  } catch (e) { toast(e.message, 8000); }
+  btn.disabled = false; btn.textContent = old;
 }
 async function openDraftDialog(m) {
   let info;
@@ -315,8 +341,13 @@ async function refreshModels() {
   if (!models.length) ul.append(h("li", { class: "muted" }, "Aún no hay modelos. Busca y descarga uno abajo."));
   const loaded = S.status.llama.model_path;
   // Voz, embeddings y proyectores no son de chat: no se ofrecen con «Cargar». Las imágenes, aparte.
-  const kindOf = (m) => m.mmproj ? "proyector" : isImageModel(m.name) ? "imagen" : isNonChatModel(m.name) ? "otro" : "chat";
+  // Los DSpark son borradores para acelerar otro modelo: «Otros archivos», con el modelo al que sirven.
+  const dsparkBase = (name) => String(name || "").replace(/\.gguf$/i, "").replace(/^dspark[-_]/i, "")
+    .replace(/[-_.](?:i?q\d|f\d{1,2}|bf16).*$/i, "");
+  const kindOf = (m) => m.mmproj ? "proyector" : m.dspark ? "borrador"
+    : isImageModel(m.name) ? "imagen" : isNonChatModel(m.name) ? "otro" : "chat";
   const otherBadge = (kind, name) => kind === "proyector" ? "proyector visión"
+    : kind === "borrador" ? `borrador para acelerar ${dsparkBase(name) || "su modelo"}`
     : kind === "imagen" ? "modelo de imagen"
     : isEmbeddingModel(name) ? "embeddings"
     : /(^|[-_./:])(asr|whisper|tts|vad|voice|parakeet|sensevoice)([-_./:]|$)/i.test(String(name)) ? "voz"
@@ -346,6 +377,9 @@ async function refreshModels() {
         onclick: () => openModelSettings(m) }, "Ajustes de este modelo") : null,
       chat ? h("button", { class: "ghost small", title: "Mide cuántas palabras por segundo escribe este modelo",
         onclick: (ev) => measureModelSpeed(m, ev.currentTarget) }, "Medir velocidad") : null,
+      chat && loaded === m.path ? h("button", { class: "ghost small",
+        title: "Compara procesador y gráfica (Vulkan) con una generación corta y deja el más rápido",
+        onclick: (ev) => probarConGrafica(ev.currentTarget) }, "Probar con la gráfica") : null,
       chat ? h("button", { class: "ghost small", title: "Usa un modelo pequeño de la misma familia para escribir más rápido",
         onclick: () => openDraftDialog(m) }, m.settings?.draft ? "Borrador: sí" : "Acelerar con modelo borrador") : null,
       image ? h("button", { class: "ghost small", title: "Usar este modelo para generar imágenes en local (stable-diffusion.cpp)",

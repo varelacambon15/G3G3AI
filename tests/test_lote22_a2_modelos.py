@@ -236,3 +236,55 @@ def test_model_switch_counts_the_ram_that_gets_freed(env, monkeypatch):
     slot = next(s for s in client.app.state.llama.slots if s.model_path == str(other))
     # sin la corrección: 3 − 1 − 2 = 0 GB libres → 4096; con ella se cuentan los 10 GB liberados → 32768
     assert int(slot.params["ctx"]) > 4096
+
+
+# --- 7. Etiqueta «Original (enorme)» sólo para archivos que de verdad pesan (BF16 de 715 MB no) -----
+def test_quant_labels_depend_on_size():
+    from g3g3ai.hub import ENORME_MIN_BYTES, quant_info
+    assert ENORME_MIN_BYTES == 4 * GB
+    assert quant_info("BF16")[0] == "Original (enorme)"                       # sin tamaño conocido: como siempre
+    assert quant_info("BF16", 715 * 1024 * 1024) == ("Original (BF16)", 6)    # 715 MB no es enorme
+    assert quant_info("F16", int(5.2 * GB))[0] == "Original (enorme)"         # pesa más de 4 GB: sí lo es
+    assert quant_info("F32", 3 * GB)[0] == "Original sin comprimir"
+    assert quant_info("Q4_K_M", 100)[0] == "Equilibrio recomendado"           # las demás etiquetas no cambian
+
+
+# --- 8. Los borradores DSpark no son modelos de chat ------------------------------------------------
+def test_dspark_files_are_not_chat_models(env):
+    client, cfg, _home, _tmp = env
+    h = auth(cfg)
+    d = _split_dir(cfg)
+    (d / "dspark-tiny-Q8_0.gguf").write_bytes(b"GGUF" + b"\0" * 50)   # más pequeño que tiny-Q4_K_M.gguf
+    items = client.get("/api/models/local", headers=h).json()
+    ds = next(m for m in items if m["name"] == "dspark-tiny-Q8_0.gguf")
+    assert ds["dspark"] is True                                       # la interfaz lo aparta de los modelos de chat
+    assert not next(m for m in items if m["name"] == "tiny-Q4_K_M.gguf")["dspark"]
+    # sigue apareciendo como candidato de borrador para su familia
+    r = client.get("/api/models/local/draft", params={"name": "tiny-Q4_K_M.gguf"}, headers=h)
+    assert r.status_code == 200 and "dspark-tiny-Q8_0.gguf" in r.json()["candidates"]
+
+
+# --- 9. Valores automáticos más sensatos ------------------------------------------------------------
+def test_max_loaded_auto_means_one():
+    from g3g3ai.llama import max_loaded
+    assert max_loaded({"local_max_loaded": 0}) == 1        # «0 = auto» significa 1: un modelo cada vez
+    assert max_loaded({"local_max_loaded": ""}) == 1
+    assert max_loaded({}) == 1
+    assert max_loaded({"local_max_loaded": 1}) == 1
+    assert max_loaded({"local_max_loaded": 2}) == 2        # el usuario puede pedir los dos
+
+
+def test_gpu_layers_auto_depends_on_engine(env):
+    client, cfg, _home, _tmp = env
+    from g3g3ai import llama as L
+    h = auth(cfg)
+    # «Capas en GPU = auto»: 99 con motor de gráfica (Vulkan, CUDA o ROCm) y 0 con el de procesador
+    assert L.gpu_layers_auto("/motores/llama-vulkan-x64/llama-server.exe") == 99
+    assert L.gpu_layers_auto("/motores/llama-cuda-blas/llama-server") == 99
+    assert L.gpu_layers_auto("/motores/llama-cpu-x64/llama-server.exe") == 0
+    assert L.gpu_layers_auto(None) == 0
+    # extremo a extremo: el motor falso de las pruebas es de CPU → «auto» carga sin capas en GPU
+    cfg.set("llama_gpu_layers", "auto")
+    load_model(client, h)
+    st = client.get("/api/llama/status", headers=h).json()
+    assert st["state"] == "ready" and st["params"]["gpu_layers"] == 0

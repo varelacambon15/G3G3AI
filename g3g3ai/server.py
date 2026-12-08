@@ -1120,6 +1120,35 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         cfg.update_public(body)
         return cfg.public()
 
+    @app.post("/api/settings/preset")
+    async def settings_preset(body: dict):
+        """Preajustes de Permisos como valores normales (luego se pueden editar campo a campo).
+
+        - «libertad_amplia»: la IA ve y puede editar toda la carpeta del usuario, pero cada escritura y cada
+          comando piden confirmación (con «permitir en esta conversación»), y se añaden a las rutas protegidas
+          AppData, .ssh, los .env y la carpeta de datos de G3. Los archivos editados se copian antes (deshacer).
+        - «seguro»: restaura los valores por defecto de esas claves (las rutas protegidas añadidas se conservan:
+          quitarlas dejaría de proteger; se pueden quitar a mano en esta misma pestaña).
+        """
+        from .config import DEFAULTS, HOME
+        name = str(body.get("name") or "")
+        if name == "libertad_amplia":
+            protegidas = list(cfg["blocked_paths"] or [])
+            nuevos = ["~/AppData", "~/.ssh", ".env", ".env.*", str(DATA_DIR)]
+            if sys.platform != "win32":
+                nuevos.remove("~/AppData")   # AppData es de Windows; en Linux/macOS no existe
+            for b in nuevos:
+                if b not in protegidas:
+                    protegidas.append(b)
+            cfg.update_public({"file_roots": [str(HOME)], "write_roots": [str(HOME)],
+                               "ai_write": "ask", "ai_commands": "ask", "blocked_paths": protegidas})
+        elif name == "seguro":
+            cfg.update_public({"file_roots": list(DEFAULTS["file_roots"]), "write_roots": list(DEFAULTS["write_roots"]),
+                               "ai_write": DEFAULTS["ai_write"], "ai_commands": DEFAULTS["ai_commands"]})
+        else:
+            raise HTTPException(400, "Preajuste desconocido")
+        return cfg.public()
+
     # --- Perfiles de uso («personas») --------------------------------------------------
     def _profiles() -> list[dict]:
         return personas.clean_list(cfg["profiles"] or [])
@@ -2293,6 +2322,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         item = next((x for x in CN.CATALOG if x["id"] == body.get("id")), None)
         if not item:
             raise HTTPException(404, "Conector desconocido")
+        if item["kind"] == "npx" and not CN.node_available():
+            raise HTTPException(400, "Este conector necesita Node.js. Instálalo desde nodejs.org (versión LTS) y reinicia G3.")
         values = dict(body.get("values") or {})
         if item.get("uses_github_token") and not values.get("token"):
             values["token"] = GH.token(cfg)
@@ -3335,6 +3366,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             out_files: list[str] = []
             team_props: list[dict] = []
             card_props: list[dict] = []   # tarjetas con botones (propose_options y manage_models)
+            gallery_items: list[dict] = []   # fotos de show_images ([{title, url, source}])
             todos: list = []
             finish = None
             wire_msgs: list | None = None   # mensajes exactos que añadió el turno local (para reenviarlos idénticos después)
@@ -3568,6 +3600,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                 team_props.append(ev["team"])
                             elif ev["type"] == "option_cards":
                                 card_props.extend(ev["cards"])
+                            elif ev["type"] == "images":
+                                gallery_items.extend(ev.get("items") or [])
                             elif ev["type"] == "stats":
                                 stats.update({k: v for k, v in ev.items() if v is not None and k != "type"})
                                 if pid == LOCAL_PROVIDER:
@@ -3647,6 +3681,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                             "sources": srcs or None,
                             "files": [f for f in dict.fromkeys(out_files) if Path(f).is_file()] or None,
                             "team_proposals": team_props or None, "option_cards": card_props or None,
+                            "gallery": gallery_items or None,
                             "todos": todos or None, "mode": perm_mode,
                             "finish": finish, "log": gen_log or None, "elapsed": round(time.time() - t_start, 1),
                             "usage": ({"in": used_in + members_in, "out": used_out + members_out,
@@ -4473,6 +4508,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 out["system_prompt"] = v.strip()
         if "draft" in body and empty(body["draft"]):
             out.pop("draft", None)   # activar un borrador sólo se hace midiendo (POST /api/models/local/draft)
+        if "vision" in body:
+            # «Visión» por modelo: activada por defecto (sin clave). Desactivada, el modelo carga sin --mmproj.
+            if body["vision"] in (None, True, "on", "activada", ""):
+                out.pop("vision", None)
+            else:
+                out["vision"] = False
         return out
 
     def _save_model_settings(name: str, st: dict) -> None:
@@ -4569,9 +4610,16 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             raise HTTPException(409, "El motor llama.cpp instalado no admite modelo borrador. Actualízalo en Modelos → Motor.")
         previous = st.get("draft") or ""
 
+        fail: list[str] = []
+
         async def measure(use: str) -> float | None:
             await llama.load(m["path"], draft=use)
             if not await _local_ready(240):
+                # Antes de recargar sin borrador (que borra el registro): qué dijo el motor.
+                lines = [ln for ln in list(llama.logs)[-40:] if any(k in ln.lower() for k in
+                                                                ("error", "failed", "unknown", "invalid", "abort"))]
+                fail.append(str(llama.error or "") or " | ".join(lines[-4:]) or "el motor no arrancó")
+                log.warning("Borrador %s para %s: %s", use, m["name"], fail[-1][:800])
                 return None
             r = await llama.quick_bench(64)
             return float((r or {}).get("tokens_per_second") or 0) or None
@@ -4586,7 +4634,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         else:
             await llama.load(m["path"], draft=previous or "")   # se deja el modelo como estaba
             if base is None or with_draft is None:
-                message = "No se pudo medir con el borrador; no se activa."
+                message = "No se pudo medir con el borrador; no se activa." + (
+                    f" El motor dijo: {fail[-1][:300]}" if fail else "")
             else:
                 message = f"No mejora ({with_draft:.1f} vs {base:.1f} tok/s); no se activa."
         return {"ok": True, "enabled": enabled, "message": message, "base_tps": base, "draft_tps": with_draft}
@@ -4642,8 +4691,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             ctx = _parse_int(body.get("ctx"), "contexto", None, 512, 1_048_576)
             threads = _parse_int(body.get("threads"), "hilos", None, 1, 1024)
             gl = body.get("gpu_layers")
-            gpu_layers = 99 if isinstance(gl, str) and gl.strip().lower() == "auto" else \
-                _parse_int(gl, "capas en GPU", None, 0, 99)
+            gpu_layers = gl if isinstance(gl, str) and gl.strip().lower() == "auto" else \
+                _parse_int(gl, "capas en GPU", None, 0, 99)   # «auto» lo resuelve llama.load según el motor
             extra = body.get("extra_args")
             if extra is not None and not isinstance(extra, str):
                 raise ValueError("«Argumentos extra» debe ser texto.")

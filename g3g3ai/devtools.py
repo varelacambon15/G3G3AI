@@ -157,7 +157,8 @@ class DevEnvInstaller:
                 if code != 0:  # algunos paquetes no admiten ámbito de usuario
                     code = await self._cmd(["winget", "install", "--id", pkg, "-e", "--accept-package-agreements",
                                             "--accept-source-agreements", "--disable-interactivity"])
-                if code != 0:
+                # 2316632107 = 0x8A15002B: «ya instalado, no hay actualización» — para Node (y el resto) es un éxito
+                if code not in (0, 2316632107):
                     raise RuntimeError(f"winget terminó con código {code}")
                 self._log("Instalado. Puede que haga falta reiniciar G3 para que se detecte.")
             else:

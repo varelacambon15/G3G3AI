@@ -71,7 +71,12 @@ def _show(v) -> str:
 def describe(cfg) -> str:
     lines = ["Ajustes que puedes consultar y cambiar (los marcados con 🔒 afectan a la seguridad):"]
     for k, (desc, sec) in SETTINGS.items():
-        lines.append(f"- {k}{' 🔒' if sec else ''}: {_show(cfg[k])} — {desc}")
+        val = _show(cfg[k])
+        if k == "blocked_paths":
+            # Las rutas protegidas no se muestran: incluyen rutas internas de G3 (configuración y base de
+            # datos) y el modelo no debe citarlas como si fueran datos del usuario.
+            val = f"{len(cfg[k] or [])} rutas protegidas (no se muestran)"
+        lines.append(f"- {k}{' 🔒' if sec else ''}: {val} — {desc}")
     lines.append("Las claves API y contraseñas no se pueden ver ni cambiar desde aquí: el usuario las pone en Ajustes.")
     return "\n".join(lines)
 

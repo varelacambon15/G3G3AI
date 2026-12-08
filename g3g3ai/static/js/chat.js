@@ -595,21 +595,21 @@ function diffBlock(path, diff) {
 }
 const TOOL_ARG_KEYS = ["path", "script", "command", "pattern", "query", "url", "game", "prompt"];
 // Navegador: la tarjeta muestra la acción en lenguaje claro («Abrió gmail.com», «Pulsó “Siguiente”») y la captura si la hay.
-function browserRow(a, result, shot) {
+function browserRow(a, result, shot, rowKey) {
   const failed = result != null && /^(Error|Bloqueado|El usuario ha denegado|Denegado)/.test(result);
   const running = result == null;
   const lines = String(result || "").split("\n");
   const first = running ? `Navegador · ${a.action || ""}${a.url ? " " + a.url : a.ref ? " " + a.ref : ""}` : lines.shift();
-  return h("details", { class: "tool" + (failed ? " failed" : "") + (running ? " running" : "") },
+  return h("details", { class: "tool" + (failed ? " failed" : "") + (running ? " running" : ""), "data-trow": rowKey, "data-ttool": "browser" },
     h("summary", {}, ico("globe"), h("span", { class: "tool-verb" }, first),
       running ? h("span", { class: "spinner" }) : failed ? h("span", { class: "tool-err" }, "error") : null),
     shot ? h("img", { class: "tool-shot", src: fileUrl(shot), alt: "captura del navegador", loading: "lazy",
       style: "max-width:340px;border-radius:8px;margin:6px 0;display:block" }) : null,
     !running && lines.length ? h("pre", {}, lines.join("\n")) : null);
 }
-function toolRow(name, argsJson, result, shot) {
+function toolRow(name, argsJson, result, shot, rowKey) {
   let a = {}; try { a = JSON.parse(argsJson || "{}"); } catch { /* */ }
-  if (name === "browser") return browserRow(a, result, shot);
+  if (name === "browser") return browserRow(a, result, shot, rowKey);
   const key = TOOL_ARG_KEYS.find((k) => a[k]);
   let arg = key ? String(a[key]).replace(/\s+/g, " ") : "";
   if (key === "path" || key === "script") { const seg = arg.split(/[\\/]/).filter(Boolean); arg = seg.length > 2 ? "…/" + seg.slice(-2).join("/") : arg; }
@@ -625,7 +625,7 @@ function toolRow(name, argsJson, result, shot) {
   if (name === "mail_search" && !a.query) shown = [a.sender && "de " + a.sender, a.person, a.subject, a.since && "desde " + a.since].filter(Boolean).join(" · ");
   shown = shown.slice(0, 90);
   const running = result == null;
-  return h("details", { class: "tool" + (failed ? " failed" : "") + (running ? " running" : "") },
+  return h("details", { class: "tool" + (failed ? " failed" : "") + (running ? " running" : ""), "data-trow": rowKey },
     h("summary", {}, ico(ui[0]), h("span", { class: "tool-verb" }, running ? ui[2] : ui[1]),
       shown ? (name === "run_command" ? h("code", { class: "tool-arg" }, shown) : h("span", { class: "tool-arg" }, shown)) : null,
       running ? h("span", { class: "spinner" }) : failed ? h("span", { class: "tool-err" }, "error") : null),
@@ -651,7 +651,7 @@ function progressFor(tools, callId) {
   }
   return { prog, usage };
 }
-function delegationCard(name, argsJson, result, prog, usage) {
+function delegationCard(name, argsJson, result, prog, usage, rowKey) {
   let a = {}; try { a = JSON.parse(argsJson || "{}"); } catch { /* */ }
   const who = prog?.name || a.member || (name === "delegate_edit" ? "Ayudante con copia aislada" : name === "delegate" ? "Ayudante" : "Miembro del equipo");
   const failed = result != null && /^(Error|Bloqueado|Denegado)/.test(result);
@@ -666,7 +666,7 @@ function delegationCard(name, argsJson, result, prog, usage) {
   if (secs != null) bits.push(Math.round(secs) + " s");
   if (usage && (usage.in || usage.out)) bits.push(`↑${fmtNum(usage.in)} ↓${fmtNum(usage.out)}`);
   if (usage?.cost) bits.push(`~$${usage.cost.toFixed(usage.cost < 0.01 ? 4 : 3)}`);
-  return h("details", { class: `tool member ${state}` + (failed ? " failed" : "") },
+  return h("details", { class: `tool member ${state}` + (failed ? " failed" : ""), "data-trow": rowKey },
     h("summary", {}, h("span", { class: "member-mark" }, mark), h("span", { class: "tool-verb" }, who),
       h("span", { class: "tool-arg" }, bits.join(" · ")), state === "working" ? h("span", { class: "spinner" }) : null),
     result != null ? h("pre", { class: "member-report" }, result) : null);
@@ -759,6 +759,10 @@ function approvalCard(a) {
   }
   return card;
 }
+// Razonamiento «vacío»: sólo espacios, saltos de línea o cercas de código sin contenido («```) — no se muestra.
+function piensaVacio(txt) {
+  return !String(txt || "").replace(/```[a-z]*[ \t]*\r?\n?([\s\S]*?)```/gi, (m, dentro) => dentro.trim()).replace(/```[a-z]*\s*/gi, "").trim();
+}
 function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   const frag = document.createDocumentFragment();
   if (extra.todos?.length) frag.append(todoCard(extra.todos));
@@ -777,16 +781,17 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   }
   const pg = extra.progress;
   if (pg && streaming && pg.done < pg.total) {
-    const pct = Math.round(100 * pg.done / pg.total);
-    const left = pg.ms && pg.done ? Math.round((pg.ms / pg.done) * (pg.total - pg.done) / 1000) : null;
+    const { pct, text } = readProgressText(pg);
+    // Con herramientas que trajeron material nuevo se nombra lo que lee («Leyendo 4 páginas web (5 k tokens)»);
+    // sin ellas, el mensaje de siempre.
     frag.append(h("div", { class: "read-progress", title: "El modelo local lee la conversación y los documentos antes de responder. La próxima vez reutiliza lo ya leído." },
-      h("div", { class: "rp-text" }, `Leyendo el contexto… ${pct} % · ${fmtNum(pg.done)} de ${fmtNum(pg.total)} tokens` + (left != null && left > 2 ? ` · ~${left < 90 ? left + " s" : Math.round(left / 60) + " min"}` : "")),
+      h("div", { class: "rp-text" }, text),
       h("div", { class: "rp-bar" }, h("span", { style: `width:${pct}%` }))));
   }
   if (extra.route) frag.append(h("div", { class: "route" }, `Auto: ${extra.route.model}` + (extra.route.reason ? ` — ${extra.route.reason}` : "")));
   for (const f of extra.fallbacks || []) frag.append(h("div", { class: "route warn" }, "Falló " + f + ", probando el otro modelo…"));
   const { think, body, open } = splitThink(content || "");
-  const r = [reasoning, think].filter((x) => x && x.trim()).join("\n");   // sin razonamiento real no hay desplegable
+  const r = [reasoning, think].filter((x) => x && !piensaVacio(x)).join("\n");   // sin razonamiento real no hay desplegable
   if (r) {
     const d = h("details", { class: "thinking", open: (extra.thinkOpen ?? (streaming && (open || !body))) ? true : false },
       h("summary", { onclick: () => { if (extra.onThinkToggle) extra.onThinkToggle(!d.open); } }, ico("brain"), streaming && !body ? "Pensando…" : "Razonamiento"), h("pre", {}, r));
@@ -822,16 +827,16 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
       if (c) delete pendingCalls[callKey(c)];
       if (DELEGATE_TOOLS.has(t.name)) {
         const { prog, usage } = progressFor(tools, t.id);
-        addBlock(delegationCard(t.name, c?.args, t.result, prog, usage), c?.at);
-      } else addBlock(toolRow(t.name, c?.args, t.result, t.shot), c?.at);
+        addBlock(delegationCard(t.name, c?.args, t.result, prog, usage, "res:" + (t.id || t.name)), c?.at);
+      } else addBlock(toolRow(t.name, c?.args, t.result, t.shot, "res:" + (t.id || t.name)), c?.at);
     }
   }
   if (streaming) for (const c of Object.values(pendingCalls)) {  // en curso
     if ((tools || []).some((x) => x.type === "approval" && x.name === c.name && !x.state)) continue;
     if (DELEGATE_TOOLS.has(c.name)) {
       const { prog, usage } = progressFor(tools, c.id);
-      addBlock(delegationCard(c.name, c.args, null, prog, usage), c.at);
-    } else addBlock(toolRow(c.name, c.args, null), c.at);
+      addBlock(delegationCard(c.name, c.args, null, prog, usage, "run:" + (c.id || c.name)), c.at);
+    } else addBlock(toolRow(c.name, c.args, null, null, "run:" + (c.id || c.name)), c.at);
   }
   frag.append(interleave(body, blocks, extra.liveBubble, extra.sources || []));   // texto y tarjetas en el orden real
   const sb = typeof sourcesBlock === "function" ? sourcesBlock(shownSourcesFor(body, extra.sources || [])) : null;
@@ -842,6 +847,8 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   if (outs.length) frag.append(h("div", { class: "file-cards" }, outs.map(fileCard)));
   // Lo generado llega por el mismo canal: imágenes en miniatura; música y vídeo con su reproductor.
   const gen = extra.images || [];
+  const gal = extra.gallery || [];
+  if (gal.length) frag.append(galeriaFotos(gal));
   const mediaKind = (p) => /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/i.test(p) ? "audio" : /\.(mp4|webm|mov|mkv)$/i.test(p) ? "video" : "";
   const imgs = gen.filter((p) => !mediaKind(p));
   if (imgs.length) frag.append(h("div", { class: "gen-images" }, imgs.map((p) =>
@@ -865,6 +872,15 @@ function branchNav(pos) {
     h("span", {}, `${b.i + 1}/${b.n}`),
     h("button", { class: "act", disabled: b.i === b.n - 1, title: "Versión siguiente", onclick: () => go(1) }, "›"));
 }
+// Galería de fotos traídas con show_images (Wikipedia/Wikimedia): miniatura con pie y enlace a la fuente;
+// al pulsar una se abre en grande. Las imágenes cargan desde el servidor de Wikimedia, no desde G3.
+function galeriaFotos(items) {
+  return h("div", { class: "gal-fotos" }, (items || []).map((it) =>
+    h("figure", {},
+      h("a", { href: it.url, target: "_blank", rel: "noopener", title: "Abrir en grande" },
+        h("img", { src: it.url, alt: it.title || "", loading: "lazy", referrerpolicy: "no-referrer" })),
+      h("figcaption", {}, h("a", { href: it.source, target: "_blank", rel: "noopener" }, it.title)))));
+}
 function messageEl(m, pos = -1) {
   const el = h("div", { class: `msg ${m.role}`, "data-id": m.id });
   if (m.role === "user") {
@@ -887,7 +903,7 @@ function messageEl(m, pos = -1) {
       branchNav(pos),
       (S.checkpoints || []).some((c) => c.id >= m.id) ? h("button", { class: "act", title: "Volver aquí: los archivos que la IA tocó desde este mensaje vuelven a como estaban antes", onclick: () => rewindTo(m) }, ico("rewind")) : null));
   } else {
-    el.append(assistantInner(m.content, m.reasoning, m.meta?.tools, false, { images: m.meta?.images || [], files: m.meta?.files || [], todos: m.meta?.todos || [], teams: m.meta?.team_proposals || [], cards: m.meta?.option_cards || [], msgId: m.id, sources: m.meta?.sources || [] }));
+    el.append(assistantInner(m.content, m.reasoning, m.meta?.tools, false, { images: m.meta?.images || [], files: m.meta?.files || [], todos: m.meta?.todos || [], teams: m.meta?.team_proposals || [], cards: m.meta?.option_cards || [], msgId: m.id, sources: m.meta?.sources || [], gallery: m.meta?.gallery || [] }));
     const st = m.meta?.stats || {};
     el.append(h("div", { class: "meta" },
       h("button", { class: "act", title: "Copiar", onclick: () => { copyText(m.content); } }, ico("copy")),
@@ -1058,7 +1074,9 @@ async function regenerate(m) {
 // --- Envío con streaming -----------------------------------------------------------------
 function setSending(on) {
   const b = $("#send-btn");
-  b.innerHTML = ""; b.append(ico(on ? "stop" : "arrowUp")); b.classList.toggle("stop", on);
+  b.innerHTML = ""; b.classList.toggle("stop", on);
+  if (on) b.textContent = "Parar";            // «Parar» con texto: un icono sin rotular se confunde con una espera
+  else b.append(ico("arrowUp"));
   b.title = on ? "Detener" : "Enviar"; b.dataset.state = on ? "sending" : "idle";
   if (window.G3Native?.setBusy) { try { window.G3Native.setBusy(!!on); } catch { /* navegador */ } }
   if (on && typeof syncSendButton === "function") syncSendButton();
@@ -1368,12 +1386,13 @@ function nextFromQueue(conv) {
   S.queue = S.queue.filter((x) => x !== q); saveQueue(); renderQueue();
   setTimeout(() => dispatchMessage(q.text, q.att), 150);
 }
-// El botón: ■ para detener; ↑ si hay algo escrito (se pone en cola)
+// El botón: «Parar» para detener; ↑ si hay algo escrito (se pone en cola)
 function syncSendButton() {
   const b = $("#send-btn");
   if (!S.streaming) return;
   const typed = !!(input.value.trim() || S.attachments.length);
-  b.innerHTML = ""; b.append(ico(typed ? "arrowUp" : "stop")); b.classList.toggle("stop", !typed);
+  b.innerHTML = ""; b.classList.toggle("stop", !typed);
+  if (typed) b.append(ico("arrowUp")); else b.textContent = "Parar";
   b.title = typed ? "Poner en cola (se envía al terminar)" : "Detener";
 }
 input.addEventListener("input", syncSendButton);
@@ -1501,21 +1520,97 @@ function liveMd(v, body) {
 const TOOL_LABELS = { run_command: "un comando", read_file: "una lectura", read_table: "una lectura", write_file: "una escritura", edit_file: "una edición",
   grep_files: "una búsqueda", list_dir: "un listado", web_search: "una búsqueda web", fetch_url: "una página", github: "GitHub",
   build_exe: "la compilación", delegate: "un ayudante", team_delegate: "un miembro del equipo", create_document: "un documento",
+  open_file: "abrir un archivo",
   browser: "el navegador" };
 function liveKey(content, reasoning, tools, extra) {
-  const { think, body } = splitThink(content || "");
-  // Sin valores que cambian cada segundo (los contadores se actualizan en su nodo): así no se rehace el mensaje
-  // entero cada segundo y se conservan la selección, los botones y los desplegables abiertos.
-  return JSON.stringify([reasoning.length, think.length, !body,
-    (tools || []).map((t) => [t.type, t.id, t.name, t.state, (t.result || "").length, t.text, t.secs]),
-    extra.todos, extra.compacted, (extra.liveOut || "").length, extra.status, extra.progress, extra.route, extra.fallbacks.length,
-    extra.files.length, extra.images.length, extra.teams.length, extra.cards.length, extra.reading]);
+  const { body } = splitThink(content || "");
+  // Sin valores que cambian a cada token o aviso (el razonamiento, la salida en vivo y la barra de lectura se
+  // actualizan en su nodo): así no se rehace el mensaje entero mientras la IA trabaja y se conserva la selección.
+  return JSON.stringify([!body,
+    (tools || []).filter((t) => t.type !== "member_progress" && t.type !== "member_usage")
+      .map((t) => [t.type, t.id, t.name, t.state, (t.result || "").length]),
+    extra.todos, extra.compacted, extra.status, extra.route, extra.fallbacks.length,
+    extra.files.length, extra.images.length, extra.teams.length, extra.cards.length, (extra.gallery || []).length,
+    extra.reading]);
 }
 // Dónde empieza el texto que aún crece: tras la última tarjeta (cada tarjeta lleva la posición `at`).
 function tailStart(tools) {
   let at = 0;
   for (const t of tools || []) if (t.type === "tool_call" && typeof t.at === "number") at = Math.max(at, t.at);
   return at;
+}
+// Texto de la barra de lectura, aparte para poder actualizarla en su nodo mientras se genera.
+function readProgressText(pg) {
+  const pct = Math.round(100 * pg.done / pg.total);
+  const left = pg.ms && pg.done ? Math.round((pg.ms / pg.done) * (pg.total - pg.done) / 1000) : null;
+  const leyendo = pg.what ? `Leyendo ${pg.what}` : "Leyendo el contexto…";
+  return { pct, text: `${leyendo} ${pct} % · ${fmtNum(pg.done)} de ${fmtNum(pg.total)} tokens` + (left != null && left > 2 ? ` · ~${left < 90 ? left + " s" : Math.round(left / 60) + " min"}` : "") };
+}
+// Novedades que cambian a cada instante (razonamiento token a token, salida de un comando, barra de lectura):
+// se actualizan en su nodo, sin recrear el mensaje. Así las filas de pasos ya pintadas no parpadean ni
+// pierden la selección mientras la IA sigue trabajando. Devuelve false si falta algún nodo (se rehace una vez).
+function liveSync(root, content, reasoning, extra) {
+  let ok = true;
+  const { think } = splitThink(content || "");
+  const r = [reasoning, think].filter((x) => x && !piensaVacio(x)).join("\n");
+  const pre = root.querySelector("details.thinking > pre");
+  if (r && pre) pre.textContent = r;
+  else if (r) ok = false;                        // el desplegable aún no existe: hay que crearlo
+  const out = root.querySelector("pre.live-out");
+  if (extra.liveOut) { if (out) out.textContent = extra.liveOut.slice(-4000); else ok = false; }
+  const pg = extra.progress, activo = pg && pg.done < pg.total;
+  const bar = root.querySelector(".read-progress");
+  if (activo) {
+    if (!bar) ok = false;
+    else {
+      const { pct, text } = readProgressText(pg);
+      const txt = bar.querySelector(".rp-text");
+      if (txt) txt.textContent = text;
+      const fill = bar.querySelector(".rp-bar > span");
+      if (fill) fill.style.width = pct + "%";
+    }
+  } else if (bar) bar.remove();
+  return ok;
+}
+// Llegó el resultado de una herramienta: se actualiza su fila en el sitio (estado, spinner e informe) en vez de
+// rehacer el mensaje. Devuelve false si alguna fila no se pudo actualizar (se rehace entonces, una vez).
+function applyResults(root, extra) {
+  const cola = extra.results || [];
+  if (!cola.length) return true;
+  extra.results = [];
+  let ok = true;
+  for (const ev of cola) {
+    const node = root.querySelector(`[data-trow="run:${CSS.escape(String(ev.id || ev.name))}"]`);
+    if (!node || node.dataset.ttool === "browser") { ok = false; continue; }   // su fila cambia de forma: se rehace
+    if (DELEGATE_TOOLS.has(ev.name)) updateMemberRow(node, ev);
+    else updateToolRow(node, ev.result);
+  }
+  root.querySelector("pre.live-out")?.remove();  // la salida en vivo de un comando termina con su resultado
+  return ok;
+}
+function updateToolRow(node, result) {
+  const failed = result != null && /^(Error|Bloqueado|El usuario ha denegado|Has repetido|Denegado)/.test(result);
+  node.classList.remove("running");
+  node.querySelector(".spinner")?.remove();
+  if (failed) {
+    node.classList.add("failed");
+    const sum = node.querySelector("summary");
+    if (sum && !sum.querySelector(".tool-err")) sum.append(h("span", { class: "tool-err" }, "error"));
+  }
+  if (result != null && !node.dataset.resultado) { node.dataset.resultado = "1"; node.append(h("pre", {}, result)); }
+}
+function updateMemberRow(node, ev) {
+  const result = String(ev.result ?? "");
+  const failed = /^(Error|Bloqueado|Denegado)/.test(result);
+  const timeout = /sin respuesta en \d+ min|no pudo trabajar/.test(result);
+  const state = timeout ? "timeout" : failed ? "failed" : "done";
+  node.className = `tool member ${state}` + (failed ? " failed" : "");
+  const mark = node.querySelector(".member-mark");
+  if (mark) mark.replaceChildren(state === "timeout" ? ico("clock") : state === "failed" ? ico("x") : ico("check"));
+  const bits = node.querySelector(".tool-arg");
+  if (bits) bits.textContent = timeout ? "sin respuesta" : failed ? "falló" : "terminado";
+  node.querySelector(".spinner")?.remove();
+  if (ev.result != null && !node.dataset.resultado) { node.dataset.resultado = "1"; node.append(h("pre", { class: "member-report" }, ev.result)); }
 }
 // Actualiza sólo los contadores de espera (y su visibilidad) sin rehacer el mensaje.
 function updateWaitText(root, content, reasoning, tools, extra) {
@@ -1709,7 +1804,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
   const ctrl = new AbortController(); S.streaming = ctrl;
   setSending(true);
   let content = "", reasoning = "", tools = [], errorMsg = null, raf = 0;
-  const extra = { route: null, fallbacks: [], images: [], files: [], todos: [], teams: [], cards: [], t0: Date.now(), reading: attachments.length };
+  const extra = { route: null, fallbacks: [], images: [], files: [], todos: [], teams: [], cards: [], gallery: [], t0: Date.now(), reading: attachments.length, results: [], structural: false };
   // Mientras no llegue nada, «Pensando… N s» (y la fase: leyendo adjuntos, conectando…) para que nunca parezca colgado
   const waitTick = setInterval(() => { if ((!content && !reasoning && !tools.length && !extra.progress) || (tools.length && extra.last && Date.now() - extra.last > 1500)) paint(); }, 1000);
   const view = liveView();
@@ -1717,11 +1812,18 @@ async function send(text, attachments, isContinue = false, attach = null) {
     raf = 0;
     const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     const key = liveKey(content, reasoning, tools, extra);
-    if (key !== view.key) {
+    // Sólo se rehace el mensaje con novedades estructurales (una fila nueva, un desplegable…). El resultado de
+    // una herramienta y lo que cambia a cada instante se aplican en su sitio: las filas ya pintadas no se tocan.
+    let estructural = key !== view.key;
+    const filasOk = applyResults(el, extra);
+    if (estructural && filasOk && !extra.structural) estructural = false;
+    if (estructural || !liveSync(el, content, reasoning, extra)) {
       view.key = key;
       el.replaceChildren(assistantInner(content, reasoning, tools, true,
         { ...extra, liveBubble: view.bubble, thinkOpen: view.thinkOpen, onThinkToggle: (o) => { view.thinkOpen = o; } }));
-    }
+      liveSync(el, content, reasoning, extra);
+    } else view.key = key;
+    extra.structural = false;
     const body = splitThink(content || "").body, ts = tailStart(tools);
     if (ts !== view.tailStart) {           // llegó una tarjeta: el texto anterior queda fijo y la burbuja sigue después
       view.tailStart = ts; view.body = null; view.prefix = "";
@@ -1737,6 +1839,10 @@ async function send(text, attachments, isContinue = false, attach = null) {
     reconnecting: (on) => { if (!streamState.gotDone) { extra.status = on ? "Reconectando…" : null; if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), 0); } },
     event: (ev) => {
       extra.last = Date.now();
+      // Novedades que cambian la estructura del mensaje (una fila nueva, un desplegable, una tarjeta…):
+      // éstas sí rehacen el mensaje. Lo que sólo actualiza contenido se aplica en su sitio (ver paint).
+      extra.structural = extra.structural
+        || !["reasoning", "progress", "tool_output", "tool_result", "member_progress", "member_usage"].includes(ev.type);
       if (ev.type === "start") {
         live.conv = ev.conversation_id; ctrl.cid = live.conv; extra.reading = 0;
         for (const q of S.queue) if (!q.conv && q.live === live) q.conv = live.conv;
@@ -1751,7 +1857,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "tool_output") { extra.liveOut = (extra.liveOut || "") + ev.text; if (S.code) { const t = $("#ctab-term"); if (t) renderCodePanel({ tools, todos: extra.todos, liveOut: extra.liveOut }); } }
       else if (ev.type === "tool_call" || ev.type === "tool_result") {
         tools.push(ev); extra.progress = null;
-        if (ev.type === "tool_result") { extra.liveOut = ""; if (ev.name === "app_settings" || ev.name === "request_folder_access") S.settings = null; }
+        if (ev.type === "tool_result") { extra.results.push(ev); extra.liveOut = ""; if (ev.name === "app_settings" || ev.name === "request_folder_access") S.settings = null; }
       }
       else if (ev.type === "member_progress" || ev.type === "member_usage") { tools.push(ev); extra.progress = null; }
       else if (ev.type === "approval") { tools.push(ev); notifyApproval(ev, live.conv || ctrl.cid || S.convId); }
@@ -1762,11 +1868,12 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "route") extra.route = ev;
       else if (ev.type === "status") extra.status = ev.text;
       else if (ev.type === "image") extra.images.push(ev.path);
+      else if (ev.type === "images") extra.gallery = (extra.gallery || []).concat(ev.items || []);   // show_images
       else if (ev.type === "todos") extra.todos = ev.items;
       else if (ev.type === "retract") { if (content.endsWith(ev.text)) content = content.slice(0, content.length - ev.text.length); }
       else if (ev.type === "file") extra.files.push(ev.path);
       else if (ev.type === "team_proposal") extra.teams.push(ev.team);
-      else if (ev.type === "option_cards") extra.cards.push(...ev.cards);
+      else if (ev.type === "option_cards") extra.cards.push(...[].concat(ev.cards || []));
       else if (ev.type === "model_change") applyModelChoice(ev.value);
       else if (ev.type === "compacted") extra.compacted = ev.messages;
       else if (ev.type === "route_fallback") extra.fallbacks.push(ev.message);

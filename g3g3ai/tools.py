@@ -77,6 +77,33 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FILE_TOOLS = {"list_dir", "read_file", "read_table", "search_files", "grep_files"}
 WRITE_TOOLS = {"write_file", "edit_file", "create_document", "mail_save_attachments"}
+# open_file: programas, instaladores y scripts: se abren con el permiso de comandos y siempre con confirmación
+OPEN_FILE_BLOCKED = {".exe", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk",
+                     ".url", ".msi", ".msp", ".com", ".scr", ".pif", ".cpl", ".msc", ".reg", ".jar", ".appref-ms", ".appx",
+                     ".msix", ".application", ".settingcontent-ms", ".library-ms", ".sys", ".dll"}
+
+
+def _zip_members(zname: str, data: bytes, max_total: int = 500_000_000) -> list[tuple[str, bytes]]:
+    """Archivos de un .zip como (ruta relativa segura, bytes). Ignora rutas que salgan de la carpeta y para en
+    `max_total` bytes descomprimidos (protección contra bombas zip). Un zip dañado devuelve el propio zip."""
+    import io
+    import zipfile
+    out, total = [], 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                parts = [p for p in info.filename.replace("\\", "/").split("/") if p not in ("", ".", "..")]
+                if not parts or ":" in parts[0]:
+                    continue
+                total += info.file_size
+                if total > max_total:
+                    break
+                out.append(("/".join(parts), z.read(info)))
+    except (zipfile.BadZipFile, OSError, RuntimeError):
+        return [(zname, data)]
+    return out
 PARALLEL_TOOLS = {"team_delegate", "delegate", "delegate_edit", "list_dir", "read_file", "read_table", "search_files", "grep_files", "web_search", "fetch_url"}
 COMMAND_TOOLS = {"run_command", "run_app", "build_exe"}
 WEB_TOOLS = {"web_search", "fetch_url"}
@@ -325,7 +352,18 @@ ALL_SPECS = {
     "mail_save_attachments": ("Guarda en una carpeta los adjuntos de uno o varios correos (los números de mail_search). La carpeta "
                               "se crea si no existe y debe estar entre las que puedes modificar; los nombres repetidos se numeran.",
                               _schema({"ids": {"type": "array", "items": {"type": "integer"}, "description": "Números de los correos"},
-                                       "folder": {"type": "string", "description": "Carpeta de destino"}}, ["ids", "folder"])),
+                                       "folder": {"type": "string", "description": "Carpeta de destino"},
+                                       "unzip": {"type": "boolean", "description": "Descomprime los .zip en la carpeta (con sus "
+                                                 "subcarpetas) en vez de guardar el .zip"},
+                                       "skip_if_in": {"type": "string", "description": "Carpeta raíz del archivo: no guarda lo que ya "
+                                                      "exista en ella o sus subcarpetas (mismo nombre y tamaño)"},
+                                       "routes": {"type": "array", "description": "Reparto por nombre de archivo (también lo que "
+                                                  "viene dentro de un zip): el primero cuyo «contains» aparezca en el nombre decide "
+                                                  "la carpeta; lo que no encaje va a «folder»",
+                                                  "items": {"type": "object", "properties": {
+                                                      "contains": {"type": "string"}, "folder": {"type": "string"}},
+                                                      "required": ["contains", "folder"]}}},
+                                      ["ids", "folder"])),
     "request_folder_access": ("Pide al usuario acceso a una carpeta que no está entre las permitidas (por ejemplo Documentos o "
                               "Descargas). Si acepta, queda guardado en Ajustes y ya puedes usarla. Úsalo en vez de decir que no "
                               "puedes o de rodearlo con comandos.",
@@ -397,6 +435,11 @@ ALL_SPECS = {
                                      "items": _schema({"old_text": {"type": "string"}, "new_text": {"type": "string"},
                                                        "replace_all": {"type": "boolean"}}, ["old_text", "new_text"])}},
                           ["path"])),
+    "open_file": ("Abre un archivo con su programa predeterminado (un .xlsx con Excel, un PDF con su lector, una foto "
+                  "con el visor…) o ejecuta un programa o instalador si te lo piden (con confirmación). Sólo archivos de las carpetas visibles. "
+                  "Si te piden «ábreme Excel» sin un archivo concreto, crea primero un .xlsx vacío con create_document "
+                  "y ábrelo con esta herramienta.",
+                  _schema({"path": {"type": "string", "description": "Ruta del archivo que se abre"}}, ["path"])),
     "run_command": ("Ejecuta un comando de terminal y devuelve su salida. "
                     "Úsalo para compilar, probar, instalar o inspeccionar el sistema.",
                     _schema({"command": {"type": "string"},
@@ -457,6 +500,11 @@ ALL_SPECS = {
                             "max_results": {"type": "integer", "description": "Por defecto 6"}}, ["query"])),
     "fetch_url": ("Abre una página web pública y devuelve su texto.",
                   _schema({"url": {"type": "string"}}, ["url"])),
+    "show_images": ("Muestra fotos en el chat: para cada búsqueda consigue una imagen (Wikipedia o Wikimedia) y el "
+                    "usuario la ve como galería. Úsalo cuando pidan ver fotos de algo (p. ej. «enséñame una foto de "
+                    "cada pueblo»). Máximo 8 búsquedas.",
+                    _schema({"queries": {"type": "array", "items": {"type": "string"},
+                                         "description": "Temas a buscar, uno por imagen (máximo 8)"}}, ["queries"])),
     "browser": ("Controla un navegador real con el perfil del usuario (sesiones guardadas) para webs que necesitan "
                 "sesión iniciada, formularios o contenido dinámico. Ciclo: open(url) → snapshot() (te da el texto y "
                 "los elementos con referencias eN) → click/type/select/press sobre una referencia → snapshot() o "
@@ -600,6 +648,40 @@ def reading_summary(messages: list[dict]) -> str:
             f"y ha generado {gen_tok} tokens (sin contar el turno en curso).")
 
 
+async def _imagen_de(c: "httpx.AsyncClient", query: str) -> dict | None:
+    """Una foto para el chat, sin clave ni registro: summary de Wikipedia en español, luego en inglés y, si
+    ninguna tiene foto, la búsqueda de archivos de Wikimedia Commons (miniatura de 640 px).
+    Devuelve {title, url, source} o None."""
+    from urllib.parse import quote
+    titulo = quote(query.strip())
+    for host in ("es.wikipedia.org", "en.wikipedia.org"):
+        try:
+            r = await c.get(f"https://{host}/api/rest_v1/page/summary/{titulo}")
+            if r.status_code == 200:
+                d = r.json()
+                img = (d.get("thumbnail") or {}).get("source") or (d.get("originalimage") or {}).get("source")
+                if img:
+                    return {"title": d.get("title") or query, "url": img,
+                            "source": (d.get("content_urls") or {}).get("desktop", {}).get("page")
+                            or f"https://{host}/wiki/{titulo}"}
+        except Exception:  # noqa: BLE001  sin red o página sin foto: se prueba el siguiente origen
+            pass
+    try:
+        r = await c.get("https://commons.wikimedia.org/w/api.php", params={
+            "action": "query", "generator": "search", "gsrsearch": query, "gsrnamespace": 6, "gsrlimit": 1,
+            "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 640, "format": "json"})
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
+            ii = (p.get("imageinfo") or [{}])[0]
+            img = ii.get("thumburl") or ii.get("url")
+            if img:
+                return {"title": p.get("title") or query, "url": img,
+                        "source": ii.get("descriptionurl") or "https://commons.wikimedia.org"}
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 class ToolContext:
     def __init__(self, files: Files, cfg, local_chat: Callable[[str], Awaitable[str]] | None = None, *,
                  agent: bool = True, web: bool | None = None, session_allow: set | None = None,
@@ -624,6 +706,7 @@ class ToolContext:
         self.generated: list[str] = []
         self.files_out: list[str] = []  # archivos creados para ofrecer al usuario
         self.shot: str | None = None    # captura del navegador para la tarjeta de la herramienta
+        self.gallery: list[dict] = []   # fotos para el chat (show_images): [{title, url, source}]
         self.tool_image = None          # (media, base64) que una herramienta deja para el modelo (si ve imágenes)
         self.vision = False             # ¿el modelo de este chat ve imágenes? (lo fija el servidor)
         # Herramientas que el usuario permitió «siempre» en esta conversación
@@ -673,6 +756,8 @@ class ToolContext:
         self.conv_stats = None      # callable() -> lista de mensajes de la conversación actual (cifras de lectura)
         self.activity = None        # callable(days) -> dict con la actividad reciente (Resumen de mi día)
         self.sources: list[dict] = []  # fuentes vistas en este turno (citas [1], [2]…)
+        self.read_pages = 0        # páginas web traídas este turno con fetch_url (para «Leyendo N páginas web»)
+        self.read_chars = 0        # caracteres de esas páginas (estimación de tokens nuevos que el modelo lee)
         self.cloud = False           # el modelo elegido es de una API en la nube
         self.mcp = None              # MCPManager (herramientas externas), lo fija el servidor
         self.unattended = False      # tarea en segundo plano: nadie puede aprobar nada, todo lo que pida permiso se deniega
@@ -716,7 +801,14 @@ class ToolContext:
             return "auto" if (self.cfg["ai_write"] or "off") != "off" else "off"   # sólo crea archivos nuevos en su carpeta
         if name in WRITE_TOOLS:
             m = self.cfg["ai_write"] or "off"
+            if m != "off" and m != "ask" and args and self._user_given_path(name, args):
+                return "ask"   # archivo concreto que el usuario dio en su mensaje y no está en las modificables
             return "auto" if ((self.perm_mode == "edits" or self.cfg["commands_trusted"]) and m != "off") else m
+        if name == "open_file":
+            # Pregunta la primera vez en cada conversación; cuando el usuario lo permite, sigue solo.
+            if name in self.session_allow or self.state.get("open_file_ok"):
+                return "auto"
+            return "ask"
         if name in COMMAND_TOOLS:
             return self.cfg["ai_commands"] or "off"
         if name in ("mail_search", "mail_read"):
@@ -921,6 +1013,10 @@ class ToolContext:
                 out += ["write_file", "create_document"]
                 if self.mode("edit_file") != "off":
                     out.append("edit_file")
+            if not plan and self.files.roots:
+                out.append("open_file")   # fija: no depende del mensaje (caché de prefijo en modelos locales)
+            if self.web and not plan:
+                out.append("show_images")   # fotos en el chat (Wikipedia/Wikimedia); sólo con Agente
             if not plan and self.mode("run_command") != "off" and (not self.auto_all or self.sandboxed):
                 out.append("run_command")
                 from .devtools import devenv_python
@@ -1263,7 +1359,16 @@ class ToolContext:
                 self._doc_path(args.get("path"))
                 return None, [], []
             if name in WRITE_TOOLS:
-                p = self.files.resolve(args.get("path"), "ai_write")
+                try:
+                    p = self.files.resolve(args.get("path"), "ai_write")
+                    ruta_dada = False
+                except FileAccessError:
+                    # Excepción: el archivo cuya ruta dio el usuario en su mensaje se edita con confirmación
+                    # aunque su carpeta no sea modificable (sólo ese archivo; ver _user_given_path).
+                    p = self._user_given_path(name, args)
+                    if p is None:
+                        raise
+                    ruta_dada = True
                 if name in ("edit_file", "write_file"):
                     if name == "edit_file" and not p.is_file():
                         return f"Error: «{p}» no existe. Para crear un archivo nuevo usa write_file.", [], []
@@ -1278,8 +1383,26 @@ class ToolContext:
                     _, err = apply_edits(text, edits, bool(args.get("replace_all")))
                     if err:  # se rechaza ya, sin molestar al usuario con un cambio que no se puede aplicar
                         return "Error: " + err, [], []
+                fuertes = []
+                if ruta_dada:
+                    fuertes.append(f"Vas a permitir editar {p} (está fuera de tus carpetas de trabajo)")
                 if self.files.is_game_path(p) and not any(is_under(p, r) for r in self.files.write_roots):
-                    return None, ["modifica archivos de un juego (se guarda una copia de seguridad del original)"], []
+                    fuertes.append("modifica archivos de un juego (se guarda una copia de seguridad del original)")
+                if fuertes:
+                    return None, fuertes, []
+            if name == "open_file":
+                p = self.files.resolve(args.get("path"))   # sólo carpetas visibles (no hace falta escribir)
+                if not p.is_file():
+                    return f"Error: «{p}» no existe o no es un archivo.", [], []
+                if p.suffix.lower() in OPEN_FILE_BLOCKED:
+                    # Programas, instaladores y scripts: mismo permiso que ejecutar comandos.
+                    if self.mode("run_command") == "off":
+                        return ("Error: para abrir programas, instaladores o scripts hay que permitir los comandos "
+                                "(Ajustes → Permisos → «Agente: ejecutar comandos»)."), [], []
+                    if self._full_control_now():
+                        return None, [], []
+                    return None, [f"ejecuta un programa o script: {p}"], []   # siempre con confirmación
+                return None, [], []
             if name == "generate_video":
                 if self.perm_mode == "plan":
                     return "Error: en modo Plan no se generan vídeos; propónlo.", [], []
@@ -1419,6 +1542,37 @@ class ToolContext:
         except OSError:
             pass
 
+    def _user_given_path(self, name: str, args: dict) -> Path | None:
+        """Archivo concreto cuya ruta aparece LITERALMENTE en el texto reciente del usuario (p. ej. «actualízame
+        C:\\Users\\…\\Downloads\\x.xlsx»), está en sus carpetas visibles y no está protegido: se permite escribir
+        SÓLO en ese archivo (nunca en su carpeta), con confirmación, aunque no esté en las carpetas modificables."""
+        if name not in ("write_file", "edit_file"):
+            return None
+        raw = str(args.get("path") or "").strip()
+        if not raw or not (self.focus or "").strip():
+            return None
+        try:
+            p = self.files.resolve(raw)   # dentro de file_roots y fuera de las rutas protegidas
+        except FileAccessError:
+            return None
+        if self.files.is_hard_blocked(p) or self.files.is_blocked(p):
+            return None
+        norm = lambda s: str(s).replace("\\", "/").replace('"', "").replace("'", "").lower()
+        if norm(p) not in norm(self.focus):
+            return None
+        return p
+
+    def _write_path(self, name: str, a: dict) -> Path:
+        """Ruta de write_file/edit_file: la de siempre (carpetas modificables) o, si no, la excepción del
+        archivo concreto cuya ruta dio el usuario en su mensaje (ver _user_given_path)."""
+        try:
+            return self.files.resolve(a.get("path"), "ai_write")
+        except FileAccessError:
+            p = self._user_given_path(name, a)
+            if p is None:
+                raise
+            return p
+
     def _check_read(self, p: Path) -> str | None:
         """Exige haber leído el archivo (y que no haya cambiado desde entonces) antes de modificarlo."""
         if not p.exists():
@@ -1457,7 +1611,7 @@ class ToolContext:
                 return (patch or {}).get("diff") or None
             if name not in ("edit_file", "write_file"):
                 return None
-            p = self.files.resolve(args.get("path"), "ai_write")
+            p = self._write_path(name, args)
             if not p.is_file():
                 return None
             old, _, _ = read_text_exact(p)
@@ -1563,11 +1717,16 @@ class ToolContext:
                 res = web.rank_results(q, await web.search(self.cfg, q, min(int(args.get("max_results") or 6), 10)))
                 if not res:
                     return f"Sin resultados para «{q}»."
-                lines = [f"Resultados para «{q}»:"]
+                lines = []
+                if web.wants_latest(q):
+                    lines.append(web.latest_note())   # «Hoy es 2026-12-08. Pide lo más reciente: descarta resultados antiguos.»
+                lines.append(f"Resultados para «{q}»:")
                 for r in res:
+                    d = web.result_date(r)
                     n = self.add_source({"kind": "url", "title": r.get("title") or r.get("url"),
                                          "url": r.get("url"), "snippet": r.get("snippet") or ""})
-                    lines.append(f"[{n}] {r.get('title') or r.get('url')}\n   {r.get('url')}\n   {r.get('snippet') or ''}")
+                    lines.append(f"[{n}] " + (f"[fecha: {d}] " if d else "")
+                                 + f"{r.get('title') or r.get('url')}\n   {r.get('url')}\n   {r.get('snippet') or ''}")
                 lines.append("\nCita con [n] según el número de cada fuente y termina con la lista «Fuentes».")
                 return "\n".join(lines)
             if name == "fetch_url":
@@ -1579,6 +1738,27 @@ class ToolContext:
                                      "snippet": " ".join(body.split())[:300]})
                 return (f"Fuente [{n}]: {title or url}\n{out}\n\n"
                         f"Cita esta página como [{n}] si usas su contenido.")
+            if name == "show_images":
+                queries = [str(q).strip() for q in (args.get("queries") or []) if str(q).strip()][:8]
+                if not queries:
+                    return "Error: faltan las búsquedas (queries: lista de temas, máximo 8)."
+                found, items = [], []
+                headers = {"User-Agent": web.UA, "Accept": "application/json"}
+                async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers=headers) as c:
+                    for q in queries:
+                        try:
+                            hit = await _imagen_de(c, q)
+                        except Exception:  # noqa: BLE001  una búsqueda sin resultado no rompe la lista
+                            hit = None
+                        if hit:
+                            items.append(hit)
+                            found.append(f"- {q}: {hit['title']} — {hit['url']} (fuente: {hit['source']})")
+                        else:
+                            found.append(f"- {q}: sin imagen")
+                if items:
+                    self.gallery = items   # el chat las muestra como galería (evento «images»)
+                    return "Imágenes listas para mostrar (el usuario ya las ve en el chat):\n" + "\n".join(found)
+                return "No encontré fotos para esas búsquedas. Puedes probar con otros términos."
             if name == "browser":
                 text, shot = await browser.run(self.cfg, args)
                 if shot:
@@ -1733,8 +1913,22 @@ class ToolContext:
             else:
                 out += [f"{m['path']}:{m['line']}: {m['text'].strip()[:240]}" for m in r["results"]]
             return "\n".join(out)
+        if name == "open_file":
+            p = self.files.resolve(a["path"])   # sólo carpetas visibles
+            if not p.is_file():
+                return f"Error: «{p}» no existe o no es un archivo."
+            runnable = p.suffix.lower() in OPEN_FILE_BLOCKED
+            if runnable and self.mode("run_command") == "off":
+                return "Error: los comandos están desactivados; no se abren programas ni scripts."
+            if not runnable:
+                self.state["open_file_ok"] = True   # ya preguntado: el resto de la conversación abre sin preguntar
+            try:
+                self._open_default(p)
+            except OSError as e:
+                return f"Error al abrir «{p.name}»: {e}"
+            return f"Abierto {p.name} con su programa predeterminado."
         if name == "write_file":
-            p = f.resolve(a["path"], "ai_write")
+            p = self._write_path(name, a)
             if p.is_dir():
                 return f"Error: «{p}» es una carpeta."
             if self.task_create_only and p.exists():
@@ -1822,7 +2016,7 @@ class ToolContext:
             self.files_out.append(str(p))
             return f"Documento creado: {p} ({p.stat().st_size} bytes). El usuario ya puede descargarlo."
         if name == "edit_file":
-            p = f.resolve(a["path"], "ai_write")
+            p = self._write_path(name, a)
             if not p.is_file():
                 return f"Error: «{p}» no existe. Para crear un archivo nuevo usa write_file."
             err = self._check_read(p)
@@ -1916,6 +2110,21 @@ class ToolContext:
         dest = self.files.resolve(a.get("folder"), "ai_write")
         dest.mkdir(parents=True, exist_ok=True)
         saved, empty, missing, skipped = [], [], [], []
+        unzip = bool(a.get("unzip"))
+        routes = []
+        for r in a.get("routes") or []:
+            if isinstance(r, dict) and str(r.get("contains") or "").strip() and r.get("folder"):
+                rd = self.files.resolve(r["folder"], "ai_write")
+                routes.append((str(r["contains"]).strip().lower(), rd))
+        archived: set[tuple[str, int]] = set()
+        if a.get("skip_if_in"):
+            root = self.files.resolve(a.get("skip_if_in"), "read")
+            for f in root.rglob("*"):
+                try:
+                    if f.is_file():
+                        archived.add((f.name.lower(), f.stat().st_size))
+                except OSError:
+                    pass
         for mid in a.get("ids") or []:
             try:
                 got = self.mail.raw(int(mid))
@@ -1929,19 +2138,32 @@ class ToolContext:
             if not atts:
                 empty.append(str(mid))
                 continue
+            items: list[tuple[str, bytes]] = []
             for name, data in atts:
-                target = dest / name
+                if unzip and name.lower().endswith(".zip"):
+                    items += _zip_members(name, data)
+                else:
+                    items.append((name, data))
+            for name, data in items:
+                if (Path(name).name.lower(), len(data)) in archived:
+                    skipped.append(f"{name} (ya archivado, correo #{mid})")
+                    continue
+                base = next((rd for key, rd in routes if key in Path(name).name.lower()), dest)
+                if base is not dest:
+                    name = Path(name).name          # con reparto, cada archivo va suelto a su carpeta
+                target = base / name
+                target.parent.mkdir(parents=True, exist_ok=True)
                 if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
                     skipped.append(f"{target.name} (ya estaba, correo #{mid})")   # mismo archivo: no se duplica
                     continue
                 n = 2
                 while target.exists():     # mismo nombre pero otro contenido: se guarda con sufijo, sin pisar
-                    target = dest / f"{Path(name).stem} ({n}){Path(name).suffix}"
+                    target = target.with_name(f"{Path(name).stem} ({n}){Path(name).suffix}")
                     n += 1
                 self._before_write(target)
                 target.write_bytes(data)
                 self.files_out.append(str(target))          # aparece en el chat como tarjeta (abrir / descargar)
-                saved.append(f"{target.name} ({len(data) // 1024} KB, correo #{mid})")
+                saved.append(f"{target.name} → {target.parent} ({len(data) // 1024} KB, correo #{mid})")
         out = [f"Guardados {len(saved)} adjunto(s) en {dest}:"] + ["  " + s for s in saved]
         if skipped:
             out.append("Ya estaban (no se guardan otra vez): " + "; ".join(skipped))
@@ -2850,6 +3072,16 @@ class ToolContext:
                     f"{', '.join(skipped)}. Revísalos y aplica a mano lo necesario o vuelve a lanzar el ayudante.")
         return out
 
+    @staticmethod
+    def _open_default(p: Path) -> None:
+        """Abre un archivo con el programa predeterminado del sistema (os.startfile en Windows)."""
+        if os.name == "nt":
+            os.startfile(str(p))  # noqa: S606  (ruta ya validada contra file_roots)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)])
+
     def _before_write(self, p: Path) -> None:
         """Antes de modificar un archivo: copia para los juegos y para poder deshacer los cambios de la conversación."""
         self._backup_if_game(p)
@@ -3489,6 +3721,10 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
             ctx.counts[key] = {"n": 1, "res": result}
     if not result.startswith(("Error", "El usuario", "Denegado")):
         ctx.state.setdefault("used_tools", set()).add(name)
+    if name == "fetch_url" and not result.startswith(("Error", "El usuario", "Denegado")):
+        # Material nuevo que el modelo local tendrá que leer: la barra de progreso lo nombra («Leyendo 4 páginas web»)
+        ctx.read_pages += 1
+        ctx.read_chars += len(result)
     if name in WRITE_TOOLS and name != "mail_save_attachments" and not result.startswith(("Error", "El usuario")):
         ctx.dirty = True
     elif name in ("run_command", "run_app") and not result.startswith(("Error", "El usuario", "Bloqueado")):
@@ -3508,12 +3744,17 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
         yield {"type": "todos", "items": ctx.state["todos"]}
     while ctx.generated:
         yield {"type": "image", "path": ctx.generated.pop(0)}
+    if ctx.gallery:   # fotos de show_images: el chat las pinta como galería de miniaturas
+        yield {"type": "images", "items": ctx.gallery}
+        ctx.gallery = []
     while ctx.files_out:
         yield {"type": "file", "path": ctx.files_out.pop(0)}
     while ctx.proposals:
         yield {"type": "team_proposal", "team": ctx.proposals.pop(0)}
-    while ctx.cards:   # tarjetas con botones (propose_options y resultados de manage_models)
-        yield {"type": "option_cards", "cards": ctx.cards.pop(0)}
+    if ctx.cards:   # tarjetas con botones (propose_options y resultados de manage_models): siempre una lista
+        cards, ctx.cards[:] = [c for c in ctx.cards if isinstance(c, dict)], []
+        if cards:
+            yield {"type": "option_cards", "cards": cards}
     if ctx.pending_model_change:   # la IA cambió el modelo: el cliente ajusta su selector
         yield {"type": "model_change", "value": ctx.pending_model_change}
         ctx.pending_model_change = None

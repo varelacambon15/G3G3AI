@@ -59,6 +59,8 @@ function providerError(raw) {
   if (code === 401 || code === 403) short = "La clave no es válida";
   else if (code === 404) short = "La dirección (URL base) o el modelo no existe";
   else if (code === 429) short = "Sin cupo ahora: reintenta en un rato";
+  else if (/ErrorOutOfDeviceMemory|OutOfWorkingMemory|allocateMemory|Out of memory/i.test(s))
+    short = "La gráfica se ha quedado sin memoria. Baja el contexto de este modelo (prueba con 32 k) o desactiva la visión.";
   else if (code === 408 || /timeout|timed out|tiempo agotado|no responde/i.test(s)) short = "El proveedor no responde";
   else if (code >= 500) short = "El proveedor tiene un problema: reintenta en un rato";
   return { short: short || s, detail: s, mapped: !!short };
@@ -78,7 +80,8 @@ function uiDialog(opts = {}) {
     const err = h("p", { class: "ui-error hidden", role: "alert" });
     const wrap = h("div", { class: "ui-fields" });
     const els = new Map();
-    const read = () => Object.fromEntries(fields.map((f) => [f.key, els.get(f.key)?.inp.value ?? ""]));
+    const read = () => Object.fromEntries(fields.map((f) =>
+      [f.key, f.type === "checkbox" ? els.get(f.key).inp.checked : (els.get(f.key)?.inp.value ?? "")]));
     const shows = (f, all) => !f.when || !!f.when(all, els);
     const values = () => {
       const all = read(), out = {};
@@ -115,12 +118,14 @@ function uiDialog(opts = {}) {
     }
     const cancelBtn = cancel ? h("button", { type: "button", class: "ghost" }, cancel) : null;
     const acceptBtn = h("button", { type: "submit", class: "primary" + (danger ? " ui-danger" : "") }, accept);
-    form.append(
-      title ? h("h3", { id: titleId }, title) : null,
-      text ? h("p", { class: "ui-text" }, text) : null,
-      fields.length ? wrap : null,
-      err,
-      h("div", { class: "ui-actions" }, cancelBtn, acceptBtn));
+    // append(null) pintaría el texto «null» en el diálogo: se filtran los hijos vacíos, igual que hace h().
+    for (const kid of [title ? h("h3", { id: titleId }, title) : null,
+                       text ? h("p", { class: "ui-text" }, text) : null,
+                       fields.length ? wrap : null,
+                       err,
+                       h("div", { class: "ui-actions" }, cancelBtn, acceptBtn)]) {
+      if (kid != null && kid !== false) form.append(kid);
+    }
     const label = title || String(text).split("\n")[0].slice(0, 80);
     const dlg = h("dialog", { class: "ui-dialog", role: "dialog", "aria-modal": "true",
       ...(title ? { "aria-labelledby": titleId } : label ? { "aria-label": label } : {}) }, form);

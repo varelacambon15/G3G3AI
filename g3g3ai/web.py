@@ -12,6 +12,7 @@ import ipaddress
 import re
 import socket
 import unicodedata
+from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -120,11 +121,34 @@ _DOUBT = re.compile(
     r"no me lo creo|no (?:te )?creo|eso es falso|es falso|no es (?:cierto|verdad)|eso no es (?:cierto|verdad)|"
     r"de verdad\?|en serio\?|are you sure|double.?check|is that (?:true|right|correct)|that'?s (?:wrong|false))", re.I)
 
+# Corrección de una respuesta anterior («incorrecto», «pero si jugó la semana pasada»): no trae tema propio,
+# pero indica que lo que se le dijo no era actual. La siguiente búsqueda lleva el tema y el mes actual.
+_CORRECTION = re.compile(
+    r"\b(?:incorrect[oa]s?|equivocad[oa]s?|te has (?:equivocado|confundido)|esa no es|eso no es|"
+    r"no es (?:correcto|cierto|as[ií]|eso)|pero si |pero eso|en realidad (?:fue|jug|gan|pas|es)|"
+    r"la semana pasada|el mes pasado|el otro d[ií]a)\b", re.I)
+
 
 def is_doubt(text: str) -> bool:
     """¿El mensaje duda o pide comprobar lo dicho («¿estás seguro?», «verifícalo», «eso es falso»)? Sólo mensajes cortos."""
     t = str(text or "").strip()
     return 0 < len(t) <= 140 and bool(_DOUBT.search(t))
+
+
+def is_correction(text: str) -> bool:
+    """¿El mensaje corrige una respuesta anterior («incorrecto», «pero si jugó la semana pasada»)? Mensajes cortos."""
+    t = str(text or "").strip()
+    return 0 < len(t) <= 140 and bool(_CORRECTION.search(t))
+
+
+# Meses en español, para la búsqueda tras una corrección: «<tema> diciembre 2026».
+MESES_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+            "septiembre", "octubre", "noviembre", "diciembre")
+
+
+def _mes_actual(hoy: date | None = None) -> str:
+    n = hoy or date.today()
+    return f"{MESES_ES[n.month - 1]} {n.year}"
 
 
 def _content_words(text: str) -> list[str]:
@@ -140,19 +164,21 @@ def _clean_topic(text: str, limit: int = 200) -> str:
     return t[:limit].strip()
 
 
-def presearch_query(text: str, previous_user_texts=()) -> str:
+def presearch_query(text: str, previous_user_texts=(), hoy: date | None = None) -> str:
     """Consulta de la búsqueda previa: el tema del mensaje limpio de peticiones («búscame en internet», «dame info
-    actual»). Si el mensaje no tiene tema propio (meta: «¿por qué no buscas?», «¿estás seguro?») o es una duda, se usa el
-    tema del último mensaje anterior del usuario que sí lo tenga. Máx. ~200 caracteres."""
+    actual»). Si el mensaje no tiene tema propio (meta: «¿por qué no buscas?», «¿estás seguro?») o es una duda o una
+    corrección de la respuesta anterior, se usa el tema del último mensaje anterior del usuario que sí lo tenga; en la
+    corrección se añade el mes y el año actual para forzar lo más reciente («deportivo diciembre 2026»). Máx. ~200 caracteres."""
     text = str(text or "")
-    meta = not _content_words(text) or is_doubt(text)
+    corrige = is_correction(text)
+    meta = not _content_words(text) or is_doubt(text) or corrige
     if meta:
         for prev in reversed([str(p or "") for p in previous_user_texts]):
             if prev.strip() == text.strip() or is_doubt(prev) or not _content_words(prev):
                 continue
             topic = _clean_topic(prev)
             if topic:
-                return topic
+                return f"{topic} {_mes_actual(hoy)}" if corrige else topic
     return _clean_topic(text) or text.strip()[:200]
 
 
@@ -162,6 +188,71 @@ _LATEST = re.compile(r"\b(?:[uú]ltim[oa]s?|m[aá]s reciente(?:s)?|actual(?:es)?
 def wants_latest(query: str) -> bool:
     """¿La consulta pide lo último/actual/más reciente? (para recordar al modelo que priorice fuentes oficiales y fechas)."""
     return bool(_LATEST.search(str(query or "")))
+
+
+# --- Fechas de los resultados ---------------------------------------------------------------
+# Los buscadores no devuelven la fecha estructurada: se saca de la URL o del propio texto del resultado.
+# Los modelos pequeños ignoran las fechas y contestan con lo primero que leen (p. ej. un partido de 2000),
+# así que la fecha va escrita en cada resultado y los muy viejos bajan al final.
+_ANIO = r"(?:19|20)\d{2}"
+_MESES_NOMBRE = {
+    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6, "julio": 7, "agosto": 8,
+    "septiembre": 9, "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+}
+_RE_F_ISO = re.compile(rf"\b({_ANIO})-(\d{{2}})-(\d{{2}})\b")
+_RE_F_URL = re.compile(rf"/({_ANIO})/(\d{{1,2}})/(\d{{1,2}})(?:/|\.)")
+_RE_F_ES = re.compile(rf"\b(\d{{1,2}})\s+de\s+([a-záéíóú]+)\s+(?:de\s+)?({_ANIO})\b", re.I)
+_RE_F_TXT = re.compile(rf"\b(\d{{1,2}})\s+([a-záéíóú]+)\s+(?:de\s+)?({_ANIO})\b", re.I)
+_RE_F_MES = re.compile(rf"\b([a-záéíóú]+)\s+(?:del\s+|de\s+)?({_ANIO})\b", re.I)
+_RE_F_EN = re.compile(rf"\b([A-Z][a-z]+)\s+(\d{{1,2}}),\s*({_ANIO})\b")
+
+
+def _fecha_iso(anio: int, mes: int, dia: int) -> str | None:
+    if not (1 <= mes <= 12 and 1 <= dia <= 31 and 1900 <= anio <= 2100):
+        return None
+    try:
+        return date(anio, mes, dia).isoformat()
+    except ValueError:
+        return None
+
+
+def result_date(r: dict) -> str | None:
+    """Fecha del resultado («2026-12-05»), sacada de la URL o del título/extracto. None si no se ve ninguna."""
+    texto = " ".join(str(r.get(k) or "") for k in ("title", "snippet"))
+    url = str(r.get("url") or "")
+    m = _RE_F_URL.search(url)
+    if m:
+        d = _fecha_iso(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if d:
+            return d
+    m = _RE_F_ISO.search(texto)
+    if m:
+        d = _fecha_iso(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if d:
+            return d
+    m = _RE_F_ES.search(texto) or _RE_F_TXT.search(texto)
+    if m and m.group(2).lower() in _MESES_NOMBRE:
+        d = _fecha_iso(int(m.group(3)), _MESES_NOMBRE[m.group(2).lower()], int(m.group(1)))
+        if d:
+            return d
+    m = _RE_F_EN.search(texto)
+    if m and m.group(1).lower() in _MESES_NOMBRE:
+        d = _fecha_iso(int(m.group(3)), _MESES_NOMBRE[m.group(1).lower()], int(m.group(2)))
+        if d:
+            return d
+    m = _RE_F_MES.search(texto)
+    if m and m.group(1).lower() in _MESES_NOMBRE:
+        d = _fecha_iso(int(m.group(2)), _MESES_NOMBRE[m.group(1).lower()], 1)   # mes sin día: día 1
+        if d:
+            return d
+    return None
+
+
+def latest_note(hoy: date | None = None) -> str:
+    """Primera línea del bloque de resultados cuando se pide lo último: el modelo pequeño la lee antes que nada."""
+    return f"Hoy es {(hoy or date.today()).isoformat()}. Pide lo más reciente: descarta resultados antiguos."
 
 
 # --- Calidad de las fuentes ----------------------------------------------------------------
@@ -239,10 +330,13 @@ def _source_tier(host: str, brands: list[str]) -> int:
     return 2 if bad else 1
 
 
-def rank_results(query: str, results: list[dict]) -> list[dict]:
+def rank_results(query: str, results: list[dict], hoy: date | None = None) -> list[dict]:
     """Reordena resultados de búsqueda: fuentes oficiales/de confianza arriba e imitaciones abajo (marcadas con
-    «(web no oficial)» en el título). No elimina nada; el orden dentro de cada grupo se conserva. Función pura."""
+    «(web no oficial)» en el título). No elimina nada; el orden dentro de cada grupo se conserva. Función pura.
+    Si la consulta pide lo último («wants_latest»), los resultados fechados hace más de 1 año bajan al final."""
     brands = _brands(query)
+    recentes = wants_latest(query)
+    hoy = hoy or date.today()
     ranked = []
     for i, r in enumerate(results or []):
         r = dict(r)
@@ -252,9 +346,18 @@ def rank_results(query: str, results: list[dict]) -> list[dict]:
             title = str(r.get("title") or r.get("url") or "")
             if not title.endswith(_MARK):
                 r["title"] = title + _MARK
-        ranked.append((tier, i, r))
-    ranked.sort(key=lambda x: (x[0], x[1]))
-    return [r for _, _, r in ranked]
+        viejo = 0
+        if recentes:
+            d = result_date(r)
+            if d:
+                try:
+                    if (hoy - date.fromisoformat(d)).days > 365:
+                        viejo = 1
+                except ValueError:
+                    pass
+        ranked.append((tier, viejo, i, r))
+    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [r for _, _, _, r in ranked]
 
 
 def first_url(text: str) -> str | None:
@@ -335,12 +438,16 @@ async def search(cfg, query: str, limit: int = 8) -> list[dict]:
         return results
 
 
-def format_results(query: str, results: list[dict]) -> str:
+def format_results(query: str, results: list[dict], hoy: date | None = None) -> str:
     if not results:
         return f"Sin resultados para «{query}»."
-    lines = [f"Resultados para «{query}»:"]
-    for i, r in enumerate(rank_results(query, results), 1):
-        lines.append(f"{i}. {r['title']}\n   {r['url']}\n   {r['snippet']}")
+    lines = []
+    if wants_latest(query):
+        lines.append(latest_note(hoy))
+    lines.append(f"Resultados para «{query}»:")
+    for i, r in enumerate(rank_results(query, results, hoy), 1):
+        d = result_date(r)
+        lines.append(f"{i}. " + (f"[fecha: {d}] " if d else "") + f"{r['title']}\n   {r['url']}\n   {r['snippet']}")
     lines.append("\nUsa fetch_url para leer una página y cita las fuentes con su enlace.")
     return "\n".join(lines)
 

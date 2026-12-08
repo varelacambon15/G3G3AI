@@ -4,8 +4,11 @@ Cada uno genera una línea de «Servidores MCP» (ver mcp.parse_servers). Los de
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import sys
+from pathlib import Path
 
 # id, nombre, icono, descripción, plantilla de la línea, campos que pide {clave: (etiqueta, tipo, ayuda)}
 CATALOG = [
@@ -46,8 +49,32 @@ CATALOG = [
 ]
 
 
+# Carpetas típicas de Node.js en Windows (además del PATH del proceso; se puede ampliar en pruebas)
+NPX_DIRS = [Path(r"C:\Program Files\nodejs")]
+
+
+def find_npx() -> str | None:
+    """Ruta del ejecutable npx. Mira el PATH del proceso y, si no está (Node se instaló con G3 abierto:
+    el PATH de este proceso no se actualiza solo), las carpetas típicas de Node.js en Windows.
+    Devuelve None si falta Node.js."""
+    hit = shutil.which("npx") or shutil.which("npx.cmd")
+    if hit:
+        return hit
+    if sys.platform == "win32":
+        dirs = list(NPX_DIRS)
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            dirs.append(Path(local) / "Programs" / "nodejs")
+        for base in dirs:
+            for name in ("npx.cmd", "npx.exe"):
+                p = base / name
+                if p.is_file():
+                    return str(p)
+    return None
+
+
 def node_available() -> bool:
-    return bool(shutil.which("npx"))
+    return find_npx() is not None
 
 
 def build_line(item: dict, values: dict) -> str:

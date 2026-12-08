@@ -292,6 +292,16 @@ def _prompt_estimate(messages: list[dict], tools: list | None = None) -> int:
     return chars // 4
 
 
+def _read_what(ctx) -> str:
+    """Qué material nuevo hay que leer esta vuelta (p. ej. «4 páginas web (5 k tokens)»): lo traído con
+    fetch_url en este turno. Vacío si no hay nada señalable y la barra dice «el contexto» como siempre."""
+    pages = getattr(ctx, "read_pages", 0) if ctx else 0
+    if not pages:
+        return ""
+    k = max(1, round(getattr(ctx, "read_chars", 0) / 4 / 1000))
+    return f"{pages} página{'s' if pages != 1 else ''} web ({k} k tokens)"
+
+
 def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS,
                  keep_steps: int = KEEP_STEPS, target: float = TRIM_TO) -> None:
     holders, step = [], 0
@@ -792,8 +802,10 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
             if local and not announced:  # si el motor no manda progreso, al menos se ve que está leyendo
                 announced = True
                 est = _prompt_estimate(msgs, tools_spec)
+                what = _read_what(ctx)
                 if est >= 4000:  # sólo cuando de verdad hay mucho que leer (no en cada mensaje)
-                    yield {"type": "status", "text": f"Leyendo el contexto (~{format(est, ',').replace(',', '.')} tokens)…"}
+                    yield {"type": "status", "text": (f"Leyendo {what}…" if what else
+                                                      f"Leyendo el contexto (~{format(est, ',').replace(',', '.')} tokens)…")}
             content, calls, finish, details = "", {}, None, []
             usage_seen = None
             for attempt in range(3):
@@ -810,8 +822,12 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
                                 pct = int(100 * done / todo) if todo > 0 else 100
                                 if todo >= 512 and (pct >= last_pct + 5 or pct >= 100):   # sólo si hay mucho que leer
                                     last_pct = pct
-                                    yield {"type": "progress", "done": max(0, done), "total": todo,
-                                           "ms": pp.get("time_ms")}
+                                    ev = {"type": "progress", "done": max(0, done), "total": todo,
+                                          "ms": pp.get("time_ms")}
+                                    what = _read_what(ctx)
+                                    if what:
+                                        ev["what"] = what   # «Leyendo 4 páginas web (5 k tokens)» en la barra
+                                    yield ev
                             if j.get("error"):  # error a mitad de la respuesta
                                 e = j["error"]
                                 raise ProviderError(hint_for(str(e.get("message") if isinstance(e, dict) else e)))

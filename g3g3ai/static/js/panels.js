@@ -645,7 +645,7 @@ function tuneButton(a, box) {
       const path = S.status?.llama?.model_path;
       if (a.id === "vulkan") { toast("Probando procesador y gráfica con una generación corta…", 6000); const r = await api("/api/llama/vulkan-test", { method: "POST" }); toast(r.message, 9000); }
       else if (path) {
-        await api("/api/llama/load", { method: "POST", body: { path, ...(a.ctx ? { ctx: a.ctx } : {}), ...(a.gpu_layers != null ? { gpu_layers: a.gpu_layers } : {}) } });
+        await api("/api/llama/load", { method: "POST", body: { path, exclusive: true, ...(a.ctx ? { ctx: a.ctx } : {}), ...(a.gpu_layers != null ? { gpu_layers: a.gpu_layers } : {}) } });
         toast("Recargando el modelo con el ajuste…");
       }
       await refreshStatus();
@@ -879,7 +879,8 @@ async function loadConnectors(refresh = false) {
       h("div", { class: "row" }, h("span", { class: "conn-ico" }, ico(it.icon)), h("b", { class: "grow" }, it.name),
         h("small", { class: "muted" }, it.kind === "remote" ? "Remoto" : "Local")),
       h("p", { class: "muted small" }, it.desc),
-      needsNode ? h("p", { class: "small warn-text" }, "Necesita Node.js instalado (nodejs.org).") : null,
+      needsNode ? h("p", { class: "small warn-text" }, "Este conector necesita Node.js. Instálalo desde nodejs.org (versión LTS) y reinicia G3. ",
+        h("a", { class: "btn-link", href: "https://nodejs.org", target: "_blank", rel: "noopener" }, "Abrir nodejs.org ", ico("external"))) : null,
       h("button", { class: "ghost small", onclick: () => connectorDialog(it) }, ico("plus"), "Conectar")));
   }
   loadPlugins();
@@ -904,7 +905,13 @@ function connectorDialog(it) {
           dlg.close();
           toast(r.ok ? `«${r.name}» conectado: ${r.tools} herramientas` : `«${r.name}» añadido` + (r.error ? `, pero no responde: ${r.error}` : ""), 7000);
           loadConnectors();
-        } catch (er) { toast(er.message, 6000); b.disabled = false; b.textContent = "Conectar"; }
+        } catch (er) {
+          // Sin Node.js el servidor rechaza el conector: el aviso lleva enlace para instalarlo
+          toast(/Node\.js/.test(er.message)
+            ? h("span", {}, er.message + " ", h("a", { href: "https://nodejs.org", target: "_blank", rel: "noopener" }, "Abrir nodejs.org"))
+            : er.message, 6000);
+          b.disabled = false; b.textContent = "Conectar";
+        }
       } }, "Conectar")));
   dlg.addEventListener("close", () => dlg.remove());
   document.body.append(dlg); dlg.showModal();

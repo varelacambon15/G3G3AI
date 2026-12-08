@@ -641,7 +641,11 @@ def auto_ctx_info(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_fr
             free = vram_bytes / gb - model - 0.8
             where = "VRAM"
         else:
-            if ram_free_bytes is not None:
+            if gpu_layers and shared_gpu and total:
+                # Gráfica integrada con capas en GPU: el contexto vive en su memoria compartida y Windows sólo
+                # le cede una parte de la RAM. Presupuesto: la mitad de la RAM total, menos el modelo.
+                free = total * 0.5 / gb - model
+            elif ram_free_bytes is not None:
                 free = avail - model - 2.0
             elif total:
                 free = total * 0.75 / gb - model - 2.0
@@ -685,6 +689,8 @@ def auto_ctx_info(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_fr
     # Sin metadatos: estimación por tamaño (≈0,03 MB de caché por GB de modelo en f16; la mitad con q8).
     if gpu_layers and vram_bytes:
         free = vram_bytes / gb - model - 0.8
+    elif gpu_layers and shared_gpu and total:
+        free = total * 0.5 / gb - model   # gráfica integrada con capas en GPU: mitad de la RAM compartida
     elif ram_free_bytes is not None:
         free = avail - model - 2.0
     elif total:
@@ -702,8 +708,9 @@ def auto_ctx_info(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_fr
 
 
 def cache_ram_mib_for(ram_bytes: int) -> int:
-    """Misma cuenta que `llama.cache_ram_mib` (15 % de la RAM, tope 8192 MiB y mínimo 512)."""
-    return max(512, min(8192, int((ram_bytes or 0) * 0.15 / 1024 / 1024))) if ram_bytes else 0
+    """Misma cuenta que `llama.cache_ram_mib` (15 % de la RAM, tope 2048 MiB y mínimo 512). Reservar más se
+    comía la memoria que necesita el contexto (en portátiles con gráfica integrada, sobre todo)."""
+    return max(512, min(2048, int((ram_bytes or 0) * 0.15 / 1024 / 1024))) if ram_bytes else 0
 
 
 def auto_ctx(model_bytes: int, gpu_layers: int, vram_bytes: int = 0, ram_free_bytes: int | None = None,

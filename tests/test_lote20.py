@@ -209,6 +209,8 @@ def test_max_loaded_default(env, monkeypatch):
     monkeypatch.setattr("g3g3ai.hardware.ram_total", lambda: 8 * 1024 ** 3)
     assert L.max_loaded(cfg) == 1
     monkeypatch.setattr("g3g3ai.hardware.ram_total", lambda: 32 * 1024 ** 3)
+    assert L.max_loaded(cfg) == 1          # 0.48.2: automático = uno a la vez (decisión del usuario)
+    cfg.data.update(local_max_loaded=2)
     assert L.max_loaded(cfg) == 2
     cfg.data.update(local_max_loaded=1)
     assert L.max_loaded(cfg) == 1

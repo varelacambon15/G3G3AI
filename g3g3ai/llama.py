@@ -90,6 +90,19 @@ def _variant_rank(path: Path, prefer_gpu: bool) -> tuple[int, str]:
     return (1, name)
 
 
+def _is_gpu_engine(binary: str | Path | None) -> bool:
+    """¿El motor es de gráfica (Vulkan, CUDA, ROCm o Metal)? Se deduce de la carpeta que lo contiene."""
+    if not binary:
+        return False
+    name = (Path(binary).parent.name + " " + Path(binary).name).lower()
+    return any(x in name for x in ("vulkan", "metal", "rocm", "cuda"))
+
+
+def gpu_layers_auto(binary: str | Path | None) -> int:
+    """«Capas en GPU = auto»: 99 si el motor elegido es de gráfica (Vulkan, CUDA o ROCm) y 0 si es el de procesador."""
+    return 99 if _is_gpu_engine(binary) else 0
+
+
 def find_llama_server(configured: str = "", prefer_gpu: bool = False) -> str | None:
     from . import extras
     key = (configured, bool(prefer_gpu), _engine_mtime())
@@ -136,9 +149,10 @@ def default_threads() -> int:
 
 
 def cache_ram_mib(ram_bytes: int) -> int:
-    """--cache-ram: 15 % de la RAM del equipo, con tope de 8192 MiB (mínimo 512). Así, al volver a una
-    conversación anterior el servidor conserva su KV y no reprocesa todo el prompt de nuevo."""
-    return max(512, min(8192, int(ram_bytes * 0.15 / 1024 / 1024)))
+    """--cache-ram: 15 % de la RAM del equipo, con tope de 2048 MiB (mínimo 512). Antes reservaba hasta 8192
+    y se quedaba la memoria que necesitaba el contexto. Así, al volver a una conversación anterior el
+    servidor conserva su KV y no reprocesa todo el prompt de nuevo."""
+    return max(512, min(2048, int(ram_bytes * 0.15 / 1024 / 1024)))
 
 
 def load_timeout_seconds(model_gb: float) -> int:
@@ -200,17 +214,19 @@ def draft_flags(binary: str) -> dict:
     return out
 
 
-def checkpoint_flags(binary: str, extra: str = "") -> list[str]:
+def checkpoint_flags(binary: str, extra: str = "", ctx: int = 0) -> list[str]:
     """Puntos de control de la caché (modelos híbridos/recurrentes): con memoria recurrente el servidor no puede
     rebobinar la caché, así que guarda «instantáneas» del estado; con más instantáneas, un prompt que difiere sólo
     al final (o un poco antes) se reaprovecha casi entero en lugar de releerse. Sólo con las opciones que el motor
-    tiene de verdad (según su --help) y salvo que los argumentos extra del usuario ya las fijen."""
+    tiene de verdad (según su --help) y salvo que los argumentos extra del usuario ya las fijen.
+    Con contexto de 32 k o menos van 32 instantáneas; con más contexto, 12: cada punto de control de un modelo
+    híbrido ocupa memoria, y con contexto grande se nota."""
     text = llama_help_text(binary)
     words = (extra or "").split()
     out: list[str] = []
     if re.search(r"(?<![\w-])--ctx-checkpoints(?![\w-])", text) \
             and not any(w.split("=")[0] in ("--ctx-checkpoints", "--swa-checkpoints", "-ctxcp") for w in words):
-        out += ["--ctx-checkpoints", "32"]
+        out += ["--ctx-checkpoints", "32" if ctx <= 32768 else "12"]
     # Instantánea cada cierto tramo del prompt durante su lectura (el nombre cambia según la versión del motor):
     # «n-tokens» cuenta tokens; «nb» cuenta lotes (de 512 tokens con el -ub que se usa aquí).
     if not any(w.split("=")[0].startswith("--checkpoint-every") for w in words):
@@ -300,7 +316,7 @@ def build_cmd(binary: str, model_path: str, port: int, ctx: int, threads: int, g
         cmd += ["-ub", "512"]
     if mmproj and "--mmproj" not in (extra or ""):
         cmd += ["--mmproj", mmproj]
-    cmd += checkpoint_flags(binary, extra)
+    cmd += checkpoint_flags(binary, extra, ctx)
     # Borrador especulativo: sólo con las opciones que el motor tiene de verdad (draft_opts sale de su --help).
     dspark = is_dspark(draft_path)
     if dspark and not (draft_opts or {}).get("spec_type"):
@@ -413,6 +429,8 @@ class LlamaManager:
     def _track_load(self, text: str) -> None:
         """Progreso real de la carga a partir del log del motor (M5)."""
         low = text.lower()
+        if "failed to fit params to free device memory" in low:
+            self._mark_device_oom()   # no cabía en la memoria de la gráfica: la próxima carga usa la mitad de contexto
         p = dict(self.load_progress or {})
         pct = p.get("pct") or 3
         stage = p.get("text") or "Arrancando llama-server…"
@@ -433,6 +451,22 @@ class LlamaManager:
             pct, stage = 98, "Servidor listo; comprobando…"
         p.update(pct=min(int(pct), 99), text=stage)
         self.load_progress = p
+
+    def _mark_device_oom(self) -> None:
+        """llama-server avisó «failed to fit params to free device memory»: se guarda en los ajustes del modelo
+        para que la siguiente carga (con contexto automático y capas en GPU) use la mitad de contexto."""
+        name = Path(self.model_path or "").name
+        if not name:
+            return
+        try:
+            allm = dict(self.cfg.get("local_model_settings") or {})
+            st = dict(allm.get(name) or {})
+            if not st.get("halve_ctx"):
+                st["halve_ctx"] = True
+                allm[name] = st
+                self.cfg.set("local_model_settings", allm)
+        except Exception:  # noqa: BLE001  un aviso del motor no debe romper la carga
+            pass
 
     def touch(self) -> None:
         """Marca actividad del modelo (para el apagado por inactividad)."""
@@ -462,8 +496,12 @@ class LlamaManager:
                 p = self.params or {}
                 ctx_want = 0 if ctx in (None, 0) or (isinstance(ctx, str) and ctx.strip().lower() == "auto") else \
                     (int(ctx) if str(ctx).strip().lstrip("-").isdigit() else None)
-                gl_want = None if gpu_layers is None else (99 if str(gpu_layers).strip().lower() == "auto"
-                                                           else int(gpu_layers))
+                if gpu_layers is None:
+                    gl_want = None
+                elif str(gpu_layers).strip().lower() == "auto":
+                    gl_want = gpu_layers_auto(self.binary)   # «auto»: según el motor que ya está corriendo
+                else:
+                    gl_want = int(gpu_layers)
                 same = ((ctx_want == 0 or ctx_want == int(p.get("ctx") or 0))
                         and (threads is None or int(threads) == int(p.get("threads") or 0))
                         and (gl_want is None or gl_want == int(p.get("gpu_layers") or 0))
@@ -474,12 +512,16 @@ class LlamaManager:
             if self._mem_snap is None:   # carga directa (sin ranuras): RAM antes de liberar el modelo anterior
                 self._mem_snap = self._snapshot_mem([self])
             await self._stop_locked()
-            gpu_layers_want = gpu_layers if gpu_layers is not None else self.cfg["llama_gpu_layers"]
+            gl_raw = gpu_layers if gpu_layers is not None else self.cfg["llama_gpu_layers"]
+            gl_auto = str(gl_raw).strip().lower() == "auto"
             try:
-                gpu_layers_want = 99 if str(gpu_layers_want).strip().lower() == "auto" else int(gpu_layers_want or 0)
+                gl_value = 0 if gl_auto else int(gl_raw or 0)
             except (TypeError, ValueError):
-                gpu_layers_want = 0
-            binary = find_llama_server(self.cfg["llama_server_path"], prefer_gpu=gpu_layers_want > 0)
+                gl_value = 0
+            # «auto» elige primero el motor: si sale uno de gráfica (Vulkan, CUDA o ROCm) son 99 capas;
+            # si sale el de procesador, 0.
+            binary = find_llama_server(self.cfg["llama_server_path"], prefer_gpu=gl_auto or gl_value > 0)
+            gpu_layers_want = gpu_layers_auto(binary) if gl_auto else gl_value
             if not binary:
                 self.state, self.error = "error", (
                     "No se encuentra llama-server. Instálalo desde Modelos → Motor llama.cpp "
@@ -555,7 +597,16 @@ class LlamaManager:
                     shared_gpu=bool(integrated) and not dedicated,   # la integrada usa la RAM compartida
                     min_tokens=16384 if kv_q8 else 4096)             # modelos con herramientas: nunca 4096 si cabe en 8 bits
                 ctx = int(ctx_info["tokens"])
-            mmproj = self.find_mmproj(model_path) if "mmproj" not in Path(model_path).name.lower() else None
+                if ms.get("halve_ctx") and gpu_layers:
+                    # Una carga anterior avisó «failed to fit params to free device memory»: mitad de contexto
+                    ctx = max(4096, ctx // 2 // 1024 * 1024)
+                    ctx_info["reason"] += " · mitad de contexto: la carga anterior se quedó sin memoria de gráfica"
+                vision = ms.get("vision") is not False   # «Visión» por modelo: activada por defecto
+            else:
+                vision = True
+            mmproj = None
+            if vision and "mmproj" not in Path(model_path).name.lower():
+                mmproj = self.find_mmproj(model_path)    # desactivada: sin --mmproj se ahorra ~1 GB
             from . import hardware
             try:
                 ram_bytes = await asyncio.to_thread(hardware.ram_total)
@@ -816,20 +867,13 @@ class LlamaManager:
 def max_loaded(cfg) -> int:
     """Cuántos modelos locales pueden estar cargados a la vez (1 o 2).
 
-    `local_max_loaded` es 1 o 2 a elección del usuario; 0 = automático: 1 en equipos con menos
-    de 16 GB de RAM y 2 en el resto. Es un ajuste de este equipo: no se sincroniza."""
+    `local_max_loaded` es 1 o 2 a elección del usuario; 0 = automático y significa 1: un modelo
+    local cada vez (decisión del usuario). Es un ajuste de este equipo: no se sincroniza."""
     try:
         v = int(cfg.get("local_max_loaded") or 0)
     except (TypeError, ValueError):
         v = 0
-    if v in (1, 2):
-        return v
-    try:
-        from . import hardware
-        ram = hardware.ram_total()
-    except Exception:  # noqa: BLE001  sin RAM conocida, prudente: una sola
-        return 1
-    return 2 if ram >= 16 * 1024 ** 3 else 1
+    return v if v in (1, 2) else 1
 
 
 def fits_together(path_a: str, path_b: str, extra_a: int = 0, extra_b: int = 0) -> bool:

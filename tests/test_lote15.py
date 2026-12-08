@@ -349,8 +349,11 @@ def test_auto_ctx_discounts_cache_and_explains_the_cap(env, tmp_path):
     info = H.auto_ctx_info(12 * G, 0, model_path=big, ram_total_bytes=32 * G, ram_free_bytes=20 * G)
     assert info["tokens"] > 4096 and info["cache_ram_mib"] >= 0
     # Contexto antes que caché: un modelo grande en 32 GB no se queda en 4.096 por reservar la caché
-    info2 = H.auto_ctx_info(20 * G, 99, model_path=big, ram_total_bytes=32 * G, ram_free_bytes=24 * G, shared_gpu=True)
+    info2 = H.auto_ctx_info(20 * G, 0, model_path=big, ram_total_bytes=32 * G, ram_free_bytes=24 * G)
     assert info2["tokens"] >= 65536
+    # Gráfica integrada con capas en GPU (0.48.2): presupuesto = mitad de la RAM menos el modelo
+    info3 = H.auto_ctx_info(12 * G, 99, model_path=big, ram_total_bytes=32 * G, ram_free_bytes=24 * G, shared_gpu=True)
+    assert 16384 <= info3["tokens"] <= 131072
     # El tope lo pone G3 (131.072), no el modelo (262.144): el texto debe decirlo
     info = H.auto_ctx_info(G, 0, model_path=big, ram_total_bytes=64 * G, ram_free_bytes=48 * G)
     assert info["tokens"] == 131072 and "máximo que aplica G3" in info["reason"]

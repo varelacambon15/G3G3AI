@@ -45,9 +45,9 @@ const FIELDS = [
   ["llama_server_path", "Ruta de llama-server", "text", "Vacío = autodetectar (motor incluido en la edición completa o descargado en la carpeta de datos de G3)."],
   ["llama_ctx", "Contexto por defecto", "number", "0 = automático: se calcula con la memoria libre y el tamaño del modelo. Más contexto = más RAM."],
   ["llama_threads", "Hilos (0 = auto)", "number"],
-  ["llama_gpu_layers", "Capas en GPU", "number", "0 = sólo procesador. >0 usa el motor Vulkan (Intel, AMD o NVIDIA); 99 = todas las capas. También acepta «auto»."],
+  ["llama_gpu_layers", "Capas en GPU", "number", "0 = sólo procesador. >0 usa el motor Vulkan (Intel, AMD o NVIDIA); 99 = todas las capas. También acepta «auto». El cambio se aplica al recargar el modelo."],
   ["llama_idle_unload", "Liberar el modelo tras inactividad (min)", "number", "0 = nunca. Pasado ese tiempo sin usarlo se cierra para dejar libre la memoria, avisando en Modelos."],
-  ["local_max_loaded", "Modelos locales cargados a la vez (0 = auto)", "number", "1 = uno (de toda la vida). 2 = dos a la vez: el del chat y un segundo que queda residente si caben en memoria; si no caben, se libera el que llevase más tiempo sin usarse. 0 = automático: 1 en equipos con menos de 16 GB de RAM y 2 en el resto."],
+  ["local_max_loaded", "Modelos locales cargados a la vez (0 = auto)", "number", "1 = uno (de toda la vida). 2 = dos a la vez: el del chat y un segundo que queda residente si caben en memoria; si no caben, se libera el que llevase más tiempo sin usarse. 0 = automático: uno a la vez."],
   ["local_helper_for_small", "Usar el segundo modelo en tareas pequeñas", "checkbox", "Si tienes dos modelos cargados, el segundo (el más pequeño, normalmente) se encarga de los títulos de las conversaciones y otras tareillas, sin molestar al que responde el chat. Desactivado = nunca se usa sin pedirlo."],
   ["llama_extra_args", "Argumentos extra de llama-server", "text", "p.ej. --flash-attn on --cache-type-k q8_0"],
   ["autoload_last_model", "Cargar el último modelo al arrancar", "checkbox"],
@@ -301,6 +301,25 @@ async function renderLock() {
     else if (!IS_LOCAL) box.append(h("p", { class: "muted small" }, "Windows Hello sólo se puede vincular desde el propio ordenador."));
   } catch (e) { box.append(h("p", { class: "muted" }, e.message)); }
 }
+// Preajuste «Libertad amplia» (Permisos): valores normales y editables, no un modo aparte. Convive con el
+// checkbox «Control total», que sigue funcionando igual. «Volver a lo seguro» restaura los valores por defecto.
+async function aplicarPreset(nombre) {
+  try {
+    S.settings = await api("/api/settings/preset", { method: "POST", body: { name: nombre } });
+    toast(nombre === "seguro" ? "Valores de Permisos restaurados a los de siempre." :
+      "Libertad amplia activada: la IA ve y edita toda tu carpeta de usuario, pidiendo confirmación en cada cambio.", 6000);
+    await loadSettings();   // repinta los campos con los valores nuevos (se pueden ajustar a mano)
+  } catch (e) { toast(e.message, 6000); }
+}
+function permsPreset() {
+  return h("div", { class: "preset-card perms-presets", "data-stab": "perms" },
+    h("b", {}, "Libertad amplia"),
+    h("div", { class: "hint" }, "La IA puede ver y editar toda tu carpeta de usuario. Cada escritura y cada comando te piden confirmación, con «permitir en esta conversación» para no repetir el aviso. Siguen protegidos tus secretos: se añade a las rutas protegidas AppData, .ssh, los .env y la carpeta de datos de G3, y cada archivo editado se copia antes, para que puedas deshacer."),
+    h("div", { class: "hint" }, "Qué cambia: «Carpetas visibles» y «Carpetas que la IA puede modificar» pasan a tu carpeta de usuario; «escribir/editar archivos» y «ejecutar comandos» pasan a «Preguntar cada vez». Para volver atrás usa «Volver a lo seguro» o edita los campos de esta pestaña."),
+    h("div", { class: "row" },
+      h("button", { class: "primary small", onclick: () => aplicarPreset("libertad_amplia") }, "Activar libertad amplia"),
+      h("button", { class: "ghost small", title: "Restaura los valores por defecto de Permisos", onclick: () => aplicarPreset("seguro") }, "Volver a lo seguro")));
+}
 async function loadSettings() {
   const form0 = $("#settings-form");
   if (form0) form0.replaceChildren(skeleton(6));      // esqueleto mientras se cargan los ajustes
@@ -424,8 +443,21 @@ async function loadSettings() {
     lab.dataset.key = inp.dataset.key = key;
     lab.dataset.find = `${label} ${hint || ""} ${key.replace(/_/g, " ")}`.toLowerCase();
     const box = router && routerBox ? routerBox : f;
+    if (key === "full_control") box.append(permsPreset());   // «Libertad amplia», junto a «Control total»
     box.append(lab, inp);
     if (hint) { const hd = h("div", { class: "hint" }, hint); hd.dataset.stab = sec; hd.dataset.adv = adv; hd.dataset.key = key; box.append(hd); }
+    if (key === "llama_gpu_layers") {
+      // Aviso bajo «Capas en GPU»: si algún modelo tiene un valor propio, ese manda y este general no se usa.
+      const warn = h("div", { class: "hint warn-text" });
+      warn.dataset.stab = sec; warn.dataset.adv = adv; warn.dataset.key = key;
+      box.append(warn);
+      api("/api/models/local").then((models) => {
+        const own = (models || []).filter((m) => m.settings?.gpu_layers != null && String(m.settings.gpu_layers).trim() !== "");
+        if (own.length) warn.textContent = "Ojo: " + own.map((m) => m.name).join(", ")
+          + (own.length > 1 ? " tienen su propio valor de capas en GPU" : " tiene su propio valor de capas en GPU")
+          + " y no usa este general. Se cambia en Modelos → «Ajustes de este modelo».";
+      }).catch(() => { /* sin lista de modelos: sin aviso */ });
+    }
   }
   showSettingsTab(store.get("settings_tab", "general"));
   if ($("#settings-search").value.trim()) searchSettings();

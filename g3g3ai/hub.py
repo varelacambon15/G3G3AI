@@ -14,6 +14,7 @@ import httpx
 
 from . import hardware
 from .config import DATA_DIR
+from .llama import is_dspark
 
 HF = "https://huggingface.co"
 SPLIT_RE = hardware.SPLIT_RE   # una sola definición de «parte N de M»
@@ -294,11 +295,16 @@ QUANT_INFO = [  # (prefijo, descripción, nivel de calidad 1-6)
     ("IQ1", "Mínimo: calidad muy baja", 1),
 ]
 
+ENORME_MIN_BYTES = 4 * 1024**3  # «(enorme)» solo si el archivo pesa más de 4 GB
 
-def quant_info(quant: str) -> tuple[str, int]:
+
+def quant_info(quant: str, size: int | None = None) -> tuple[str, int]:
     q = (quant or "").upper()
     for prefix, label, level in QUANT_INFO:
         if q.startswith(prefix):
+            if size is not None and size < ENORME_MIN_BYTES and "(enorme)" in label:
+                # Un original pequeño no es «enorme»: se etiqueta por su cuantización («Original (BF16)»)
+                label = "Original sin comprimir" if prefix == "F32" else f"Original ({prefix})"
             return label, level
     return "", 0
 
@@ -455,7 +461,7 @@ class Hub:
             # Modelo dividido al que el repositorio le deja una parte fuera (p. ej. ISTA-DASLab: la 2.ª es la tabla ngram/)
             g["missing_parts"] = [i for i in range(1, total + 1) if i not in have] if total else []
             g["mmproj"] = "mmproj" in g["name"].lower()
-            g["quality"], g["level"] = quant_info(g["quant"]) if not g["mmproj"] else ("Proyector de visión", 0)
+            g["quality"], g["level"] = quant_info(g["quant"], g["size"]) if not g["mmproj"] else ("Proyector de visión", 0)
         return out
 
     async def files(self, repo: str, budget_gb: float | None = None) -> list[dict]:
@@ -753,6 +759,7 @@ class Hub:
                 "name": first.name, "path": str(first), "size": size, "size_effective": eff,
                 "repo": repo,
                 "quant": quant_of(p.name), "mmproj": is_mmproj,
+                "dspark": is_dspark(first.name),
                 "vision": not is_mmproj and any(p.parent.glob("*mmproj*.gguf")),
                 "partial": False, "incomplete": incomplete,
             })
@@ -765,6 +772,7 @@ class Hub:
                 "name": target.name, "path": str(target), "size": part.stat().st_size,
                 "repo": rel.parts[0].replace("__", "/") if len(rel.parts) > 1 else "",
                 "quant": quant_of(target.name), "mmproj": "mmproj" in target.name.lower(),
+                "dspark": is_dspark(target.name),
                 "vision": False, "partial": True, "incomplete": None, "size_effective": part.stat().st_size,
             })
         self._local_cache = (sig, now, [dict(m) for m in out])

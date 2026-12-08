@@ -1164,3 +1164,14 @@ Reorganización aprobada por el usuario; sin funciones nuevas salvo el puente «
 - `llama.py`: `llama_help_text` solo guarda en caché una ayuda válida; un fallo puntual al ejecutar `--help` ya no marca el motor como «sin borrador» para siempre.
 - `server.py`: `_same_family` acepta un DSpark cuyo nombre base es el principio de la familia del modelo (dspark-Inkling-2-Mini vale para Inkling-2-Mini-GSQ-RCO). Test `test_dspark_draft_counts_as_same_family`.
 - Pendiente 0.48.x: «null» bajo títulos de diálogos, etiqueta «Original (enorme)» en BF16 pequeños, borradores listados como modelos de chat, botón visible de prueba Vulkan, `panels.js` cargar con `exclusive`.
+
+## 2026-12-08 · 0.48.2 (lo visto en el uso real del usuario)
+Encargos de `docs/ENCARGOS_G3.md` (1-12) y `.delegaciones/encargo_0482_c.md` (13-21), hechos por GLM 5.3 Flash y revisados por el director:
+- Interfaz: sin «null» en diálogos; DSpark fuera de los modelos de chat; «Original (BF16)»; botón «Probar con la gráfica»; procedencia de «Capas en GPU»; «Recargar ahora» al cambiar ajustes; filas de pasos sin parpadeo; razonamiento vacío oculto; indicador de carga en anillo.
+- Permisos: editar el archivo cuya ruta da el usuario (con confirmación); `open_file` (programas y scripts con el permiso de comandos y siempre confirmados); preajuste «Libertad amplia» junto a «Control total».
+- Modelos: auto = 1 modelo a la vez; capas auto según motor; contexto auto con gráfica integrada = 50 % RAM − modelo; `--cache-ram` ≤ 2 GB; menos checkpoints con contexto grande; interruptor «Visión»; mensaje claro con ErrorOutOfDeviceMemory; el fallo de borrador muestra qué dijo el motor.
+- Conectores: sin ventanas de cmd (`CREATE_NO_WINDOW`), sin relanzar en cada mensaje, aviso claro si falta Node.js.
+- Correo: `mail_save_attachments` con `unzip`, `skip_if_in` y `routes` (archivado semanal de oficiales/complementos).
+- Web: fechas en resultados y «lo último» prioriza lo reciente; `show_images` (Wikipedia/Commons) con galería.
+- Arreglo: tarjetas de `manage_models` llegaban de una en una (error «Spread syntax…»).
+- Pendiente: recortes del prompt local propuestos en el encargo 7 (~400-500 tokens); `manage_conversations` (borrar chats en bloque).
