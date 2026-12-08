@@ -54,7 +54,8 @@ def test_libertad_amplia_aplica_valores(env, monkeypatch):
     st = r.json()
     assert st["file_roots"] == [str(home)] and st["write_roots"] == [str(home)]
     assert st["ai_write"] == "ask" and st["ai_commands"] == "ask"
-    for b in ("~/AppData", "~/.ssh", ".env", ".env.*", str(DATA_DIR)):
+    import sys
+    for b in (["~/AppData"] if sys.platform == "win32" else []) + ["~/.ssh", ".env", ".env.*", str(DATA_DIR)]:
         assert b in st["blocked_paths"], f"falta {b} en las rutas protegidas"
     assert "~/missecretos" in st["blocked_paths"]          # lo que ya había se conserva
     assert st["full_control"] is False                     # no es un modo aparte: es un checkbox aparte
