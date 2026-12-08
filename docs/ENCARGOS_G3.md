@@ -261,3 +261,25 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - G3 ya tiene piezas que reutilizar: el modo automático de proveedores (`AUTO_PROVIDER`), el respaldo sin conexión y `team_delegate` para repartir en modelos de trabajo. No duplicarlas.
 
 **Pruebas.** Sustituir el ejecutable `claude` por uno falso que emita el formato de `stream-json`. Casos a cubrir: respuesta normal, sin instalar, sin sesión, cuota agotada y cancelación.
+
+## 31. Git y modo «programar» en G3 (prioritario, antes que la fase 4 del 30)
+
+**Decisión del usuario (08/12/2026).** Git es importantísimo. El usuario va a programar con G3 y quiere que G3 pueda continuar el trabajo de Claude cuando a Claude se le acabe la cuota. Git es lo que hace seguro ese relevo: cada paso queda guardado y se puede deshacer.
+
+**Hecho cuando.**
+- **Herramientas de git** de la IA (ni comandos a mano ni `run_command`), con respuestas cortas en lenguaje claro:
+  - `git_status`, `git_diff`, `git_log`: de solo lectura, sin preguntar.
+  - `git_branch` (crear y cambiar de rama) y `git_commit` (con mensaje): piden confirmación según el permiso de escritura; con «Libertad amplia» confirman una vez por conversación.
+  - `git_restore`: vuelve un archivo, o toda la carpeta, a un commit. Siempre con confirmación y mostrando lo que se perdería.
+  - `git_push`: siempre con confirmación explícita.
+- **Reglas de seguridad fijas.**
+  - Nunca `push --force`, `reset --hard` ni reescribir historial.
+  - Nunca commitear en `main` o `master` sin confirmación: por defecto, G3 crea una rama `g3/<tarea>` al empezar a editar código.
+  - Antes de un commit avisa si hay archivos sensibles (`.env`, claves, `*.pem`, tokens) o archivos enormes, y no los añade sin permiso.
+  - Un «punto de guardado» automático antes de que la IA empiece a editar, integrado con «Deshacer cambios».
+- **Panel «Cambios».** Ya existe en la interfaz: añade la lista de archivos modificados con su diff, un botón «Guardar punto» (commit con mensaje propuesto por la IA, editable) y «Volver atrás» (restore).
+- **Carpeta sin git.** G3 ofrece iniciarlo (`git init`) y dice qué es, en una frase. Si git no está instalado, lo ofrece instalar con winget.
+- **Modo «programar» en un proyecto.** Al abrir una carpeta con `AGENTS.md`, `CLAUDE.md` o `docs/HANDOFF.md`, G3 los lee al empezar y, al terminar un trabajo, propone anotar en `HANDOFF.md` qué cambió, por qué y qué queda pendiente. Así otro modelo, o Claude cuando vuelva, retoma sin perder el hilo.
+- **Comprobación al terminar.** Propone y ejecuta las pruebas del proyecto, si se conoce el comando (por ejemplo, en `AGENTS.md`), y dice el resultado con sinceridad antes de proponer el commit.
+
+**Pruebas.** Repositorios temporales con git real en `tests/`: estado y diff, commit en rama nueva, rechazo de `push --force`, detección de `.env`, restore con confirmación y carpeta sin git.
