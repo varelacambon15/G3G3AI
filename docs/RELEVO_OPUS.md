@@ -5,7 +5,7 @@ Documento para que **otra cuenta de Claude, con Opus,** continúe esta semana el
 ## 0. Primeros pasos (10 minutos)
 
 1. Abre `C:\Github\G3G3AI-ccr-0ee08766-rvyi3x` (rama `feat/opencode-integration`).
-2. Lee, en este orden: este documento, `CLAUDE.md`, `AGENTS.md` (fuente única de instrucciones del proyecto), la cola de `docs/HANDOFF.md` (entradas 0.48.1, 0.48.2 y 0.48.3) y `docs/ENCARGOS_G3.md` (encargos 22 a 32).
+2. **La sección 10 de este documento es la más reciente (noche del 08/12/2026) y manda sobre lo anterior.** Lee, en este orden: este documento, `CLAUDE.md`, `AGENTS.md` (fuente única de instrucciones del proyecto), la cola de `docs/HANDOFF.md` (entradas 0.48.1, 0.48.2 y 0.48.3) y `docs/ENCARGOS_G3.md` (encargos 22 a 32).
 3. Comprueba el estado: `git status --short`, `git log --oneline -8`. Debe haber **solo** estos archivos sin seguimiento, que **no se commitean nunca**: `.delegaciones/`, `Guia_OpenCode.pdf`, `android/.gradle/`, `docs/ENCARGO_OPENCODE_GO.md`.
 4. Lee `C:\Users\varel\.config\opencode\glm_en_uso.md` (registro de uso de GLM) antes de lanzar cualquier encargo a GLM.
 5. Saluda al usuario en español, di qué vas a hacer primero y empieza por la sección 3.
@@ -112,3 +112,49 @@ timeout 3600 opencode run --auto --agent coder --model zai-coding-plan/glm-5.3-f
 1. Actualiza `docs/HANDOFF.md`.
 2. Deja `docs/ENCARGOS_G3.md` con los encargos hechos marcados y los nuevos añadidos.
 3. Dile al usuario, en lenguaje claro: qué cambió, qué verificaste, qué falta y qué modelo y esfuerzo usaste.
+
+
+## 10. Actualización de la noche del 08/12/2026 (manda sobre lo anterior)
+
+El usuario deja el trabajo **en pausa el resto de la semana** y quiere que cualquier otro modelo pueda continuar **desde GitHub**: todo lo necesario está en este repositorio (`docs/RELEVO_OPUS.md`, `docs/HANDOFF.md`, `docs/ENCARGOS_G3.md`, `AGENTS.md`, `CLAUDE.md`). No hace falta ninguna conversación previa.
+
+### 10.1 Estado
+
+- **Publicadas:** `v0.48.0-pre` a `v0.48.4-pre`. **`v0.48.5-pre`** se publica al terminar su batería de pruebas (≈30 min) y su compilación (≈20 min): compruébalo con `gh release list --limit 3`. Si no existe, mira `git tag --sort=-creatordate | head -3` y `gh run list --limit 3`. En la 0.48.4, el trabajo de macOS fue cancelado por GitHub (relánzalo con `gh run rerun <id> --failed`); no afecta a Windows.
+- **Contenido de la 0.48.5** (detalle en `docs/HANDOFF.md`): fotos del chat bien colocadas, «Parar» que conserva lo escrito, anillo único de carga, panel de Code ajustable (Ctrl+J), etiquetas sin deformar, estado de «Libertad amplia», «Permitir siempre aquí» con Python y las plantillas de tareas (solo servidor).
+- **Rama de trabajo:** `feat/opencode-integration`. Todo subido, salvo que la 0.48.5 esté a medias.
+
+### 10.2 Encargos pendientes (todos en `docs/ENCARGOS_G3.md`)
+
+- **Plantillas de tareas (33).** El **paso A (servidor)** está hecho y revisado. Faltan el **B** (lista siempre visible en «Tareas programadas», con «Usar» que pide los campos) y el **C** (crear, editar y «Guardar como plantilla»). Referencias: `TASK_TEMPLATES`, `renderTaskTemplates` y `applyTaskTemplate` en `g3g3ai/static/js/panels.js`. Para JavaScript en un archivo largo, mejor GLM Flash que un modelo local.
+- **Hoja de ruta de Code (35)**, en 4 lotes. El usuario aún **no ha elegido el orden**; mi recomendación fue el lote 1: selector de acceso (**34**), abrir proyecto desde una URL de GitHub y detección del entorno con «Preparar entorno».
+- **Git y modo programar (31)**, **equipo por niveles (32)** y **Claude como un proveedor más (30)**: diseño primero, con Opus. Orden: 31, 32, 30.
+- **Varios chats a la vez (36)**, con el caso principal «uno en la nube y otro local».
+- **Pequeños (22 a 28):** recortar el prompt local, `manage_conversations`, foto original, «cargar al abrir», tiempo de carga, plantilla de correo (ya cubierta por el 33) y buscador múltiple sin claves.
+
+### 10.3 Datos que espera el usuario / que hay que pedirle
+
+- **MTP de Qwen4:** sus cifras con y sin MTP. **Atención:** el usuario tiene un archivo aparte, `mtp-Qwen4-35B-A3B-Q4_0.gguf` (1,1 GB). El botón «Acelerar con MTP» de la 0.48.3 busca la capa **dentro** del GGUF del modelo (`nextn_predict_layers`), así que **puede no aparecer en su Qwen4**. Pregúntale si lo ve; si no, hay que adaptar `gguf_has_mtp` y `build_cmd` para usar ese archivo (mira cómo pasa llama-server el MTP separado en su `--help`).
+- **DSpark de Inkling:** si ya arranca (el aviso de la 0.48.2 muestra lo que dice el motor).
+- **Archivado de correo:** ruta raíz, estructura de carpetas, remitentes y ejemplos de nombres (oficiales, complementos). Hace falta el portátil con las carpetas de red.
+- **Veltra** (experimento opcional) y **«Prueba lo de varios chats»**: sin hacer.
+
+### 10.4 Cómo trabaja el usuario con modelos locales (patrón a seguir)
+
+- Ejecuta **Qwen4 dentro de G3** (vista Code) en un **clon de su portátil** (`C:\Github\G3G3AI`) y le **pega encargos autocontenidos** (como los de `docs/ENCARGOS_G3.md`). El modelo trabaja en una rama `g3/<tarea>`, hace commit y, con confirmación del usuario, `git push -u origin g3/<tarea>`.
+- **El director revisa siempre:** `git fetch origin g3/<tarea>`, `git worktree add --detach <carpeta temporal> origin/g3/<tarea>`, leer el diff, ejecutar las pruebas y probar a mano los casos raros. Luego fusiona (`git merge origin/g3/<tarea>`) y corrige lo que haga falta.
+- **Resultado del primer encargo (plantillas, paso A): aprobado justo.** Bien: alcance respetado, informe honesto, pruebas que pasan. Fallos que **todos** los encargos a modelos locales deben vigilar: ignora casos que el encargo no nombra (valores por defecto, listas, el número 0), no distingue «crear» de «actualizar», y escribe textos que no usan las herramientas reales si no se le dan literalmente. **Dale siempre el texto exacto de los prompts importantes y los casos límite.**
+- El clon necesita Python y un entorno virtual para ejecutar pruebas (`python -m venv .venv`, `pip install -r requirements.txt`, `pip install pytest`). Qwen instaló dependencias en el Python global; conviene pedirle que use el `.venv`.
+
+### 10.5 Cosas del uso real que conviene saber
+
+- Con «Libertad amplia» se protege `~/AppData`; en la 0.48.5 se exime el ejecutable de `AppData/Local/Programs`. Quien tenga una versión anterior puede cambiar la línea `~/AppData` por `~/AppData/Roaming`, `~/AppData/Local/Google` y `~/AppData/Local/Microsoft` en Configuración → Permisos → «Rutas protegidas».
+- **Los miembros del equipo solo leen** (`tools`: `none`, `read` o `mail` en `g3g3ai/team.py`). Al usuario se le dieron tres textos para generar equipos con `suggest_team`: General, Código y Correo y archivo.
+- Los modelos locales fallan en cultura general y en «lo último»; las búsquedas llevan fechas desde la 0.48.2. El usuario descartó Google Imágenes y SearXNG (encargo 28).
+- **Recomendación vigente de modelos:** Inkling (≈13 tok/s respondiendo y ≈106 leyendo, con Vulkan) para el día a día; Qwen4 (≈17 y ≈235 tok/s, contexto 44 000) para lo difícil; LFM2.5 solo para respuestas rápidas.
+
+### 10.6 Al continuar
+
+1. Actualiza `docs/HANDOFF.md` al terminar cada sesión y marca en `docs/ENCARGOS_G3.md` lo hecho.
+2. Di al usuario, en español y sin jerga, qué cambió, qué verificaste, qué falta y **qué modelo y esfuerzo usaste**.
+3. Si el trabajo se delega, sigue el patrón de la sección 4 de este documento (GLM Flash, un trabajo a la vez, entrada cerrada con `< /dev/null`).
