@@ -211,3 +211,19 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - las imágenes de Bing, cuando Wikipedia no tiene foto.
 - Brave y Tavily siguen siendo opcionales, con clave.
 - Pruebas con respuestas HTML simuladas de cada buscador.
+
+## 29. MTP para Qwen4 en llama.cpp (prioritario)
+
+**Contexto.** El motor del usuario (llama-server build 13046) admite `--spec-type draft-mtp`. Qwen4-35B-A3B lleva dentro su capa MTP, así que no hace falta un modelo borrador aparte. Es la técnica que da a Veltra casi toda su ventaja, y no pierde calidad: el modelo comprueba cada palabra propuesta.
+
+**Hecho cuando.**
+- **Detección.** `llama.py` detecta si un GGUF trae capa MTP. En los metadatos aparece `nextn_predict_layers` > 0 o algo equivalente; usa el lector de metadatos que ya existe en `hardware.py`.
+- **Opción del motor.** Se comprueba que el motor tiene `--spec-type` con `draft-mtp` mediante `llama_help_text` / `draft_flags`.
+- **Ajuste por modelo.** En «Ajustes de este modelo» hay «Acelerar con MTP (predicción de varias palabras)», en automático, activado o desactivado.
+  - En automático, al pulsar «Medir velocidad» se mide con y sin MTP, como el borrador de `/api/models/local/draft`. Solo se activa si mejora un 10 % o más; si no, se guarda desactivado.
+  - Con MTP activo, `build_cmd` añade `--spec-type draft-mtp` y `--draft-max` (empieza con 3; mide también 2 y 4 si es barato).
+- **Compatibilidad con otros borradores.**
+  - MTP y un borrador DSpark o modelo borrador son excluyentes: si hay borrador, no se activa MTP.
+  - Si `--mmproj` (visión) y MTP no pueden ir juntos en esta versión del motor, se prueba la carga. Si falla, se informa de qué dijo el motor (como ya hace el borrador) y se ofrece desactivar la visión.
+- **Pruebas** con `llama_help_text` simulado y GGUF de prueba, al estilo de `tests/test_lote20c.py`: detección, comando, medición y exclusión con borrador.
+- **Resultado.** Que G3 muestre «Activado: X tok/s con MTP frente a Y sin él».
