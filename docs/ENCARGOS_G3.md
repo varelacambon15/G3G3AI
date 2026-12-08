@@ -250,6 +250,8 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - Los permisos de G3 (carpetas modificables, preguntar antes, «Libertad amplia») deben seguir mandando.
 - **Fase 3: alternativa inversa, opcional.** Guía «Usar Claude Code con los modelos de G3» (variables `ANTHROPIC_BASE_URL` y `ANTHROPIC_AUTH_TOKEN` apuntando a G3), con prueba de que el motor admite `/v1/messages`.
 
+**Corrección de enfoque (08/12/2026): nada de centralizar todo en Claude.** Claude es **un** modelo potente más, intercambiable con GLM, Nemotron Ultra u otro. La continuidad de la fase 4 no es «Claude y su respaldo»: es «si el modelo potente que hace de director se agota, entra el siguiente potente disponible». Ver el encargo 32, que define los niveles y los papeles.
+
 **Objetivo de fondo (aclarado por el usuario el 08/12/2026).** Poder trabajar desde G3 como se trabaja ahora con Claude Code: un director (Claude) que planifica, reparte y revisa. Cuando se acabe la cuota de Claude, otros modelos continúan **temporalmente**, sin perder el hilo. Por eso este encargo vuelve a ser prioritario: el selector con Claude es la base, y la continuidad es lo que lo hace útil.
 
 - **Fase 4: continuidad sin cuota.**
@@ -283,3 +285,23 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - **Comprobación al terminar.** Propone y ejecuta las pruebas del proyecto, si se conoce el comando (por ejemplo, en `AGENTS.md`), y dice el resultado con sinceridad antes de proponer el commit.
 
 **Pruebas.** Repositorios temporales con git real en `tests/`: estado y diff, commit en rama nueva, rechazo de `push --force`, detección de `.env`, restore con confirmación y carpeta sin git.
+
+
+## 32. Equipo por niveles: potentes, baratos y locales (diseño)
+
+**Decisión del usuario (08/12/2026).** G3 tiene tres tipos de modelos y no debe depender de uno solo:
+- **Potentes:** Claude (suscripción o API), GLM 5.4, Nemotron 3 Ultra… Para decidir, diseñar y revisar.
+- **Baratos:** GLM 5.3 Flash, DeepSeek Flash, modelos gratuitos de OpenCode Go, OpenRouter (`:free`) y NVIDIA. Para el volumen.
+- **Locales:** Qwen4, Inkling, Qwen3.5-9B… Gratis y privados, para lo sencillo, lo rápido y lo confidencial.
+
+**Hecho cuando.**
+- **Niveles configurables** en Configuración: cada modelo (local o de proveedor) se coloca en «Potente», «Barato» o «Local». Hay valores por defecto razonables, editables.
+- **Papeles:** director (planifica y revisa), trabajador (ejecuta encargos) y revisor. El director es cualquier modelo del nivel «Potente», no solo Claude.
+- **Enrutado por dificultad,** con la tabla que ya usa el usuario: rutina → barato o local; tarea dura → potente; lo más difícil → el mejor potente disponible. Siempre se puede forzar a mano.
+- **Escalado automático y sencillo:** dos fallos seguidos de un trabajador → sube un nivel; si un modelo potente se queda sin cuota o límite → entra el siguiente potente. G3 lo dice en voz alta, nunca en silencio.
+- **Presupuesto visible:** uso y cuota por proveedor, con avisos antes de agotarlos. Respetar las reglas del usuario: gratuitos primero, de pago al final, modelos prohibidos fuera, un solo encargo grande a la vez en GLM.
+- **Decisiones difíciles de deshacer** (estructura de guardado, API pública, publicar): solo las toma un modelo del nivel «Potente», con confirmación del usuario.
+
+**Reutilizar, no duplicar:** `g3g3ai/team.py`, `router.py`, `costs.py` y `subagent.py`, y las herramientas `team_delegate` y `suggest_team`. Revisarlos antes de diseñar.
+
+**Orden de trabajo:** primero el 31 (git y programar), luego este 32, y encima el 30 (Claude como un proveedor más).
