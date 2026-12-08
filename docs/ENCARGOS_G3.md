@@ -369,3 +369,41 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - **Permisos de Configuración,** simplificados: arriba, el mismo selector con su estado; las casillas y campos sueltos quedan bajo «Avanzado», plegados.
 - **Se aplica a la siguiente respuesta,** sin reiniciar nada ni volver arriba la página.
 - **Pruebas** con Playwright, como `tests/test_lote28_preajuste_ui.py`.
+
+
+## 35. Hoja de ruta de «Code» (programar con G3)
+
+**Petición del usuario (08/12/2026).** «Hay que trabajar mucho la parte de Code.» El objetivo: que programar con G3, con un modelo local o en la nube, sea tan cómodo como hacerlo con Claude Code, y que G3 pueda relevar a Claude cuando a este se le acabe la cuota.
+
+**Qué se vio usándolo (problemas reales, no teóricos):**
+- Cada comando pedía permiso, y con «Libertad amplia» los de Python saltaban como peligrosos y no ofrecían «Permitir siempre aquí» (arreglado en la 0.48.5).
+- El panel de la derecha era fijo (arreglado en la 0.48.5: se oculta y se redimensiona).
+- «Parar» hacía desaparecer lo escrito hasta ese momento (arreglado en la 0.48.5).
+- El panel «Cambios» decía «Aún no hay cambios» aunque la IA hubiera editado: no hay git (encargo 31).
+- Sin carpeta de proyecto, G3 intentó «leer» el repositorio desde su URL de GitHub.
+- Qwen4 no podía ejecutar las pruebas: faltaba el entorno de Python en el clon.
+- El primer mensaje en Code tarda mucho con un modelo local (muchas instrucciones y herramientas).
+
+**Lote 1 — Fricción (lo que más se nota)**
+1. Selector de acceso Seguro/Amplio/Total en el chat (encargo 34).
+2. Aprobaciones por lotes: «Permitir estos N comandos» y avisos que se agrupan en vez de uno a uno.
+3. «Abrir proyecto»: elegir carpeta, o pegar una URL de GitHub y que G3 ofrezca clonarla (con confirmación) y la use como proyecto.
+4. Detección del entorno del proyecto: lenguaje, gestor de paquetes y comando de pruebas (de `AGENTS.md`, `package.json`, `pyproject.toml`…), con un botón «Preparar entorno» que pide permiso antes de instalar nada.
+
+**Lote 2 — Git y revisión (el encargo 31, ampliado)**
+5. Herramientas y panel de git: estado, diff, rama automática `g3/<tarea>`, commit con mensaje propuesto y «Volver atrás».
+6. Revisión de cambios por trozos: aceptar o rechazar cada cambio del diff, no solo «deshacer todo».
+7. Bucle de pruebas: tras editar, ejecutar las pruebas del proyecto y mostrar el resultado con sinceridad antes de proponer el commit.
+8. Registro del proyecto: al abrir, leer `AGENTS.md` y `HANDOFF.md`; al terminar, anotar qué cambió y qué queda.
+
+**Lote 3 — Calidad con modelos locales**
+9. Mapa del repositorio: un índice corto de archivos y funciones para que el modelo no tenga que leer todo (ya existe `project_index.py`: revisarlo).
+10. Edición más robusta: que `edit_file` tolere diferencias de espacios y saltos de línea, con un mensaje claro cuando el texto no coincide, y lectura por trozos de archivos grandes.
+11. Instrucciones de Code más cortas para modelos locales (encargo 22) y un primer mensaje pre-leído al abrir la sesión.
+12. Equipo con miembros que editan (encargo 32): un modelo potente dirige y uno local o barato ejecuta, en una rama.
+
+**Lote 4 — Terminal y plan**
+13. Pestaña Terminal con historial y salida en vivo de los comandos de la IA.
+14. Pestaña Plan enlazada con la lista de tareas de la IA, con casillas que se marcan solas.
+
+**Orden recomendado:** 1, 3 y 4 (se notan desde el primer día), después el lote 2 (es lo que hace seguro el relevo) y después el 3. Cada punto se reparte en encargos pequeños para GLM Flash o Qwen4, con revisión del director.
