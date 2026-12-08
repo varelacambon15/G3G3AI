@@ -1159,3 +1159,8 @@ Reorganización aprobada por el usuario; sin funciones nuevas salvo el puente «
   muestra opciones de otras pestañas). Capturas en `tmp_capturas/` (claro/oscuro, 1280×800 y 375×812)
   revisadas: sin desbordes en móvil; corregidos un fallo de render del estado vacío de Archivos
   (`multiple`/`hidden` sin valor) y el icono sobredimensionado en botones de estados vacíos.
+
+## 2026-12-08 · 0.48.1 (arreglos rápidos)
+- `llama.py`: `llama_help_text` solo guarda en caché una ayuda válida; un fallo puntual al ejecutar `--help` ya no marca el motor como «sin borrador» para siempre.
+- `server.py`: `_same_family` acepta un DSpark cuyo nombre base es el principio de la familia del modelo (dspark-Inkling-2-Mini vale para Inkling-2-Mini-GSQ-RCO). Test `test_dspark_draft_counts_as_same_family`.
+- Pendiente 0.48.x: «null» bajo títulos de diálogos, etiqueta «Original (enorme)» en BF16 pequeños, borradores listados como modelos de chat, botón visible de prueba Vulkan, `panels.js` cargar con `exclusive`.

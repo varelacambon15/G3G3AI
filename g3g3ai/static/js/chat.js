@@ -465,6 +465,7 @@ function newChat() {
   if (typeof syncProfileSelect === "function") syncProfileSelect(null);
   renderMessages(); refreshChanges(); loadConversations(); closeSide(); $("#top-title").textContent = ""; loadQueue();
   renderTempBanner();
+  S.prewarmKey = null; schedulePrewarm();               // modelo local: lee ya instrucciones y herramientas
   if (!isMobile()) $("#input").focus();
 }
 // Chat temporal: no se lista, no se busca, no se sincroniza, no va a la memoria y se borra al salir.
@@ -1376,6 +1377,7 @@ function syncSendButton() {
   b.title = typed ? "Poner en cola (se envía al terminar)" : "Detener";
 }
 input.addEventListener("input", syncSendButton);
+input.addEventListener("input", () => { if (!S.convId && !S.attachments?.length) schedulePrewarm(); });
 
 // --- Leer en voz alta (voces del sistema) --------------------------------------------------------
 function plainForSpeech(md) {
@@ -1664,13 +1666,17 @@ function thinkBody() {
 let prewarmTimer = 0;
 function schedulePrewarm() {
   clearTimeout(prewarmTimer);
-  if (!S.attachments?.length) return;
+  // Sin adjuntos sólo en un chat nuevo y una vez: deja leídas las instrucciones y herramientas (miles de tokens)
+  // mientras escribes, para que el primer «Hola» no tenga que leerlas.
+  const base = !S.attachments?.length;
+  if (base && (S.convId || (S.prewarmKey && S.prewarmedBase === S.prewarmKey))) return;
   prewarmTimer = setTimeout(() => {
     try {
       const { provider, model } = S.modelOverride || currentModel();
       if (provider !== "local" || S.streaming) return;
       if (!S.convId && !S.prewarmKey) S.prewarmKey = Math.random().toString(36).slice(2, 12);
-      const body = { conversation_id: S.convId, attachments: S.attachments.map((a) => a.path), provider, model,
+      if (base) S.prewarmedBase = S.prewarmKey;
+      const body = { conversation_id: S.convId, attachments: (S.attachments || []).map((a) => a.path), provider, model,
         use_tools: $("#tools-toggle").checked, mode: $("#mode-select").value,
         profile: typeof profileValue === "function" ? profileValue() : null, prewarm_key: S.convId ? null : S.prewarmKey,
         ...thinkBody() };

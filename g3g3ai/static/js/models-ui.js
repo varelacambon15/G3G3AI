@@ -345,7 +345,9 @@ async function loadLocalFromPicker(item, prevValue) {
     await refreshStatus();
     if (S.loadWatch !== watch) return;
     const slot = (S.status?.llama?.slots || []).find((x) => x.model === file);
-    if (slot?.state === "ready") { S.loadWatch = null; toast(`${name}: listo`); updateModelBtn(); renderModelSelect(); return; }
+    if (slot?.state === "ready") { S.loadWatch = null; toast(`${name}: listo`); updateModelBtn(); renderModelSelect();
+      if (!S.convId && typeof schedulePrewarm === "function") schedulePrewarm();   // ya va leyendo instrucciones y herramientas
+      return; }
     if (!slot || slot.state === "error" || slot.state === "stopped") { fail(slot?.error || S.status?.llama?.error); return; }
     await new Promise((r) => setTimeout(r, 1000));
   }

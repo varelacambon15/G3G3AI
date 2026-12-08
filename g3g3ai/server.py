@@ -2766,8 +2766,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         pid = body.get("provider") or LOCAL_PROVIDER
         if pid != LOCAL_PROVIDER:
             return {"ok": True, "started": False, "reason": "no es un modelo local"}
-        if not (body.get("attachments") or []):
-            return {"ok": True, "started": False, "reason": "sin adjuntos"}
+        if not (body.get("attachments") or []) and body.get("conversation_id"):
+            return {"ok": True, "started": False, "reason": "sin adjuntos"}   # sin adjuntos sólo en un chat nuevo
         want = resolve_local_model(body.get("model") or "local")
         slot = llama.slot_of(want) if want else None
         if not (slot and slot.ready) and not (llama.ready and not want):
@@ -2861,7 +2861,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             raise HTTPException(400, "Mensaje vacío")
         if mention_profile and not text and not attach_text and not body.get("continue") and not prewarm:
             raise HTTPException(400, "Mensaje vacío: escribe algo después del perfil")
-        if prewarm and (direct_image is not None or not attach_text.strip()
+        if prewarm and (direct_image is not None or (attach_meta and not attach_text.strip())
                         or any(a.get("kind") in ("image", "pdf_scan") for a in attach_meta)):
             return {"ok": True, "started": False, "reason": "sin texto de adjunto que leer por adelantado"}
         if turn_profile and profile_web is not None:
@@ -4417,6 +4417,18 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             out.append(tok)
         return "-".join(out) or stem
 
+    def _same_family(draft: str, target: str) -> bool:
+        """¿`draft` vale como borrador de `target`? Misma familia, o un DSpark cuyo nombre base es el principio de la
+        familia del modelo («dspark-Inkling-2-Mini-Q8_0» → «inkling-2-mini» vale para «Inkling-2-Mini-GSQ-RCO-IQ3_S»)."""
+        fam_t, fam_d = _model_family(target), _model_family(draft)
+        if fam_d == fam_t:
+            return True
+        if "dspark" in draft.lower():
+            base = re.sub(r"(?i)^dspark[-_]|[-_]dspark(?=[-_.])", "", draft)
+            fam_b = _model_family(base)
+            return bool(fam_b) and (fam_t == fam_b or fam_t.startswith(fam_b + "-"))
+        return False
+
     def _clean_model_settings(body: dict, current: dict) -> dict:
         """Valida los ajustes de un modelo; vacío o «auto» quita la clave. Lanza 400 con un mensaje claro."""
         out = dict(current)
@@ -4532,7 +4544,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         fam = _model_family(m["name"])
         cands = [x["name"] for x in hub.local_models()
                  if not x["mmproj"] and not x.get("partial") and x["name"] != m["name"]
-                 and x["size"] < m["size"] and _model_family(x["name"]) == fam]
+                 and x["size"] < m["size"] and _same_family(x["name"], m["name"])]
         binary = find_llama_server(cfg["llama_server_path"])
         supported = bool(binary and await asyncio.to_thread(draft_flags, binary))
         cur = ((cfg["local_model_settings"] or {}).get(m["name"]) or {}).get("draft") or ""
@@ -4550,7 +4562,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             _save_model_settings(m["name"], st)
             return {"ok": True, "enabled": False, "message": "Borrador quitado."}
         d = _downloaded_model(draft)
-        if _model_family(d["name"]) != _model_family(m["name"]) or d["size"] >= m["size"]:
+        if not _same_family(d["name"], m["name"]) or d["size"] >= m["size"]:
             raise HTTPException(400, "El borrador debe ser un modelo más pequeño de la misma familia.")
         binary = find_llama_server(cfg["llama_server_path"])
         if not binary or not await asyncio.to_thread(draft_flags, binary):

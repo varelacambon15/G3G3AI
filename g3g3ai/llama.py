@@ -155,12 +155,15 @@ def llama_help_text(binary: str) -> str:
     if binary in _HELP_CACHE:
         return _HELP_CACHE[binary]
     try:
-        r = subprocess.run([binary, "--help"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL,
+        r = subprocess.run([binary, "--help"], capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
                            creationflags=NO_WINDOW, cwd=str(Path(binary).parent))
         text = (r.stdout or b"").decode("utf-8", "replace") + "\n" + (r.stderr or b"").decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         text = ""
-    _HELP_CACHE[binary] = text
+    # Sólo se guarda una ayuda válida: un fallo puntual (antivirus revisando el .exe la primera vez, arranque lento)
+    # no debe dejar el motor marcado para siempre como «sin borrador ni puntos de control».
+    if "--" in text and len(text) > 200:
+        _HELP_CACHE[binary] = text
     return text
 
 

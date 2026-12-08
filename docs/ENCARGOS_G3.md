@@ -1,0 +1,145 @@
+# Encargos pequeños para G3 0.48.x
+
+Para GLM 5.3 Flash (OpenCode) o para el modelo local dentro de G3 (Qwen4 / Inkling).
+Cada encargo es independiente: hazlos **de uno en uno**, en el orden de la lista.
+
+## Reglas para quien ejecute
+
+- Lee primero `AGENTS.md` (convenciones, cómo se prueba). Escribe en español los textos visibles y los comentarios.
+- Rama: trabaja en `feat/opencode-integration` o en una rama nueva a partir de ella. **No hagas commit ni push**: el director revisa el diff.
+- Toca **solo** los archivos que nombra el encargo. Si crees que hace falta otro, dilo en el informe en vez de tocarlo.
+- No instales dependencias. No toques `.env`, claves ni `C:\Users\varel\.g3g3ai`.
+- Pruebas: `.venv\Scripts\python -m pytest -q -p no:cacheprovider tests\<archivo>`. Añade una prueba por encargo cuando el cambio sea de servidor.
+- Al terminar cada encargo, informa: archivos tocados, qué cambió, qué pruebas pasaste.
+
+## 1. «null» bajo el título de los diálogos
+
+**Síntoma.** En «Ajustes de este modelo» y en «Acelerar con modelo borrador» aparece el texto `null` bajo el título y al final del diálogo.
+
+**Dónde.**
+- `g3g3ai/static/js/local-models.js`: busca `openDraftDialog` y el diálogo de ajustes.
+- El helper que construye diálogos, en `g3g3ai/static/js/core.js` (busca `function dialog` o `modal`).
+
+**Probable causa.** Se pasa `null` como hijo a `h(...)` o como subtítulo, y se pinta como texto.
+
+**Hecho cuando.** Ningún diálogo muestra `null`. Arréglalo en el helper (ignorar los hijos `null`, `undefined` y `false`), no en cada llamada.
+
+## 2. Etiqueta «Original (enorme)» en archivos BF16 pequeños
+
+**Síntoma.** Un archivo BF16 de 715 MB sale como «Original (enorme)».
+
+**Dónde.** Busca el texto `Original (enorme)` con `grep -rn "enorme" g3g3ai/`.
+
+**Hecho cuando.** La etiqueta depende también del tamaño. Por ejemplo, «Original (BF16)» si pesa menos de 4 GB y «Original (enorme)» solo si pesa más.
+
+## 3. Los borradores (DSpark) no son modelos de chat
+
+**Síntoma.** `dspark-Inkling-2-Mini-Q8_0.gguf` aparece en la lista de modelos con el botón «Cargar», y en el selector del chat.
+
+**Dónde.**
+- `g3g3ai/llama.py`: ya existe `is_dspark(path)`.
+- `g3g3ai/hub.py`: busca `local_models`.
+- `g3g3ai/static/js/local-models.js` y `models-ui.js`: la lista y el selector.
+
+**Hecho cuando.**
+- Los archivos DSpark salen en «Otros archivos» con la nota «borrador para acelerar <modelo>», sin «Cargar», y no salen en el selector del chat.
+- Siguen apareciendo como candidatos en `/api/models/local/draft`. La función `_same_family` de `server.py` ya los acepta.
+- Hay una prueba de servidor.
+
+## 4. Botón visible para probar la gráfica (Vulkan)
+
+**Síntoma.** La comparación procesador/gráfica solo está en Configuración → «Comprobar todo» → «Comparar procesador y gráfica».
+
+**Hecho cuando.**
+- En el panel Modelos, junto a «Medir velocidad» del modelo cargado, hay un botón «Probar con la gráfica». Llama al mismo endpoint que usa «Comparar procesador y gráfica»: búscalo con `grep -rn "Comparar procesador" g3g3ai/static/js`.
+- El botón muestra el resultado: «procesador X tok/s · gráfica Y tok/s».
+
+## 5. Cargar desde «Recomendados» libera el modelo anterior
+
+**Dónde.** `g3g3ai/static/js/panels.js`, cerca de la línea 648 (la carga desde Recomendados).
+
+**Hecho cuando.** Esa carga manda `exclusive: true`, igual que el selector del chat (busca `exclusive` en `models-ui.js`). Decisión del usuario: un modelo local cada vez.
+
+## 6. Valores automáticos más sensatos
+
+**Dónde.** `g3g3ai/server.py` y `g3g3ai/hardware.py`. Busca `max_loaded` o «Modelos locales cargados a la vez», y `gpu_layers` o «Capas en GPU».
+
+**Hecho cuando.**
+- «Modelos locales cargados a la vez = 0 (auto)» significa 1.
+- «Capas en GPU = auto» usa 99 si el motor elegido es Vulkan, CUDA o ROCm, y 0 si es el de procesador.
+- Hay una prueba de servidor por cada regla.
+
+## 7. Instrucciones y herramientas más cortas para modelos locales (medir primero)
+
+**Contexto.** Un «Hola» en un chat nuevo con Inkling lee unos 8 k tokens de instrucciones y herramientas. A 30 tok/s son unos 4 minutos. La 0.48.1 ya lo pre-lee al cargar el modelo y al abrir un chat nuevo, pero cuanto más corto, mejor.
+
+**Paso 1: medir.** Escribe un script en `scripts/medir_prompt_local.py` que monte el prompt de un chat nuevo local (las mismas funciones que usa `chat_turn` en `server.py`: `fixed_tools` en `tools.py`, el sistema de `agent_prompt.py` y `profiles.py`). El script imprime los caracteres por bloque: sistema, cada herramienta y total.
+
+**Paso 2: proponer.** No cambies todavía las descripciones. Escribe en el informe qué herramientas y frases se pueden acortar sin perder función, ordenadas por ahorro.
+
+**Restricción.** Las herramientas de un modelo local deben ser **fijas** dentro de una conversación (la caché A4 depende de ello). No las hagas variables por mensaje.
+
+## 8. «Capas en GPU» en dos sitios confunde
+
+**Síntoma.** El usuario puso 99 en Configuración y no cambió nada: mandaba el valor de «Ajustes de este modelo» (panel Modelos).
+
+**Hecho cuando.**
+- En «Ajustes de este modelo», el campo muestra de dónde sale el valor: «auto (usa el general: 99)» o «propio de este modelo».
+- En Configuración, bajo «Capas en GPU», aparece un aviso si algún modelo tiene un valor propio que lo anula, con su nombre.
+- Debajo del campo se indica que el cambio se aplica al recargar el modelo.
+
+## 9. Editar un archivo cuya ruta da el usuario en el mensaje
+
+**Síntoma.** El usuario escribe «actualízame C:\Users\…\Downloads\x.xlsx». La IA puede leerlo, pero no editarlo, porque Downloads no está en `write_roots`.
+
+**Hecho cuando.**
+- Si la ruta aparece **literalmente en el mensaje del usuario**, y está dentro de `file_roots` y fuera de `blocked_paths`, la escritura en **ese archivo** (no en su carpeta) se permite con confirmación: el modo «ask» de `ai_write`, aunque la carpeta no esté en `write_roots`.
+- La confirmación indica: «Vas a permitir editar <archivo> (está fuera de tus carpetas de trabajo)».
+- Antes de escribir se guarda una copia, con el mismo mecanismo de «deshacer cambios».
+
+**Dónde.** Busca `write_roots` en `g3g3ai/tools.py` y en `g3g3ai/server.py`.
+
+**Pruebas.**
+- Ruta en el mensaje: se pide confirmación y se permite.
+- Ruta no mencionada: se rechaza como hasta ahora.
+- Ruta dentro de `blocked_paths`: se rechaza siempre.
+
+## 10. Abrir un archivo o programa en el escritorio
+
+**Síntoma.** «¿Puedes abrirme Excel?» → la IA responde «no puedo».
+
+**Hecho cuando.**
+- Hay una herramienta `open_file(path)` que abre el archivo con su programa predeterminado (`os.startfile` en Windows) y pide confirmación la primera vez en cada conversación.
+- Solo acepta rutas dentro de `file_roots`. Nunca abre ejecutables (`.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.lnk`, `.msi`).
+- Para «abre Excel» sin archivo, la IA crea un .xlsx vacío y lo abre.
+
+**Ojo con la caché.** La lista de herramientas de los modelos locales es fija (`fixed_tools`). Añádela ahí y comprueba que las pruebas de `test_lote22_a4_cache.py` siguen pasando.
+
+## 11. La IA inventa la ruta de su propia base de datos
+
+**Síntoma.** Respondió que la base de datos está en «~/.local/share/g3g3ai/g3g3ai.db», una ruta de Linux, en Windows.
+
+**Hecho cuando.**
+- El sistema no da rutas internas; la IA dice simplemente que no gestiona chats.
+- Opcional, mejor: la herramienta `manage_conversations` (listar con filtros y borrar con confirmación, a la papelera si existe) responde a «borra mis chats basura».
+
+## 12. Parece colgado mientras lee resultados de herramientas
+
+**Síntoma.**
+- Tras una búsqueda web, «Leyendo el contexto… 8 k de 13 k».
+- El botón de enviar se convierte en un círculo girando, sin texto.
+- El interruptor «Aceptar ediciones» se monta encima.
+
+**Hecho cuando.**
+- La barra indica qué lee: «Leyendo 4 páginas web (5 k tokens)».
+- El botón de parar se ve como «Parar», no como un círculo girando.
+- Nada se superpone a 380 px de ancho.
+
+**Comprobar además.** Que «reaprovechó X k» aparece tras el uso de herramientas, es decir, que solo se lee lo nuevo.
+
+---
+
+**Ya hecho en 0.48.1** (no repetir):
+- caché de `--help` del motor;
+- el DSpark se acepta como borrador de la misma familia;
+- pre-lectura de instrucciones y herramientas en chat nuevo y al cargar el modelo.

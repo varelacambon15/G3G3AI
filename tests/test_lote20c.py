@@ -271,3 +271,15 @@ def test_connection_error_offers_offline_fallback(env):
     load_model(client, h)
     evs = sse(client.post("/api/chat", headers=h, json={"message": "hola", "provider": "muerto", "model": "m"}))
     assert next(e for e in evs if e["type"] == "error")["offline_fallback"]["model"] == TINY
+
+
+def test_dspark_draft_counts_as_same_family(env, monkeypatch):
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    big = _add_model(cfg, "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", 5000)
+    dsp = _add_model(cfg, "dspark-Inkling-2-Mini-Q8_0.gguf", 400)
+    _add_model(cfg, "dspark-Otro-Modelo-Q8_0.gguf", 300)
+    from g3g3ai import llama as L
+    monkeypatch.setattr(L, "llama_help_text", lambda b: HELP_OK)
+    opts = client.get(f"/api/models/local/draft?name={big.name}", headers=h).json()
+    assert opts["candidates"] == [dsp.name]

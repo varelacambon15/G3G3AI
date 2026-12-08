@@ -232,3 +232,23 @@ def test_prewarm_keeps_saved_permissions_of_conversation(env, monkeypatch):
     assert conv["id"] not in client.app.state.session_allow       # la pre-lectura no toca el registro compartido
     sse(client.post("/api/chat", headers=h, json={**body, "message": "hola"}))
     assert "run_command" in client.app.state.session_allow[conv["id"]]
+
+
+def test_prewarm_base_prompt_for_new_chat_without_attachments(env, monkeypatch):
+    """Chat nuevo sin adjuntos: se pre-leen sistema y herramientas; el envío real comparte ese prefijo."""
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    log = tmp / "peticiones.jsonl"
+    monkeypatch.setenv("FAKE_LLAMA_LOG", str(log))
+    load_model(client, h)
+    body = {"provider": "local", "model": "local", "attachments": [], "use_tools": True, "mode": "normal"}
+    assert client.post("/api/chat/prewarm", headers=h, json={**body, "prewarm_key": "b1"}).json()["started"] is True
+    pre = _wait_log(log, 1)[0]
+    r = client.post("/api/chat", headers=h, json={**body, "message": "Hola", "prewarm_key": "b1"})
+    sse(r)
+    real = _wait_log(log, 2)[1]
+    assert pre["tools"] == real["tools"] and pre["messages"][:-1] == real["messages"][:-1]
+    # en una conversación ya empezada, sin adjuntos no se pre-lee (el prefijo ya está en caché)
+    r2 = client.post("/api/chat/prewarm", headers=h,
+                     json={**body, "conversation_id": r.headers["X-Conversation-Id"]}).json()
+    assert r2["started"] is False
