@@ -436,3 +436,18 @@ El usuario quiere **un orquestador barato, sencillo y centralizado** que dirija 
 - **Supervisor incluido:** un miembro «Revisor» comprueba lo importante antes de darlo por bueno; el director no se corrige solo.
 
 - **Negarse nunca implica destruir (petición del usuario, 09/12/2026).** Si el director o un miembro no quiere hacer una tarea (por política del modelo o por criterio propio), **lo dice y lo explica, y deja todo el trabajo intacto**. Nunca borra, vacía ni «deshace» un proyecto por su cuenta. Los borrados van siempre a la papelera, nombran lo que se borra y requieren confirmación; los proyectos con git solo se tocan en una rama. El usuario decide, no el modelo, y las modificaciones de juegos para uso propio (sin conexión, un jugador o juegos antiguos) no son motivo para tirar nada.
+
+
+## 37. Borrados siempre con confirmación, también con «Control total» (prioritario, 0.48.6)
+
+**Petición del usuario (09/12/2026).** Quiere un director que no tire por tierra un proyecto ni lo borre por una decisión propia (el caso: un modelo creyó que un trabajo vulneraba la protección anti-trampas de un juego de 2013 y borró el proyecto). Ningún modelo puede garantizarlo; lo tiene que garantizar G3.
+
+**Hueco encontrado.** En `g3g3ai/sandbox.py`, `borra carpetas de forma recursiva` (`rm -r`, `Remove-Item -Recurse`, `rd /s`, `del /s`) es un aviso de la lista `WARN`. En «Automático» y en «Control total», `chat_turn`/`tool_events` (`tools.py`, bloque `must_ask`) **ignora** los avisos fuertes, así que esos comandos se ejecutan **sin preguntar**.
+
+**Hecho cuando.**
+- Una constante `DESTRUCTIVE_REASON = "borra carpetas de forma recursiva"` se añade a la lista que **fuerza la confirmación pase lo que pase**, junto a `PROTECTED_REASON` y `SENSITIVE_REASON` (la línea `if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON)) ...: must_ask = True`). Anula «Automático», «Control total», las reglas «permitir este comando siempre» y «Permitir siempre aquí».
+- El aviso nombra **qué se borra** (las rutas del comando) y dice que no se puede deshacer, salvo que la carpeta esté en git.
+- Mismo tratamiento para `del`, `rm` y `Remove-Item` sobre una carpeta de proyecto (una ruta con `.git`, o una carpeta modificable de nivel superior).
+- Opcional, después: una herramienta `trash` que mueve a `G3G3AI-papelera` (ya existe para la interfaz) y que la IA usa en lugar de borrar.
+- **Regla en las instrucciones del director:** si un modelo se niega a una tarea, lo dice y explica por qué, y no hace ninguna acción destructiva como consecuencia. G3 muestra la negativa y deja decidir al usuario si la reintenta con otro modelo.
+- **Pruebas** en `tests/`: con `full_control` activo, `Remove-Item -Recurse X`, `rm -rf X` y `rd /s /q X` piden confirmación y no ofrecen «siempre»; los comandos normales (`python`, `git status`) siguen sin preguntar.
