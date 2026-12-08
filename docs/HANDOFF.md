@@ -1192,3 +1192,6 @@ Encargos de `docs/ENCARGOS_G3.md` (1-12) y `.delegaciones/encargo_0482_c.md` (13
 - Web: fechas en resultados y «lo último» prioriza lo reciente; `show_images` (Wikipedia/Commons) con galería.
 - Arreglo: tarjetas de `manage_models` llegaban de una en una (error «Spread syntax…»).
 - Pendiente: recortes del prompt local propuestos en el encargo 7 (~400-500 tokens); `manage_conversations` (borrar chats en bloque).
+
+## 2026-12-08 · Relevo del director
+La cuenta de Claude que dirigía el proyecto se quedó sin cuota. Todo lo pendiente y cómo seguir está en `docs/RELEVO_OPUS.md`. Publicadas 0.48.1, 0.48.2 y 0.48.3; encargos 22 a 32 en `docs/ENCARGOS_G3.md`.
