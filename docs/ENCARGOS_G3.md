@@ -303,6 +303,8 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - **Presupuesto visible:** uso y cuota por proveedor, con avisos antes de agotarlos. Respetar las reglas del usuario: gratuitos primero, de pago al final, modelos prohibidos fuera, un solo encargo grande a la vez en GLM.
 - **Decisiones difíciles de deshacer** (estructura de guardado, API pública, publicar): solo las toma un modelo del nivel «Potente», con confirmación del usuario.
 
+- **Miembros que editan (pendiente, 08/12/2026).** Hoy los miembros del equipo solo leen (`tools`: `none`, `read` o `mail` en `team.py`). Para que un modelo potente dirija a uno local que **programa**, hace falta un nivel `edit`: respeta las carpetas modificables y la confirmación del usuario, trabaja en una rama de git (encargo 31) y devuelve un resumen de lo cambiado. El miembro tampoco ve la conversación del director: cada encargo debe ir completo.
+
 **Reutilizar, no duplicar:** `g3g3ai/team.py`, `router.py`, `costs.py` y `subagent.py`, y las herramientas `team_delegate` y `suggest_team`. Revisarlos antes de diseñar.
 
 **Orden de trabajo:** primero el 31 (git y programar), luego este 32, y encima el 30 (Claude como un proveedor más).
