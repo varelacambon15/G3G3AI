@@ -1200,3 +1200,10 @@ La cuenta de Claude que dirigía el proyecto se quedó sin cuota. Todo lo pendie
 - **Síntoma:** medir con borrador (que recarga el motor varias veces seguidas) daba «El puerto 8801 ya está ocupado por otro programa».
 - **Causa:** `LlamaManager.load` esperaba 1,5 s a que se liberase el puerto; un modelo grande en Windows tarda más en soltarlo.
 - **Arreglo:** espera hasta ~18 s; si sigue ocupado por un `llama-server` huérfano, lo cierra (`port_owner`, `kill_pid`); si lo ocupa otro programa, el aviso dice cuál (nombre y PID). `netstat` se interpreta sin depender del idioma de Windows. Prueba: `tests/test_lote26_puerto.py`.
+
+## 2026-12-08 · 0.48.5 (lo visto usando Code y el chat)
+- **Chat:** galería de fotos de `show_images` justo bajo su fila (antes al final del mensaje), con búsqueda de Wikipedia que desambigua («Eze, Costa Azul») y sin PDFs; «Parar» espera a que el servidor guarde la respuesta parcial (8 s como máximo) y no la hace desaparecer; un solo indicador de carga (anillo); etiquetas «Control total» y «Aceptar ediciones» sin píldoras anidadas; el porcentaje de uso del plan no se parte en dos líneas.
+- **Code:** el panel derecho se oculta (botón o Ctrl+J) y se redimensiona arrastrando su borde (se recuerda).
+- **Permisos:** «Libertad amplia» muestra su estado («ACTIVA ✓») y no vuelve arriba al aplicarse; lanzar un programa instalado en `AppData/Local/Programs` ya no cuenta como «toca rutas protegidas» (vuelve «Permitir siempre aquí» con Python).
+- **Plantillas de tareas (paso A, servidor):** `g3g3ai/task_templates.py`, `g3g3ai/automation_templates/` y rutas `/api/task-templates`. Lo hizo Qwen4 desde G3 (rama `g3/plantillas-a`) y el director lo revisó y corrigió (editar, valores por defecto, listas, el 0, id seguro, `archivar_correo` con las herramientas reales). **Falta la interfaz:** pasos B y C del encargo 33.
+- **Pendiente:** encargos 22 a 36 de `docs/ENCARGOS_G3.md`; ver `docs/RELEVO_OPUS.md`.

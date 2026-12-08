@@ -104,6 +104,15 @@ def _all_drives() -> list[Path]:
     return [Path("/")]
 
 
+_PROGRAM_EXT = (".exe", ".bat", ".cmd", ".com")
+
+
+def _is_user_program(t: str) -> bool:
+    """¿Es el ejecutable de un programa instalado para el usuario (…/appdata/local/programs/…/algo.exe)?
+    `t` ya viene normalizada (barras «/», minúsculas)."""
+    return "/appdata/local/programs/" in t and t.endswith(_PROGRAM_EXT)
+
+
 class Files:
     def __init__(self, cfg, write_override=None):
         self.cfg = cfg
@@ -212,6 +221,10 @@ class Files:
                     pass
             t = _norm_ref(e)
             if not t:
+                continue
+            # Lanzar un programa instalado para el usuario (Python, Git, Node en AppData/Local/Programs) no es
+            # tocar sus datos: solo se exime el ejecutable, no el resto de AppData.
+            if _is_user_program(t) and not any(_norm_ref(str(b)) == t for b in self.hard_blocked()):
                 continue
             hit = None
             for b in paths:

@@ -451,6 +451,7 @@ function setView(v, keepConv = false) {
   if (v === "chat" || v === "code") S.code = v === "code";
   else S.code = false;
   document.body.classList.toggle("code-mode", S.code);
+  syncCodePanelBtn();
   $("#new-chat").lastChild.textContent = S.code ? " Nueva sesión de Code" : " Nueva conversación";
   $("#conv-search").placeholder = S.code ? "Buscar sesiones de Code…" : "Buscar conversaciones…";
   if (!keepConv && (v === "chat" || v === "code") && S.conv && convSpace(S.conv) !== v) openSpaceConv();
@@ -501,3 +502,59 @@ $("#scrim").addEventListener("click", closeSide);
 $("#top-new").addEventListener("click", () => { setView(S.code ? "code" : "chat", true); newChat(); });
 if (store.get("collapsed", false)) document.body.classList.add("side-collapsed");
 $$("dialog [data-close]").forEach((b) => b.addEventListener("click", () => b.closest("dialog").close()));
+
+// --- Panel de Code: mostrar/ocultar (botón de la barra o Ctrl+J) y ancho a medida (arrastrar su borde izquierdo) ---
+const CODE_W = { min: 260, def: 360 };
+function codePanelMax() { return Math.max(CODE_W.min + 40, Math.round(window.innerWidth * 0.6)); }
+function setCodePanelWidth(w, save = true) {
+  const v = Math.min(codePanelMax(), Math.max(CODE_W.min, Math.round(w)));
+  document.documentElement.style.setProperty("--code-w", v + "px");
+  if (save) store.set("code_panel_w", v);
+  return v;
+}
+function syncCodePanelBtn() {
+  const btn = $("#code-panel-btn"); if (!btn) return;
+  const hidden = document.body.classList.contains("code-panel-hidden");
+  btn.classList.toggle("hidden", !S.code);
+  btn.setAttribute("aria-pressed", String(!hidden));
+  btn.title = (hidden ? "Mostrar" : "Ocultar") + " el panel de Code (Ctrl+J)";
+}
+function toggleCodePanel(force) {
+  const hide = typeof force === "boolean" ? !force : !document.body.classList.contains("code-panel-hidden");
+  document.body.classList.toggle("code-panel-hidden", hide);
+  store.set("code_panel_hidden", hide ? "1" : "");
+  syncCodePanelBtn();
+}
+(function initCodePanel() {
+  const saved = Number(store.get("code_panel_w", 0));
+  if (saved) setCodePanelWidth(saved, false);
+  if (store.get("code_panel_hidden", "")) document.body.classList.add("code-panel-hidden");
+  $("#code-panel-btn")?.addEventListener("click", () => toggleCodePanel());
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "j" && S.code) {
+      e.preventDefault(); toggleCodePanel();
+    }
+  });
+  const bar = $("#code-resizer"), panel = $("#code-panel");
+  if (!bar || !panel) return;
+  bar.addEventListener("pointerdown", (e) => {
+    e.preventDefault(); bar.setPointerCapture(e.pointerId);
+    bar.classList.add("drag"); document.body.classList.add("code-resizing");
+    const move = (ev) => setCodePanelWidth(window.innerWidth - ev.clientX, false);
+    const up = () => {
+      bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up);
+      bar.classList.remove("drag"); document.body.classList.remove("code-resizing");
+      setCodePanelWidth(panel.getBoundingClientRect().width);
+    };
+    bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up);
+  });
+  bar.addEventListener("dblclick", () => setCodePanelWidth(CODE_W.def));
+  bar.addEventListener("keydown", (e) => {   // con el teclado: flechas ← → (Mayús = más rápido)
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const step = e.shiftKey ? 80 : 20, w = panel.getBoundingClientRect().width;
+    setCodePanelWidth(e.key === "ArrowLeft" ? w + step : w - step);
+  });
+  window.addEventListener("resize", () => { const w = panel.getBoundingClientRect().width; if (w) setCodePanelWidth(w, false); });
+  syncCodePanelBtn();
+})();
