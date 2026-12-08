@@ -1,0 +1,22 @@
+{
+  "id": "archivar_correo",
+  "name": "Archivar adjuntos del correo",
+  "description": "Guarda los adjuntos del correo en carpetas organizadas",
+  "category": "correo",
+  "kind": "daily",
+  "when": "09:00",
+  "days": [1, 4],
+  "what": "edit",
+  "write_roots": "{{carpeta_destino}}",
+  "prompt": "Busca los correos con adjuntos recibidos desde la última ejecución. Para cada adjunto, guárdalo en la carpeta de destino organizada por fecha (AAAA-MM) y nombre del remitente. Si el adjunto es un documento (PDF, Word, Excel), renómbralo con el asunto del correo y la fecha. Al final, hazme un resumen de cuántos adjuntos archivaste y en qué carpetas.",
+  "fields": [
+    {
+      "key": "carpeta_destino",
+      "label": "Carpeta de destino",
+      "type": "folder",
+      "default": "",
+      "help": "Carpeta donde guardar los adjuntos archivados",
+      "required": true
+    }
+  ]
+}
