@@ -158,3 +158,26 @@ El usuario deja el trabajo **en pausa el resto de la semana** y quiere que cualq
 1. Actualiza `docs/HANDOFF.md` al terminar cada sesión y marca en `docs/ENCARGOS_G3.md` lo hecho.
 2. Di al usuario, en español y sin jerga, qué cambió, qué verificaste, qué falta y **qué modelo y esfuerzo usaste**.
 3. Si el trabajo se delega, sigue el patrón de la sección 4 de este documento (GLM Flash, un trabajo a la vez, entrada cerrada con `< /dev/null`).
+
+
+## 11. Plan de continuidad: qué hacer si el director se queda sin cuota (09/12/2026)
+
+**Problema (dicho por el usuario):** si el director (Claude, con cuota de suscripción) se queda sin uso, todo se paraliza. **Objetivo:** que otro modelo tome el relevo en minutos y sin perder nada.
+
+**Qué hace posible el relevo (ya hecho):** todo el estado está en este repositorio (`docs/RELEVO_OPUS.md`, `docs/HANDOFF.md`, `docs/ENCARGOS_G3.md`, `AGENTS.md`, `CLAUDE.md`), subido a GitHub. Ningún dato importante vive solo en una conversación.
+
+**Directores de reserva, de más a menos recomendable:**
+1. **Otra cuenta de Claude** (como esta).
+2. **Un director de pago por uso, sin corte por ventanas:** clave de API de Anthropic, OpenAI o Gemini, o una sola clave de OpenRouter con crédito (da acceso a casi todos). Pago por uso = no se paraliza, solo se agota el crédito; ponerle un límite mensual.
+3. **GLM 5.4 con el plan de Z.ai** (cuidado con su cuota: ver `glm_en_uso.md`).
+4. **Modelo local (Qwen4)** para lo ligero.
+
+**Cómo hacerlo hoy, a mano:** en G3 (vista Code, con la carpeta del repositorio como proyecto), elegir el director de reserva y pegarle:
+
+```
+Eres el nuevo director técnico de G3. Lee docs/RELEVO_OPUS.md (la sección 10 y la 11 mandan), después CLAUDE.md, AGENTS.md y docs/HANDOFF.md. Responde en español. Antes de tocar nada, dime en 5 líneas qué estado tiene el proyecto y qué vas a hacer primero. Trabaja en una rama (g3/<tarea>), no hagas commit ni push sin que yo lo confirme, no borres nada sin avisar, y al terminar actualiza docs/HANDOFF.md y dime qué modelo y esfuerzo has usado.
+```
+
+Antes de empezar, hacer `git pull` en el clon para tener la última versión de los documentos.
+
+**Pendiente de programar** (encargos 30, 32 y 34): el relevo **automático** dentro de G3 (detectar la cuota agotada, pasar al siguiente director de una lista, avisar y dejar anotado lo hecho), para que no haga falta ningún paso manual.
