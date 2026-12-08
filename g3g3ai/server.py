@@ -1691,6 +1691,41 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         task_store.mark_seen()
         return {"ok": True}
 
+    # --- Plantillas de tareas programadas ---------------------------------------------------------
+    from . import task_templates
+
+    @app.get("/api/task-templates")
+    async def task_templates_list():
+        """Lista todas las plantillas (incluidas + usuario)."""
+        return {"templates": task_templates.list_all()}
+
+    @app.post("/api/task-templates")
+    async def task_templates_save(body: dict):
+        """Guarda una plantilla del usuario. Si el id es de una incluida, crea una copia."""
+        try:
+            return task_templates.save(body)
+        except task_templates.TemplateError as e:
+            raise HTTPException(400, str(e))
+
+    @app.delete("/api/task-templates/{tid}")
+    async def task_templates_delete(tid: str):
+        """Borra una plantilla del usuario. Las incluidas no se pueden borrar."""
+        try:
+            deleted = task_templates.delete(tid)
+            if not deleted:
+                raise HTTPException(404, "Plantilla no encontrada")
+            return {"ok": True}
+        except task_templates.TemplateError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/task-templates/{tid}/fill")
+    async def task_templates_fill(tid: str, body: dict):
+        """Rellena una plantilla sustituyendo {{clave}} por los valores."""
+        try:
+            return task_templates.fill(tid, body.get("values", {}))
+        except task_templates.TemplateError as e:
+            raise HTTPException(400, str(e))
+
     @app.get("/api/daily-brief")
     async def daily_brief():
         """Resumen de hoy de la tarea «Resumen de mi día», para la tarjeta de la portada del chat."""
