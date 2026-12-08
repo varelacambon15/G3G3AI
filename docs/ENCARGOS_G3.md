@@ -1,5 +1,7 @@
 # Encargos pequeños para G3 0.48.x
 
+> **Estado (08/12/2026):** los encargos 1 a 21 están hechos y publicados en la 0.48.2. Siguen pendientes los de la sección «Siguientes encargos» del final.
+
 Para GLM 5.3 Flash (OpenCode) o para el modelo local dentro de G3 (Qwen4 / Inkling).
 Cada encargo es independiente: hazlos **de uno en uno**, en el orden de la lista.
 
@@ -143,3 +145,55 @@ Cada encargo es independiente: hazlos **de uno en uno**, en el orden de la lista
 - caché de `--help` del motor;
 - el DSpark se acepta como borrador de la misma familia;
 - pre-lectura de instrucciones y herramientas en chat nuevo y al cargar el modelo.
+
+
+---
+
+# Siguientes encargos (después de la 0.48.2)
+
+Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GLM 5.3 Flash. Cada uno es pequeño y va en una rama nueva a partir de `feat/opencode-integration` (por ejemplo `g3/22-recorte-prompt`). Las reglas de arriba siguen valiendo: sin commit ni push, solo los archivos nombrados y un informe al final.
+
+## 22. Recortar las instrucciones del modelo local
+
+**Contexto.** El script `scripts/medir_prompt_local.py` (`--todo`) mide unos 8.091 caracteres (~2.000 tokens) con el perfil por defecto.
+
+**Qué recortar,** por orden de ahorro, sin perder función:
+1. La descripción de `propose_options`: de 737 a ~350 caracteres.
+2. El bloque «Cómo trabajar con herramientas» de `agent_prompt.py`: de 1.245 a ~800, fusionando reglas repetidas.
+3. El párrafo de Blender en «## Entorno»: llévalo a la primera vez que se use Blender.
+4. `edit_file`: de 524 a ~330.
+5. `read_table`: de 415 a ~280.
+6. `compare_dirs`: de 400 a ~180.
+7. La nota de búsqueda web: de 325 a ~160.
+
+**Hecho cuando.**
+- El script mide al menos 1.500 caracteres menos.
+- Pasan `tests/test_lote22_a4_cache.py` y `tests/test_app.py`.
+- La lista de herramientas sigue siendo fija por conversación.
+
+## 23. `manage_conversations`: listar y borrar chats en bloque
+
+**Hecho cuando.**
+- La herramienta tiene dos acciones:
+  - `list`: con filtros por texto, antigüedad (más de N días), número de mensajes como máximo y sin estrella ni fijado.
+  - `delete`: con confirmación que muestra cuántos chats y sus títulos; nunca borra chats fijados ni con estrella.
+- El borrado va a la papelera si existe y, si no, pide doble confirmación.
+- Hay pruebas en `tests/`.
+
+## 24. Abrir la foto original
+
+**Hecho cuando.** En la galería de `show_images`, al pulsar una miniatura se abre la imagen original. El evento lleva un campo `full` además de la miniatura.
+
+## 25. «Cargar este modelo al abrir G3»
+
+**Hecho cuando.**
+- «Ajustes de este modelo» tiene una casilla para cargarlo al arrancar G3. Solo un modelo puede tenerla.
+- Al arrancar, G3 lo carga en segundo plano y deja leídas las instrucciones y herramientas (pre-lectura de chat nuevo).
+
+## 26. Medir el tiempo de carga de un modelo
+
+**Hecho cuando.** En el registro y en «Comprobar todo» se separa el tiempo de lectura de disco del tiempo de copia a la gráfica, a partir de las líneas de tiempo de `llama-server.log`.
+
+## 27. Tarea de archivado semanal de correo
+
+**Hecho cuando.** Hay una plantilla en `docs/plantillas/archivado_correo.md` con el encargo de la tarea programada, usando `mail_save_attachments` con `unzip`, `skip_if_in` y `routes`. Los valores van marcados entre < >.
