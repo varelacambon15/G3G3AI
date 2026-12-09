@@ -758,7 +758,7 @@ function loadModelInfo() {
   if (!modelInfoLoading) modelInfoLoading = api("/api/models/info").then((d) => (MS.info = d || {})).catch(() => (MS.info = {}));
   return modelInfoLoading;
 }
-const fmtTok = (n) => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)} M` : n >= 1000 ? `${Math.round(n / 1000)} k` : String(n);
+const fmtTokM = (n) => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)} M` : n >= 1000 ? `${Math.round(n / 1000)} k` : String(n);  // P9: renombrado; «fmtTok» ya existia en chat.js y chocaba
 const fmtPrice = (v) => v == null ? "?" : v === 0 ? "gratis" : `$${v < 0.1 ? v.toFixed(3) : v < 10 ? v.toFixed(2) : v.toFixed(0)}`;
 function modelInfoCard(m) {
   const i = (MS.info || {})[m.value] || {};
@@ -782,7 +782,7 @@ function modelInfoCard(m) {
     if (i.cache_read != null) facts.push(["Caché", `${fmtPrice(i.cache_read)} por millón al releer contexto repetido`]);
     if (i.peak) facts.push(["Horas punta", "puede costar más en ciertas franjas"]);
   }
-  if (i.ctx) facts.push(["Contexto", `${fmtTok(i.ctx)} tokens` + (i.out_max ? ` · respuesta hasta ${fmtTok(i.out_max)}` : "")]);
+  if (i.ctx) facts.push(["Contexto", `${fmtTokM(i.ctx)} tokens` + (i.out_max ? ` · respuesta hasta ${fmtTokM(i.out_max)}` : "")]);
   const can = [i.vision ? "imágenes" : null, i.pdf ? "PDF" : null, i.tools ? "herramientas" : null, i.reasoning ? "razona" : null].filter(Boolean);
   if (can.length) facts.push(["Admite", can.join(" · ")]);
   if (i.go) {
