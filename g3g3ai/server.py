@@ -65,6 +65,26 @@ AUTO_PROVIDER = "auto"
 MAX_MESSAGE_CHARS = 200_000     # tope de un mensaje de texto: evita llenar la base y el contexto sin querer
 
 
+MAX_RUNS_CLOUD = 3              # chats simultáneos con modelos en la nube
+MAX_RUNS_LOCAL = 1              # ... y con el modelo local (sólo uno a la vez en esta máquina)
+
+
+def concurrency_block(runs: dict, pid: str, cid: str | None) -> str | None:
+    """Tope de generaciones simultáneas: máximo 3 en la nube + 1 en local (4 en total), como en Claude.
+
+    La conversación que se reenvía (cid) no cuenta: su run anterior se cancela al crear el nuevo.
+    Devuelve el mensaje de bloqueo, o None si se puede generar."""
+    act = [r for r in runs.values() if not r.get("done") and (not cid or r.get("cid") != cid)]
+    if pid == LOCAL_PROVIDER:
+        if any(r.get("provider") == LOCAL_PROVIDER for r in act):
+            return ("Ya hay una respuesta en curso con el modelo local y esta máquina sólo puede "
+                    "trabajar con un modelo local a la vez. Espera a que termine o cambia a un modelo en la nube.")
+    elif sum(1 for r in act if r.get("provider") != LOCAL_PROVIDER) >= MAX_RUNS_CLOUD:
+        return ("Ya hay 3 respuestas en curso con modelos en la nube (máximo simultáneo). "
+                "Espera a que termine alguna o detén una respuesta.")
+    return None
+
+
 def sse(obj: dict) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
@@ -1867,7 +1887,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             raise HTTPException(404, "No existe el proyecto")   # antes de guardar nada
         try:
             t = team.clean_saved({"id": prop.get("id"), "name": body.get("name") or prop.get("name"),
-                                  "members": [{k: m.get(k) for k in ("id", "name", "role", "model", "tools", "timeout_min")}
+                                  "members": [{k: m.get(k) for k in ("id", "name", "role", "model", "tools", "timeout_min", "fallback")}
                                               for m in prop.get("members") or []]})
         except ValueError as e:
             raise HTTPException(400, str(e))
@@ -2736,6 +2756,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             return False
         return "model" in m or "isn't included" in m or "is not included" in m or "does not exist" in m
 
+    def _looks_like_quota(msg: str) -> bool:
+        """¿El error del proveedor es de cuota/rate-limit (429 o textos de límite), en vez de otra caída?"""
+        m = (msg or "").lower()
+        return "429" in m or any(x in m for x in ("quota", "rate limit", "rate-limited", "exceeded",
+                                                  "insufficient", "too many requests", "limit reached"))
+
     async def local_complete(prompt: str) -> str:
         p = provider_for(LOCAL_PROVIDER)
         try:
@@ -2971,6 +2997,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 elif want_path:
                     autoload = want_path   # hay otro modelo cargado: cargar el pedido
             candidates = [(pid, model, None)]
+        if not prewarm:
+            block = concurrency_block(RUNS, pid, cid)
+            if block:
+                raise HTTPException(429, block)
         if pid != AUTO_PROVIDER and not prewarm:
             bs = costs.budget_block(cfg, db, pid, model)
             if bs["blocked"]:
@@ -3136,22 +3166,26 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         text = ""
                         usage = {"in": 0, "out": 0, "cost": 0.0, "reported": False}
                         progress("empezando")
-                        async for ev in chat_stream(provider_for(_pid), _model, msgs, opts, sub):
-                            if ev["type"] == "content":
-                                text += ev["text"]
-                            elif ev["type"] == "retract" and text.endswith(ev["text"]):
-                                text = text[: len(text) - len(ev["text"])]
-                            elif ev["type"] == "usage":
-                                usage["in"] += ev.get("input") or 0
-                                usage["out"] += ev.get("output") or 0
-                                if ev.get("cost") is not None:
-                                    usage["cost"] += ev["cost"]
-                                    usage["reported"] = True
-                            elif ev["type"] == "tool_call":
-                                progress(team.tool_phrase(ev.get("name", ""), ev.get("args")), tool=ev.get("name"))
+                        try:
+                            async for ev in chat_stream(provider_for(_pid), _model, msgs, opts, sub):
+                                if ev["type"] == "content":
+                                    text += ev["text"]
+                                elif ev["type"] == "retract" and text.endswith(ev["text"]):
+                                    text = text[: len(text) - len(ev["text"])]
+                                elif ev["type"] == "usage":
+                                    usage["in"] += ev.get("input") or 0
+                                    usage["out"] += ev.get("output") or 0
+                                    if ev.get("cost") is not None:
+                                        usage["cost"] += ev["cost"]
+                                        usage["reported"] = True
+                                elif ev["type"] == "tool_call":
+                                    progress(team.tool_phrase(ev.get("name", ""), ev.get("args")), tool=ev.get("name"))
+                        except (ProviderError, httpx.HTTPError, RuntimeError) as e:
+                            progress("falló", done=True, state="failed")
+                            return f"Informe del ayudante: falló ({e}); no se aplicó nada."
                         if not usage["reported"] and (usage["in"] or usage["out"]):
                             usage["cost"] = costs.cost_of(cfg, _pid, _model, usage["in"], usage["out"]) or 0.0
-                        emit_progress({"type": "member_usage", "name": label, "in": usage["in"], "out": usage["out"],
+                        emit_progress({"type": "member_usage", "name": label, "provider": _pid, "model": _model, "in": usage["in"], "out": usage["out"],
                                        "cost": round(usage["cost"] or 0.0, 6), "secs": round(time.time() - started, 1)})
                         report = text.strip()[-8000:] or "(el ayudante no devolvió nada)"
                         if not write:
@@ -3203,17 +3237,26 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         emit_progress({"type": "member_progress", "name": name, "text": text,
                                        "secs": round(time.time() - started, 1), **extra})
 
-                    # Modelo disponible: si no, se reintenta UNA vez con el del director y se dice en el informe.
+                    # Cadena de respaldo: el modelo del miembro y sus fallbacks; el del director sólo como
+                    # último recurso y únicamente si el fallo fue «modelo inexistente» (nunca por cuota).
                     note = ""
-                    problem = _member_model_problem(mpid, mmodel)
-                    if problem:
+                    raw_fb = m.get("fallback") or []
+                    if isinstance(raw_fb, str):
+                        raw_fb = [raw_fb]
+                    fb = [tuple(x.split("::", 1)) for x in raw_fb if isinstance(x, str) and "::" in x]
+                    chain = [(mpid, mmodel)] + fb
+                    uniq = []
+                    for cand in chain:
+                        if cand not in uniq:
+                            uniq.append(cand)
+                    chain = uniq
+
+                    def _dir_cand() -> tuple[str, str] | None:
                         dpid, dmodel = tc.chat_provider, tc.chat_model
-                        if dpid and dmodel and f"{dpid}::{dmodel}" != m["model"] and not _member_model_problem(dpid, dmodel):
-                            note = f"({name} usó {dmodel} porque {mmodel} ya no está disponible: {problem}.)\n"
-                            mpid, mmodel = dpid, dmodel
-                        else:
-                            progress("sin modelo disponible", done=True)
-                            return f"{name} no pudo trabajar: {problem}."
+                        if (dpid and dmodel and f"{dpid}::{dmodel}" != m["model"]
+                                and not _member_model_problem(dpid, dmodel)):
+                            return dpid, dmodel
+                        return None
 
                     async def call(pid: str, model: str) -> tuple[str, dict]:
                         sub = None
@@ -3255,20 +3298,40 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         progress("empezando")
                         return await asyncio.wait_for(call(pid, model), minutes * 60)
 
+                    async def run_chain() -> tuple[str, dict]:
+                        nonlocal note, mpid, mmodel
+                        last_err = None
+                        last_reason = None
+                        n = len(chain)
+                        for i, (pid, model) in enumerate(chain):
+                            prob = _member_model_problem(pid, model)
+                            if prob:
+                                last_reason = f"{model}: {prob}"
+                                continue
+                            mpid, mmodel = pid, model   # el modelo que se usa de verdad (para el informe y el coste)
+                            try:
+                                return await once(pid, model)
+                            except (ProviderError, httpx.HTTPError, RuntimeError) as e:
+                                s = str(e)
+                                if not (_looks_like_quota(s) or _looks_like_missing_model(s)):
+                                    raise
+                                last_err = e
+                                last_reason = f"{model} falló: {s[:140]}"
+                                if i + 1 < n:
+                                    note += f"({name} usó otro modelo porque {last_reason}.)\n"
+                        # Último recurso: el director, sólo si el motivo no fue cuota (modelo inexistente o no disponible).
+                        if last_err is None or _looks_like_missing_model(str(last_err)):
+                            dc = _dir_cand()
+                            if dc:
+                                note += f"({name} usó {dc[1]} porque {last_reason or 'su modelo no estaba disponible'}.)\n"
+                                mpid, mmodel = dc
+                                return await once(*dc)
+                        if last_err:
+                            raise last_err
+                        raise ProviderError(f"ningún modelo disponible para {name}")
+
                     try:
-                        try:
-                            text, usage = await once(mpid, mmodel)
-                        except (ProviderError, httpx.HTTPError, RuntimeError) as e:
-                            # Un 400/404 de «modelo inexistente» se reintenta con el del director, como el aviso previo.
-                            dpid, dmodel = tc.chat_provider, tc.chat_model
-                            if (_looks_like_missing_model(str(e)) and dpid and dmodel
-                                    and f"{dpid}::{dmodel}" != f"{mpid}::{mmodel}"
-                                    and not _member_model_problem(dpid, dmodel)):
-                                note += (f"({name} usó {dmodel} porque {mmodel} falló: {str(e)[:160]}.)\n")
-                                mpid, mmodel = dpid, dmodel
-                                text, usage = await once(mpid, mmodel)
-                            else:
-                                raise
+                        text, usage = await run_chain()
                     except asyncio.TimeoutError:
                         progress(f"sin respuesta en {minutes} min", done=True, state="timeout")
                         return f"{name} sin respuesta en {minutes} min (se canceló; su modelo puede estar saturado)."
@@ -3279,7 +3342,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         return f"{name} falló: {str(e)[:300]}"
                     if not usage["reported"] and (usage["in"] or usage["out"]):
                         usage["cost"] = costs.cost_of(cfg, mpid, mmodel, usage["in"], usage["out"]) or 0.0
-                    emit_progress({"type": "member_usage", "name": name, "in": usage["in"], "out": usage["out"],
+                    emit_progress({"type": "member_usage", "name": name, "provider": mpid, "model": mmodel, "in": usage["in"], "out": usage["out"],
                                    "cost": round(usage["cost"] or 0.0, 6), "secs": round(time.time() - started, 1)})
                     progress("terminado", done=True, state="done")
                     return (note + f"Informe de {name} ({mmodel}):\n"
@@ -3614,6 +3677,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                 save_partial()
                             elif ev["type"] == "reasoning":
                                 reasoning += ev["text"]
+                            elif ev["type"] == "retract_reasoning":
+                                reasoning = ""
                             elif ev["type"] in ("tool_call", "tool_result", "approval"):
                                 if ev["type"] == "tool_call":
                                     ev["at"] = len(content)   # dónde iba el texto: el chat ordena texto y tarjetas
@@ -3748,6 +3813,11 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                cid)
             yield sse({"type": "done", **stats})
 
+        # Tope de chats simultáneos (1 local + 3 nube): cada conversación tiene su propio run, así que
+        block = concurrency_block(RUNS, pid, cid)
+        if block:
+            raise HTTPException(429, block)
+
         # La generación vive en su propia tarea: si el navegador se desconecta, sigue hasta el final y se guarda.
         prune_runs()
         previous = RUNS.get(cid)
@@ -3756,7 +3826,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         run = {"seq": 0, "events": deque(maxlen=5000), "done": False, "task": None,
                "started": time.time(), "finished": 0.0, "changed": asyncio.Event(),
                "title": conv["title"], "text": "", "text_seq": 0, "temp": conv.get("kind") == "temp",
-               "viewers": 0, "deleted": False}
+               "viewers": 0, "deleted": False, "cid": cid, "provider": pid}
         RUNS[cid] = run
 
         def signal() -> None:

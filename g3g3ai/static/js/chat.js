@@ -46,7 +46,8 @@ syncCodeSheetButton();
 $$("[data-ctab]").forEach((b) => b.addEventListener("click", () => {
   codeState.tab = b.dataset.ctab;
   $$("[data-ctab]").forEach((x) => x.classList.toggle("active", x === b));
-  ["changes", "term", "plan"].forEach((n) => $("#ctab-" + n).classList.toggle("hidden", n !== codeState.tab));
+  ["changes", "term", "plan", "team"].forEach((n) => $("#ctab-" + n).classList.toggle("hidden", n !== codeState.tab));
+  if (codeState.tab === "team") renderTeamPanel();
 }));
 $("#code-dir-set").addEventListener("click", async () => {
   const dir = $("#code-dir").value.trim();
@@ -113,6 +114,103 @@ function renderCodePanel(live) {
   const withTodos = (S.conv?.messages || []).filter((m) => m.role === "assistant" && m.meta?.todos);
   const todos = live?.todos?.length ? live.todos : (withTodos.length ? withTodos[withTodos.length - 1].meta.todos : []);
   plan.append(todos.length ? todoCard(todos) : h("p", { class: "muted" }, "Cuando la tarea sea larga, la IA mostrará aquí su plan y lo irá marcando."));
+  renderTeamPanel(live);
+}
+function fmtTok(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); }
+// Pestaña «Equipo» del panel de Code: quién está trabajando ahora mismo y cuánto se consume
+// (delegaciones en curso, consumo del mes por proveedor y límites de cada proveedor).
+function renderTeamPanel(live) {
+  const box = $("#ctab-team"); if (!box) return;
+  const members = new Map();
+  const take = (tools) => {
+    for (const t of tools || []) {
+      if (t.type === "member_progress") {
+        const m = members.get(t.name) || { name: t.name, text: "", secs: 0, state: "running", usage: null };
+        m.text = t.text || m.text; m.secs = t.secs || m.secs;
+        if (t.done) m.state = t.state || "done";
+        members.set(t.name, m);
+      } else if (t.type === "member_usage") {
+        const m = members.get(t.name) || { name: t.name, text: "", secs: 0, state: "done", usage: null };
+        m.usage = t; m.secs = t.secs || m.secs; m.provider = t.provider; m.model = t.model;
+        members.set(t.name, m);
+      }
+    }
+  };
+  for (const m of S.conv?.messages || []) if (m.role === "assistant") take(m.meta?.tools);
+  if (live?.tools) take(live.tools);
+  const list = [...members.values()];
+  const running = list.filter((m) => m.state === "running");
+  box.innerHTML = "";
+  box.append(h("h4", { class: "team-h" }, `Equipo en curso (${running.length})`));
+  if (!running.length) box.append(h("p", { class: "muted" }, S.streaming ? "El director está trabajando; ningún miembro está delegado ahora mismo." : "Ningún miembro está trabajando ahora mismo."));
+  for (const m of running) {
+    const u = m.usage;
+    box.append(h("div", { class: "team-member running" },
+      h("div", { class: "team-head" }, h("b", {}, m.name),
+        h("span", { class: "muted" }, [m.provider && m.provider !== "local" ? m.provider : "", m.model || ""].filter(Boolean).join(" · ") || "miembro")),
+      h("div", {}, m.text || "Trabajando…"),
+      h("div", { class: "muted small" }, `${Math.round(m.secs || 0)} s` + (u ? ` · ↓ ${fmtTok(u.in)} ↑ ${fmtTok(u.out)} · ${money(u.cost || 0)}` : ""))));
+  }
+  if (list.length) {
+    box.append(h("h4", { class: "team-h" }, "Delegaciones de esta conversación"));
+    for (const m of list.slice(-8)) {
+      if (m.state === "running") continue;
+      const u = m.usage;
+      box.append(h("div", { class: "team-member" + (m.state === "failed" ? " failed" : "") },
+        h("div", { class: "team-head" }, h("b", {}, m.name), h("span", { class: "muted" }, m.state === "failed" ? "falló" : "terminado")),
+        h("div", { class: "muted small" }, `${Math.round(m.secs || 0)} s` + (u ? ` · ↓ ${fmtTok(u.in)} ↑ ${fmtTok(u.out)} · ${money(u.cost || 0)}` : ""))));
+    }
+  }
+  const lastA = [...(S.conv?.messages || [])].reverse().find((m) => m.role === "assistant" && m.meta?.usage);
+  if (lastA?.meta?.usage) {
+    const u = lastA.meta.usage;
+    box.append(h("h4", { class: "team-h" }, "Última respuesta"),
+      h("p", { class: "muted small" }, `↓ ${fmtTok(u.in)} ↑ ${fmtTok(u.out)} tokens · ${money(u.cost)}`));
+  }
+  box.append(h("h4", { class: "team-h" }, "Consumo este mes"));
+  const st = codeState.teamUsage;
+  if (!st?.data) box.append(h("p", { class: "muted" }, "Consultando consumo…"));
+  else {
+    const provs = st.data.providers || {};
+    const names = Object.keys(provs).sort((a, b) => (provs[b].cost || 0) - (provs[a].cost || 0));
+    if (!names.length) box.append(h("p", { class: "muted" }, "Sin consumo registrado este mes."));
+    for (const pid of names) {
+      const p = provs[pid];
+      const nm = (S.providers || []).find((x) => x.id === pid)?.name || pid;
+      box.append(h("div", { class: "team-row" }, h("span", {}, nm), h("span", { class: "muted" }, `${p.calls} resp. · ${money(p.cost)}` + (p.allowance ? ` (cupo ${money(p.allowance)})` : ""))));
+    }
+    if (st.data.total) box.append(h("p", { class: "muted small" }, `Total: ${money(st.data.total.cost)} · ↓ ${fmtTok(st.data.total.input)} ↑ ${fmtTok(st.data.total.output)} tokens`));
+  }
+  box.append(h("h4", { class: "team-h" }, "Límites por proveedor"));
+  const lims = codeState.teamLimits || {};
+  const limPids = [...new Set([...(st?.data ? Object.keys(st.data.providers || {}) : []), currentModel().provider])].filter((p) => p && p !== "local" && p !== "auto");
+  if (!limPids.length) box.append(h("p", { class: "muted" }, "Sin límites que mostrar para el modelo actual."));
+  for (const pid of limPids) {
+    const d = lims[pid]?.data;
+    const nm = (S.providers || []).find((x) => x.id === pid)?.name || pid;
+    if (!d) { box.append(h("div", { class: "team-row" }, h("span", {}, nm), h("span", { class: "muted" }, "consultando…"))); continue; }
+    if (!d.kind && !d.meters?.length && !d.credits) { box.append(h("div", { class: "team-row" }, h("span", {}, nm), h("span", { class: "muted" }, "sin datos de cupo"))); continue; }
+    box.append(h("div", { class: "team-row" }, h("b", {}, nm)));
+    for (const m of d.meters || []) {
+      const lvl = m.status === "rate-limited" || m.percent >= 90 ? "full" : m.percent >= 70 ? "high" : "ok";
+      box.append(h("div", { class: "meter" },
+        h("div", { class: "meter-head" }, h("span", {}, m.name), h("b", {}, m.status === "rate-limited" ? "Agotado" : `${m.percent} %`)),
+        h("div", { class: "meter-bar", "data-level": lvl }, h("span", { style: `width:${Math.min(100, m.percent)}%` })),
+        h("small", { class: "muted" }, m.resets_at ? `Se reinicia ${until(m.resets_at)}` : "")));
+    }
+    if (d.credits) box.append(h("p", { class: "muted small" }, d.credits.remaining != null ? `Saldo que queda: ${money(d.credits.remaining)}` : `Gastado en la cuenta: ${money(d.credits.used)}`));
+  }
+  const now = Date.now();
+  const needUsage = !st || now - st.at > 20000;
+  const needLimits = limPids.some((p) => !lims[p] || now - lims[p].at > 60000);
+  if ((needUsage || needLimits) && !codeState.teamFetching) {
+    codeState.teamFetching = true;
+    const jobs = [];
+    if (needUsage) jobs.push(api("/api/usage").then((data) => { codeState.teamUsage = { at: Date.now(), data }; }).catch(() => {}));
+    for (const pid of limPids) if (!lims[pid] || now - lims[pid].at > 60000)
+      jobs.push(api(`/api/providers/${encodeURIComponent(pid)}/limits`).then((data) => { codeState.teamLimits = codeState.teamLimits || {}; codeState.teamLimits[pid] = { at: Date.now(), data }; }).catch(() => { codeState.teamLimits = codeState.teamLimits || {}; codeState.teamLimits[pid] = { at: Date.now(), data: { kind: null } }; }));
+    Promise.all(jobs).finally(() => { codeState.teamFetching = false; if (codeState.tab === "team") renderTeamPanel(live); });
+  }
 }
 
 // Comandos con «/» en el cuadro de texto
@@ -255,7 +353,7 @@ function codeSummaryText(conv) {
 }
 async function continueInCode(c) {
   if (!c || c.kind === "code") return;
-  if (S.streaming) { toast("Espera a que termine la respuesta antes de continuar en Code", 5000); return; }
+  if (streamFor(c.id)) { toast("Espera a que termine la respuesta de esa conversación antes de continuar en Code", 5000); return; }
   let conv = c;
   try { conv = await api(`/api/conversations/${c.id}`); } catch (e) { toast(e.message, 6000); return; }
   pickFolder("Carpeta del proyecto para Code", async (folder) => {
@@ -378,7 +476,7 @@ function toastUndo(msg, cid, ms = 5000) {
   setTimeout(() => el.remove(), ms);
 }
 function deleteConversation(c) {
-  const busy = S.streaming && (S.streaming.cid === c.id || (!S.streaming.cid && S.convId === c.id));
+  const busy = streamFor(c.id) || (S.convId === c.id && S.streaming);
   PENDING_DELETE.set(c.id, { timer: setTimeout(() => deleteConversationNow(c.id), 5000) });
   convCache = convCache.filter((x) => x.id !== c.id);
   if (S.convId === c.id) { newChat(); S.conv = null; }
@@ -401,7 +499,7 @@ function convMenu(c, anchor) {
     c.kind !== "code" ? item(ico("code"), "Continuar en Code", () => continueInCode(c)) : null,
     item(ico("folder"), c.archived ? "Desarchivar" : "Archivar", () => archiveConv(c, !c.archived)),
     item(ico("trash"), "Borrar", async () => {
-      const busy = S.streaming && (S.streaming.cid === c.id || (!S.streaming.cid && S.convId === c.id));
+      const busy = streamFor(c.id) || (S.convId === c.id && S.streaming);
       const msg = busy
         ? "Hay una respuesta en curso en esta conversación: se detendrá y se perderá lo generado. ¿Borrar la conversación?"
         : "¿Borrar esta conversación?";
@@ -421,7 +519,7 @@ async function openConversation(id, focusMsg, q) {
   if (S.conv?.kind === "temp" && S.convId !== id) discardTemp(S.convId);   // lo temporal no sobrevive a salir de él
   else if (S.temp && S.convId && S.convId !== id) discardTemp(S.convId);
   S.temp = false;
-  if (!(S.streaming && S.live?.conv === id)) $("#messages").replaceChildren(skeleton(4, { tall: true }));   // esqueleto al abrir
+  if (!(streamFor(id) && liveFor(id))) $("#messages").replaceChildren(skeleton(4, { tall: true }));   // esqueleto al abrir
   saveDraft();                                          // lo escrito pasa al borrador de su conversación
   const win = /^\d+$/.test(String(focusMsg || "")) ? `?limit=40&before=${Number(focusMsg) + 21}` : "?limit=40";
   const conv = await api(`/api/conversations/${id}${win}`);   // ventana: los últimos ~40 (o en torno al mensaje buscado)
@@ -429,6 +527,7 @@ async function openConversation(id, focusMsg, q) {
   S.conv = conv;
   if ((S.view === "chat" || S.view === "code") && convSpace(conv) !== S.view) setView(convSpace(conv), true);  // es del otro apartado
   S.convId = id; S.system = undefined; store.set(convKey(convSpace(conv)), id);
+  S.live = liveFor(id) || null; S.streaming = streamFor(id) || null;   // el stream de esta conversación, si sigue en curso
   loadDraft(id);                                        // y entra el borrador de la conversación abierta
   if (S.conv.provider) {
     const v = `${S.conv.provider}::${S.conv.model}`;  // las conversaciones en Auto no cambian el selector
@@ -440,7 +539,7 @@ async function openConversation(id, focusMsg, q) {
   renderTempBanner();
   if (focusMsg) { const k = S.conv.messages.findIndex((m) => String(m.id) === String(focusMsg)); if (k >= 0) S.focusIndex = k; }
   renderMessages(); renderConvList(); refreshChanges(); refreshContext(); renderProjectChip(); loadQueue(id);
-  if (conv.running && !S.streaming) {
+  if (conv.running && !streamFor(id)) {
     $$('#messages .msg.assistant [data-streaming]').forEach((x) => x.closest(".msg")?.remove());
     setTimeout(() => send("", [], false, id), 40);   // la respuesta sigue en el servidor: engancharse
   }
@@ -458,6 +557,7 @@ function newChat() {
   S.temp = false;
   if (S.code) queueMicrotask(() => { S.workdir = store.get("code_dir", "") || undefined; renderCodePanel(); });
   if (S.live) S.live.isNew = false;
+  S.live = null; S.streaming = null; if (typeof refreshSending === "function") refreshSending();   // lo que siga en otras conversaciones continúa en segundo plano
   saveDraft();
   S.openSeq = (S.openSeq || 0) + 1;                     // una apertura pendiente ya no debe pisar la nueva
   S.convId = null; S.conv = null; S.system = undefined; S.projectId = null; store.set(convKey(), null); renderProjectChip();
@@ -483,7 +583,7 @@ const PENDING_TEMP = new Set();   // temporales que se borrarán en cuanto acabe
 function discardTemp(cid) {
   if (!cid) return;
   // Si aún se está generando en esa conversación, se borra al terminar: el servidor sigue escribiendo en ella.
-  if (S.streaming && (S.streaming.cid === cid || (!S.streaming.cid && S.convId === cid))) {
+  if (streamFor(cid) || (S.streaming && S.streaming.cid === cid)) {
     PENDING_TEMP.add(cid);
     return;
   }
@@ -1072,16 +1172,37 @@ async function regenerate(m) {
 }
 
 // --- Envío con streaming -----------------------------------------------------------------
-function setSending(on) {
-  const b = $("#send-btn");
+// --- Varios chats a la vez (como en Claude): cada conversación tiene su propio stream ----------
+// S.streaming = el stream de la conversación ABIERTA (o null). S.streams/S.lives guardan TODOS los que
+// siguen en curso, para poder enviar en otro chat sin esperar a que termine el anterior (tope en el
+// servidor: 1 local + 3 en la nube). Cambiar de conversación no para nada: sigue en segundo plano.
+S.streams = S.streams || new Map();
+S.lives = S.lives || new Map();
+function streamFor(cid) { return cid ? (S.streams.get(cid) || null) : null; }
+function liveFor(cid) { return cid ? (S.lives.get(cid) || null) : null; }
+function localRunning() {
+  for (const c of S.streams.values()) if (c && c.provider === "local") return true;
+  return !!(S.streaming && S.streaming.provider === "local");
+}
+function stopStream(ctrl) {
+  if (!ctrl) return;
+  ctrl.stoppedByUser = true;
+  const cid = ctrl.cid || ctrl.live?.conv;
+  if (cid && ctrl.cid !== "__attach") api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" }).catch(() => {});
+  ctrl.abort();
+}
+function refreshSending() {
+  const on = !!S.streaming;
+  const b = $("#send-btn"); if (!b) return;
   b.innerHTML = ""; b.classList.toggle("stop", on);
   if (on) b.textContent = "Parar";            // «Parar» con texto: un icono sin rotular se confunde con una espera
   else b.append(ico("arrowUp"));
-  b.title = on ? "Detener" : "Enviar"; b.dataset.state = on ? "sending" : "idle";
+  b.title = on ? "Detener la respuesta de esta conversación" : "Enviar"; b.dataset.state = on ? "sending" : "idle";
   if (window.G3Native?.setBusy) { try { window.G3Native.setBusy(!!on); } catch { /* navegador */ } }
   if (on && typeof syncSendButton === "function") syncSendButton();
   if (typeof renderQueue === "function" && S.queue) renderQueue();
 }
+function setSending(on) { refreshSending(); }
 const input = $("#input");
 // --- Borrador por conversación: lo escrito se recuerda al cambiar de una conversación a otra ------
 const draftKey = (cid) => "draft:" + (cid || "_new");
@@ -1293,7 +1414,7 @@ input.addEventListener("keydown", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && S.streaming && !document.querySelector("dialog[open]")) {
-    S.stopped = true; stopActive(); toast(queueFor().length ? "Detenido. Lo que está en cola espera a que lo envíes" : "Detenido");
+    stopActive(); toast(queueFor().length ? "Detenido. Lo que está en cola espera a que lo envíes" : "Detenido");
   }
   if (e.key === "Tab" && e.shiftKey && document.activeElement === input) {  // Mayús+Tab: cambia el modo de permisos
     e.preventDefault();
@@ -1310,7 +1431,7 @@ document.addEventListener("keydown", (e) => {
 $("#send-btn").addEventListener("click", () => {
   if (S.streaming) {
     if (input.value.trim() || S.attachments.length) { enqueueComposer(); return; }   // hay algo escrito: a la cola
-    S.stopped = true; stopActive(); return;
+    stopActive(); return;
   }
   const text = input.value.trim();
   if (!text && !S.attachments.length) return;
@@ -1374,14 +1495,15 @@ function renderQueue() {
 function sendQueuedNow(id) {
   const q = S.queue.find((x) => x.id === id); if (!q) return;
   S.queue = [q, ...S.queue.filter((x) => x !== q)]; saveQueue();  // pasa la primera
-  if (S.streaming) { S.sendNow = true; stopActive(); }  // al cortarse, el final de send() la manda
+  const ctrl = streamFor(qConv(q)) || (qConv(q) === S.convId ? S.streaming : null);
+  if (ctrl) { ctrl.sendNow = true; stopStream(ctrl); }  // al cortarse, el final de send() la manda
   else { S.queue.shift(); renderQueue(); dispatchMessage(q.text, q.att); }
 }
 // Al acabar una respuesta: si no la paraste tú, se envía lo siguiente de la cola de esa conversación
-function nextFromQueue(conv) {
-  const stopped = S.stopped && !S.sendNow; S.stopped = false; S.sendNow = false;
+function nextFromQueue(conv, ctrl) {
+  const stopped = ctrl ? (ctrl.stoppedByUser && !ctrl.sendNow) : false;
   renderQueue();
-  if (stopped || S.streaming || S.convId !== conv) return;
+  if (stopped || streamFor(conv) || S.convId !== conv) return;
   const q = queueFor(conv)[0]; if (!q) return;
   S.queue = S.queue.filter((x) => x !== q); saveQueue(); renderQueue();
   setTimeout(() => dispatchMessage(q.text, q.att), 150);
@@ -1724,12 +1846,7 @@ async function followStream(response, cid, st, ctrl) {
   }
 }
 // Parar es la única forma de cancelar la generación: desconectar el stream nunca la cancela.
-function stopActive() {
-  const ctrl = S.streaming; if (!ctrl) return;
-  const cid = ctrl.cid || S.live?.conv || S.convId;
-  if (cid && ctrl.cid !== "__attach") api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" }).catch(() => {});
-  ctrl.abort();
-}
+function stopActive() { stopStream(S.streaming); }
 // Botón «Pensar»: razonamiento SÓLO para el próximo mensaje (al enviarlo se apaga). El estado inicial es el
 // ajuste general (`local_thinking`); pulsarlo lo fuerza para el siguiente envío, sin cambiar el ajuste.
 // Sólo se ve con modelo local (los de API no tienen el interruptor de razonamiento).
@@ -1799,10 +1916,16 @@ async function send(text, attachments, isContinue = false, attach = null) {
   el.append(h("div", { class: "bubble cursor" }));
   box.append(el); box.scrollTop = box.scrollHeight;
   // Respuesta en curso: si te vas a otra conversación y vuelves, se vuelve a mostrar y sigue escribiéndose
-  const live = S.live = { el, conv: S.convId || null, isNew: !S.convId, space: space(), temp: !!S.temp };
+  const live = S.live = { el, conv: S.convId || null, isNew: !S.convId, space: space(), temp: !!S.temp,
+    key: attach || S.convId || ("__new_" + Math.random().toString(36).slice(2)) };
+  if (attach) live.conv = attach;
+  S.lives.set(live.key, live);
 
-  const ctrl = new AbortController(); S.streaming = ctrl;
-  setSending(true);
+  const ctrl = new AbortController();
+  ctrl.live = live; ctrl.key = live.key; ctrl.provider = provider; ctrl.cid = attach || null;
+  S.streams.set(ctrl.key, ctrl);
+  S.streaming = ctrl;
+  refreshSending();
   let content = "", reasoning = "", tools = [], errorMsg = null, raf = 0;
   const extra = { route: null, fallbacks: [], images: [], files: [], todos: [], teams: [], cards: [], gallery: [], t0: Date.now(), reading: attachments.length, results: [], structural: false };
   // Mientras no llegue nada, «Pensando… N s» (y la fase: leyendo adjuntos, conectando…) para que nunca parezca colgado
@@ -1810,6 +1933,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
   const view = liveView();
   const paint = () => {
     raf = 0;
+    if (!el.isConnected) return;   // estás en otra conversación: se sigue recibiendo en segundo plano, sin pintar
     const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     const key = liveKey(content, reasoning, tools, extra);
     // Sólo se rehace el mensaje con novedades estructurales (una fila nueva, un desplegable…). El resultado de
@@ -1839,12 +1963,19 @@ async function send(text, attachments, isContinue = false, attach = null) {
     reconnecting: (on) => { if (!streamState.gotDone) { extra.status = on ? "Reconectando…" : null; if (!raf) raf = setTimeout(() => requestAnimationFrame(paint), 0); } },
     event: (ev) => {
       extra.last = Date.now();
+      const hereNow = !live.conv || live.conv === S.convId;
       // Novedades que cambian la estructura del mensaje (una fila nueva, un desplegable, una tarjeta…):
       // éstas sí rehacen el mensaje. Lo que sólo actualiza contenido se aplica en su sitio (ver paint).
       extra.structural = extra.structural
         || !["reasoning", "progress", "tool_output", "tool_result", "member_progress", "member_usage"].includes(ev.type);
       if (ev.type === "start") {
         live.conv = ev.conversation_id; ctrl.cid = live.conv; extra.reading = 0;
+        if (live.key !== live.conv) {            // la conversación nueva ya tiene id: se registra con él
+          if (S.lives.get(live.key) === live) S.lives.delete(live.key);
+          live.key = live.conv; S.lives.set(live.key, live);
+          if (S.streams.get(ctrl.key) === ctrl) S.streams.delete(ctrl.key);
+          ctrl.key = live.conv; S.streams.set(ctrl.key, ctrl);
+        }
         for (const q of S.queue) if (!q.conv && q.live === live) q.conv = live.conv;
         saveQueue();
         if (!S.convId && live.isNew) { S.convId = ev.conversation_id; store.set(convKey(live.space), S.convId); }
@@ -1854,7 +1985,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "content") { content += ev.text; extra.status = null; extra.progress = null; }
       else if (ev.type === "reasoning") { reasoning += ev.text; extra.progress = null; }
       else if (ev.type === "progress") { extra.progress = ev; extra.status = null; }
-      else if (ev.type === "tool_output") { extra.liveOut = (extra.liveOut || "") + ev.text; if (S.code) { const t = $("#ctab-term"); if (t) renderCodePanel({ tools, todos: extra.todos, liveOut: extra.liveOut }); } }
+      else if (ev.type === "tool_output") { extra.liveOut = (extra.liveOut || "") + ev.text; if (S.code && hereNow) { const t = $("#ctab-term"); if (t) renderCodePanel({ tools, todos: extra.todos, liveOut: extra.liveOut }); } }
       else if (ev.type === "tool_call" || ev.type === "tool_result") {
         tools.push(ev); extra.progress = null;
         if (ev.type === "tool_result") { extra.results.push(ev); extra.liveOut = ""; if (ev.name === "app_settings" || ev.name === "request_folder_access") S.settings = null; }
@@ -1880,7 +2011,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
       else if (ev.type === "budget") toast(ev.pct >= 100 ? `Has superado tu límite mensual (${ev.cost} de ${ev.limit} $)` : `Gasto del mes: ${ev.pct}% de tu límite (${ev.cost} de ${ev.limit} $)`, 7000, ev.pct >= 100 ? "warn" : "info");
       else if (ev.type === "error") { errorMsg = ev.message; streamState.offline = ev.offline_fallback || null; }
       else if (ev.type === "done") { streamState.gotDone = true; streamState.stopped = !!ev.stopped; streamState.reconnecting(false); }
-      if (S.code && (ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "todos")) {
+      if (S.code && hereNow && (ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "todos")) {
         renderCodePanel({ tools, todos: extra.todos }); if (ev.type === "tool_result") refreshChanges();
       }
       // Un repintado por fotograma como mucho (y menos en respuestas enormes, donde el último párrafo pesa más)
@@ -1925,15 +2056,18 @@ async function send(text, attachments, isContinue = false, attach = null) {
     if (e.name !== "AbortError") errorMsg = e.message;
   } finally {
     clearInterval(waitTick);
-    S.streaming = null;
-    setSending(false);
+    if (S.streaming === ctrl) S.streaming = null;   // sólo se limpia si este stream era el de la conversación abierta
+    if (S.streams.get(ctrl.key) === ctrl) S.streams.delete(ctrl.key);
+    if (S.lives.get(live.key) === live) S.lives.delete(live.key);
+    if (live.conv && live.conv !== live.key && S.lives.get(live.conv) === live) S.lives.delete(live.conv);
+    refreshSending();
     if (S.live === live) S.live = null;
     const here = !!live.conv && S.convId === live.conv;
     // Falló antes de empezar (4xx, red): el texto y los adjuntos vuelven al cuadro, como en ChatGPT/Claude.
     const earlyFailure = !!errorMsg && !streamState.gotDone && !streamState.stopped && !streamState.lastId
       && !attach && !isContinue && (!!text || attachments.length > 0);
     if (earlyFailure) {
-      if (text && !input.value.trim()) { input.value = text; input.dispatchEvent(new Event("input")); }
+      if (here && text && !input.value.trim()) { input.value = text; input.dispatchEvent(new Event("input")); }
       for (const p of attachments) if (!S.attachments.some((a) => a.path === p)) S.attachments.push({ path: p, name: baseName(p) });
       if (attachments.length) renderAttachments();
       if (thinkSent !== null) S.thinkOnce = thinkSent;   // tampoco llegó a salir: el botón vuelve a su estado
@@ -1962,7 +2096,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
     }
     refreshContext(); refreshUsage(true);
     for (const q of S.queue) if (!q.conv && q.live === live) q.conv = live.conv;   // la conversación ya tiene id
-    nextFromQueue(live.conv);
+    nextFromQueue(live.conv, ctrl);
   }
 }
 

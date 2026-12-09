@@ -5,6 +5,8 @@ Ajuste «team»: {"enabled": bool, "show_claude": bool, "members": [{id, name, r
 - tools: «none» (solo responde), «read» (leer archivos, buscar en la web y consultar el correo, sin modificar nada)
   o «mail» (como read, pero además puede buscar y leer el correo sin pedir permiso; nunca enviar).
 - timeout_min: minutos máximos que puede tardar el miembro (1-30, 5 por defecto).
+- fallback: cadena de respaldo opcional, lista de «proveedor::modelo»; si su modelo falla por cuota o no
+  existe, se prueba cada uno en orden (nunca se salta al director por cuota).
 """
 from __future__ import annotations
 
@@ -28,6 +30,18 @@ def _timeout(value) -> int:
     return max(1, min(MAX_TIMEOUT, n))
 
 
+def _fallback(value) -> list[str]:
+    """Cadena de respaldo de un miembro: lista de «proveedor::modelo». Acepta lista o string separado por comas."""
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out = []
+    for it in items:
+        for part in str(it or "").split(","):
+            s = part.strip()[:200]
+            if s and "::" in s:
+                out.append(s)
+    return out
+
+
 def clean(team) -> dict:
     """Valida y normaliza el equipo que llega de la interfaz."""
     if not isinstance(team, dict):
@@ -47,7 +61,8 @@ def clean(team) -> dict:
         out["members"].append({"id": str(m.get("id") or uuid.uuid4().hex[:8])[:16], "name": name,
                                "role": str(m.get("role") or "").strip()[:600], "model": model,
                                "tools": m.get("tools") if m.get("tools") in TOOLS else "none",
-                               "timeout_min": _timeout(m.get("timeout_min"))})
+                               "timeout_min": _timeout(m.get("timeout_min")),
+                               "fallback": _fallback(m.get("fallback"))})
     return out
 
 

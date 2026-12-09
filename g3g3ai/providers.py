@@ -30,7 +30,7 @@ EMPTY_MSG = ("No has escrito ninguna respuesta. Responde ahora al usuario con lo
              "si no encontraste nada, dilo claramente.")
 EMPTY_NOTE = ("[⚠ El modelo no escribió ninguna respuesta. Es típico de modelos muy pequeños: pulsa ↻ para reintentarlo o prueba "
               "un modelo mayor.]")
-MAX_NUDGES = 2                # avisos si el modelo anuncia una acción y termina sin hacerla
+MAX_NUDGES = 4                # avisos si el modelo anuncia una acción y termina sin hacerla
 CONTINUE_MSG = "Continúa exactamente donde lo dejaste (tu respuesta se cortó por el límite de longitud)."
 NUDGE_MSG = ("Continúa: haz ahora la acción que acabas de anunciar llamando a la herramienta correspondiente. "
              "No describas el siguiente paso: ejecútalo. Termina sólo cuando la tarea esté hecha "
@@ -482,6 +482,8 @@ def limits_kind(p: dict) -> str | None:
         return "deepseek"
     if "api.z.ai" in b or "open.bigmodel.cn" in b:
         return "zai"   # pago por uso y suscripción GLM Coding Plan comparten el monitor de cuota
+    if "api.commandcode.ai" in b:
+        return "commandcode"   # los /alpha/* viven en la raíz del host, no bajo /provider/v1
     return None
 
 
@@ -558,6 +560,53 @@ def _zai_meters(payload, code: int) -> dict:
     return {"kind": "zai", "meters": meters}
 
 
+def _cc_meters(usage, credits, subs) -> dict:
+    """Convierte las respuestas de /alpha/* de Command Code en medidores [5 horas, Semana, Mes].
+    Cada endpoint puede ser None (falló): se degrada de forma independiente. Si no queda nada
+    interpretable, lanza ProviderError; nunca muestra la clave."""
+    u = usage if isinstance(usage, dict) else {}
+    used = _num(u.get("totalCredits"))
+    cd = wl = {}
+    if isinstance(credits, dict):
+        cd = credits.get("credits") if isinstance(credits.get("credits"), dict) else {}
+        wl = credits.get("windowLimits") if isinstance(credits.get("windowLimits"), dict) else {}
+    remaining = _num(cd.get("monthlyCredits"))
+
+    meters = []
+
+    def _win(name, block):
+        if not isinstance(block, dict):
+            return None
+        used_w = _num(block.get("used"))
+        cap = _num(block.get("cap"))
+        if used_w is None or not cap:
+            return None
+        pct = max(0.0, min(100.0, used_w / cap * 100))
+        return {"id": name, "name": name, "percent": int(round(pct)),
+                "status": "rate-limited" if pct >= 100 else "ok",
+                "resets_at": _zai_reset(block.get("resetAt"))}
+
+    for name, key in (("5 horas", "fiveHour"), ("Semana", "weekly")):
+        m = _win(name, wl.get(key))
+        if m:
+            meters.append(m)
+
+    # Mes: usado (usage.totalCredits) frente al total derivado (usado + restante), como el dashboard oficial.
+    cap_m = (used + remaining) if (used is not None and remaining is not None and used + remaining > 0) else None
+    if used is not None and cap_m:
+        pct = max(0.0, min(100.0, used / cap_m * 100))
+        reset = None
+        if isinstance(subs, dict):
+            sd = subs.get("data") if isinstance(subs.get("data"), dict) else subs
+            reset = _zai_reset(sd.get("currentPeriodEnd")) if isinstance(sd, dict) else None
+        meters.append({"id": "Mes", "name": "Mes", "percent": int(round(pct)),
+                       "status": "rate-limited" if pct >= 100 else "ok",
+                       "resets_at": reset})
+    if not meters:
+        raise ProviderError("No se pudo interpretar la respuesta de cuota de Command Code.")
+    return {"kind": "commandcode", "meters": meters}
+
+
 async def provider_limits(p: dict, fresh: bool = False) -> dict:
     """Uso del plan o saldo de la cuenta, preguntando al proveedor. {"kind", "meters": [...]} o {"kind", "credits"}."""
     import time as _time
@@ -609,6 +658,27 @@ async def provider_limits(p: dict, fresh: bool = False) -> dict:
                 raise ProviderError(f"La clave de Z.ai no es válida para consultar el plan (HTTP {r.status_code}).")
             r.raise_for_status()
             out = _zai_meters(r.json(), r.status_code)
+        elif kind == "commandcode":
+            m = re.match(r"(https?://[^/]+)", p.get("base_url") or "")
+            host = m.group(1) if m else "https://api.commandcode.ai"
+            apikey = p.get("api_key") or ""
+            hh = {**h, "Authorization": f"Bearer {apikey}"}
+
+            async def _get(path):
+                try:
+                    r = await c.get(host + path, headers=hh)
+                    if r.status_code in (401, 403):
+                        raise ProviderError(f"La clave de Command Code no es válida para consultar la cuota (HTTP {r.status_code}).")
+                    if r.status_code >= 400:
+                        return None
+                    return r.json()
+                except ProviderError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    return None
+            out = _cc_meters(await _get("/alpha/usage/summary"),
+                             await _get("/alpha/billing/credits"),
+                             await _get("/alpha/billing/subscriptions"))
         else:
             r = await c.get("https://api.deepseek.com/user/balance", headers=h)
             r.raise_for_status()
@@ -762,7 +832,7 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
     if local and opts.get("n_ctx"):  # nunca pedir más salida de la que cabe: lo demás es contexto para la conversación
         from .context import local_reply_tokens
         max_tokens = local_reply_tokens(int(opts["n_ctx"]), int(opts.get("max_tokens") or 2048))
-    continuations = nudges = verifies = empties = thinking_retries = degen_retries = 0
+    continuations = nudges = verifies = empties = thinking_retries = degen_retries = plan_nudges = 0
     billing_seen: dict = {}
     reasoning_seen = False
     cjk_ok = any(_CJK.search(str(m.get("content") or "")) for m in messages if m.get("role") == "user")
@@ -773,7 +843,15 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
     tools_spec = ctx.openai_specs() if ctx else None
     announced = False  # aviso «Leyendo el contexto» una vez, antes de la primera palabra
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600), trust_env=not local) as c:
-        for _ in range(steps_for(ctx)):
+        limit = steps_for(ctx)
+        step = 0
+        extra = int(ctx.cfg.get("agent_auto_continue", 2) or 0) if ctx else 0
+        while step < limit or extra > 0:
+            if step >= limit:
+                extra -= 1
+                msgs.append({"role": "user", "content": "Continúa exactamente donde lo dejaste."})
+                step = 0
+            step += 1
             # Un paso nuevo (tras herramientas o un aviso) empieza párrafo; una continuación por longitud, no.
             sep_pending, after_length = bool(tail) and not after_length, False
             squeezed = False   # el recorte de emergencia se intenta una sola vez por paso
@@ -881,6 +959,7 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
                     break
                 except Degenerate:
                     yield {"type": "retract", "text": content}
+                    yield {"type": "retract_reasoning"}
                     content, calls, finish = "", {}, None
                     if degen_retries < 1:
                         degen_retries += 1
@@ -976,6 +1055,14 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
                     msgs.append({"role": "assistant", "content": content or "(sin texto)"})
                     msgs.append({"role": "user", "content": vmsg})
                     continue
+                if ctx and used_tools and plan_nudges < 1 and any(
+                        t.get("status") != "completed" for t in (ctx.state.get("todos") or [])):
+                    plan_nudges += 1
+                    msgs.append({"role": "assistant", "content": content})
+                    msgs.append({"role": "user", "content": "Quedan tareas del plan sin completar. Continúa o explica por qué paras."})
+                    continue
+                if nudges >= MAX_NUDGES and announces_action(content):
+                    yield {"type": "content", "text": "\n\n[⚠ Me detuve tras anunciar acciones sin ejecutarlas. Di «continúa» para que siga.]"}
                 note = FINISH_NOTES.get(finish or "")
                 if finish is None and content:
                     note = FINISH_NOTES["dropped"]
@@ -1019,12 +1106,20 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     msgs = [{"role": m["role"], "content": _anthropic_content(m["content"])}
             for m in messages if m["role"] in ("user", "assistant")]
-    continuations = nudges = verifies = 0
+    continuations = nudges = verifies = plan_nudges = 0
     used_tools = False
     tail, after_length = "", False
     tools_spec = ctx.anthropic_specs() if ctx else None   # congeladas: mismas herramientas en cada paso (caché)
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600)) as c:
-        for _ in range(steps_for(ctx)):
+        limit = steps_for(ctx)
+        step = 0
+        extra = int(ctx.cfg.get("agent_auto_continue", 2) or 0) if ctx else 0
+        while step < limit or extra > 0:
+            if step >= limit:
+                extra -= 1
+                msgs.append({"role": "user", "content": "Continúa exactamente donde lo dejaste."})
+                step = 0
+            step += 1
             sep_pending, after_length = bool(tail) and not after_length, False
             _trim_anthropic(msgs, _budget(opts))
             # Los modelos actuales de Claude piensan antes de responder y ese razonamiento cuenta en
@@ -1098,6 +1193,14 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     msgs.append({"role": "assistant", "content": [{"type": "text", "text": text or "(sin texto)"}]})
                     msgs.append({"role": "user", "content": vmsg})
                     continue
+                if ctx and used_tools and plan_nudges < 1 and any(
+                        t.get("status") != "completed" for t in (ctx.state.get("todos") or [])):
+                    plan_nudges += 1
+                    msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
+                    msgs.append({"role": "user", "content": "Quedan tareas del plan sin completar. Continúa o explica por qué paras."})
+                    continue
+                if nudges >= MAX_NUDGES and announces_action(text):
+                    yield {"type": "content", "text": "\n\n[⚠ Me detuve tras anunciar acciones sin ejecutarlas. Di «continúa» para que siga.]"}
                 note = FINISH_NOTES.get(stop_reason or "")
                 if stop_reason is None and text:
                     stop_reason, note = "dropped", FINISH_NOTES["dropped"]

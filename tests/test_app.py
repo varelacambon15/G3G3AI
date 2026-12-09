@@ -3753,6 +3753,53 @@ def test_zai_coding_plan_limits(monkeypatch):
         assert "HTTP 200" in str(e) and "zz-clave" not in str(e)
 
 
+def test_commandcode_limits(monkeypatch):
+    """Uso del plan de Command Code: los /alpha/* viven en la raíz del host (no bajo /provider/v1),
+    la clave va con «Bearer» y los medidores salen como 5 horas / Semana / Mes. La clave nunca se devuelve."""
+    import asyncio
+    import httpx
+    from g3g3ai import providers as P
+    from g3g3ai.providers import ProviderError
+
+    assert P.limits_kind({"base_url": "https://api.commandcode.ai/provider/v1"}) == "commandcode"
+
+    def handler(req):
+        assert req.headers["authorization"] == "Bearer cc-clave"
+        assert req.url.host == "api.commandcode.ai"
+        if req.url.path == "/alpha/usage/summary":
+            return httpx.Response(200, json={"totalCredits": 6, "totalCount": 61,
+                                             "totalTokensIn": 2600000, "totalTokensOut": 12000})
+        if req.url.path == "/alpha/billing/credits":
+            return httpx.Response(200, json={"credits": {"monthlyCredits": 94, "planId": "individual-pro"},
+                                             "windowLimits": {
+                                                 "fiveHour": {"used": 31, "cap": 100, "resetAt": 1790000000000},
+                                                 "weekly": {"used": 12, "cap": 100, "resetAt": 1790000000000}}})
+        if req.url.path == "/alpha/billing/subscriptions":
+            return httpx.Response(200, json={"data": {"planId": "individual-pro",
+                                                      "currentPeriodEnd": "2026-01-09T10:11:00Z"}})
+        return httpx.Response(404)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(P.httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+    p = {"id": "commandcode", "type": "openai", "base_url": "https://api.commandcode.ai/provider/v1", "api_key": "cc-clave"}
+    r = asyncio.run(P.provider_limits(p, fresh=True))
+    assert r["kind"] == "commandcode"
+    assert [m["name"] for m in r["meters"]] == ["5 horas", "Semana", "Mes"]
+    assert [m["percent"] for m in r["meters"]] == [31, 12, 6]
+    assert all(m["status"] == "ok" for m in r["meters"])
+    assert r["meters"][0]["resets_at"].startswith("2026")      # epoch ms → ISO
+    assert "cc-clave" not in str(r)
+
+    # clave mala → error claro con el código HTTP, sin la clave
+    monkeypatch.setattr(P.httpx, "AsyncClient", lambda *a, **k: real(*a, **{
+        **k, "transport": httpx.MockTransport(lambda req: httpx.Response(401))}))
+    try:
+        asyncio.run(P.provider_limits(p, fresh=True))
+        raise AssertionError("debía lanzar ProviderError")
+    except ProviderError as e:
+        assert "401" in str(e) and "cc-clave" not in str(e)
+
+
 def test_agent_max_steps_zero_means_unlimited_with_cap(env):
     """«Pasos máximos» = 0 significa sin límite para el usuario, con un tope duro interno anti-bucles."""
     from g3g3ai.providers import HARD_STEP_CAP, steps_for

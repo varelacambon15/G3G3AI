@@ -67,7 +67,7 @@ async function loadTasks() {
     } else {
       updateTaskBadge(unseen_failures || 0);
     }
-    renderTaskTemplates(tasks);
+    renderTaskTemplates(tasks.length > 0);
     if (!tasks.length) box.append(h("div", { class: "empty-box" }, ico("clock", "empty-ico"),
       h("p", {}, "Aún no hay tareas programadas. Crea la primera y el agente trabajará solo a la hora que elijas."),
       h("button", { class: "primary small", onclick: () => {
@@ -204,45 +204,132 @@ function taskPreview() {
     : `Próximas ejecuciones: — (hora del equipo${tz ? " · " + tz : ""})`;
 }
 
-// --- Plantillas (solo cuando aún no hay tareas) ---------------------------------------------
-const TASK_TEMPLATES = [
-  { name: "Resumen de mi día", kind: "daily", when: "08:00", days: [0, 1, 2, 3, 4], what: "read",
-    prompt: "Usa la herramienta recent_activity para obtener el correo reciente de las últimas 24 horas, las tareas programadas que fallaron o terminaron ayer y los archivos cambiados ayer en mis carpetas de trabajo. Resume en este orden: correo importante (remitente y asunto), tareas de ayer y archivos cambiados. Termina con «Qué haría hoy primero» y una o dos acciones concretas." },
-  { name: "Resumen de mi correo cada mañana", kind: "daily", when: "08:00", what: "read",
-    prompt: "Busca los correos que llegaron desde ayer y hazme un resumen breve por remitente y asunto, marcando lo urgente." },
-  { name: "Informe semanal de una carpeta los lunes", kind: "daily", when: "09:00", days: [0], what: "create",
-    write_roots: "C:\\Users\\tú\\Documents\\Informes",
-    prompt: "Revisa los archivos de la carpeta indicada y crea un informe semanal con los cambios, los pendientes y un resumen ejecutivo." },
-  { name: "Vigilar una web y avisarme si cambia", kind: "interval", when: 60, what: "read",
-    prompt: "Comprueba si ha cambiado la página web que te indico en el encargo; si cambia, resume qué es distinto y avísame en el informe." },
-];
-function renderTaskTemplates(tasks) {
+// --- Galería de plantillas (backend: incluidas + del usuario) --------------------------------
+// Siempre visible en Tareas, en un bloque plegable: abierto si aún no hay tareas, cerrado si ya las hay.
+let taskTplList = null;   // caché de GET /api/task-templates (se recarga al guardar o borrar)
+async function loadTaskTemplates(hasTasks = false) {
+  try { taskTplList = (await api("/api/task-templates")).templates || []; }
+  catch (e) { taskTplList = taskTplList || []; toast(e.message, 6000); }
+  renderTaskTemplates(hasTasks);
+}
+function taskTplCard(tpl) {
+  const desc = (tpl.prompt || "").split("\n")[0];   // descripción corta: primera línea del encargo
+  return h("div", { class: "task-tpl-card" },
+    h("div", { class: "task-tpl-head" }, h("b", { class: "grow" }, tpl.name),
+      h("span", { class: "badge" + (tpl.included ? "" : " mine") }, tpl.included ? "incluida" : "mía")),
+    h("div", { class: "task-tpl-desc", title: desc }, desc.length > 90 ? desc.slice(0, 90) + "…" : desc),
+    h("div", { class: "row wrap" },
+      h("button", { class: "ghost small", type: "button", onclick: () => useTaskTemplate(tpl) }, "Usar"),
+      tpl.included
+        ? h("button", { class: "ghost small", type: "button", title: "Guardar una copia como plantilla tuya", onclick: () => copyTaskTemplate(tpl) }, ico("copy"), "Guardar copia")
+        : [h("button", { class: "ghost small", type: "button", title: "Abrir el formulario relleno para modificarla", onclick: () => useTaskTemplate(tpl, true) }, "Editar"),
+           h("button", { class: "danger small", type: "button", onclick: () => deleteTaskTemplate(tpl) }, "Borrar")]));
+}
+function renderTaskTemplates(hasTasks = false) {
   const box = $("#task-templates");
   if (!box) return;
-  if (tasks.length) { box.classList.add("hidden"); return; }
+  if (!taskTplList) { loadTaskTemplates(hasTasks); return; }   // primera carga: pide las plantillas al backend
+  const open0 = box.querySelector("details")?.open;            // conserva abierto/cerrado al repintar (sondeo cada 30 s)
   box.classList.remove("hidden");
   box.innerHTML = "";
-  box.append(h("div", { class: "muted" }, "¿No sabes por dónde empezar? Prueba con un ejemplo (rellena el formulario):"));
-  for (const tpl of TASK_TEMPLATES) {
-    box.append(h("button", { class: "ghost small", type: "button", onclick: () => applyTaskTemplate(tpl) }, tpl.name));
-  }
+  if (!taskTplList.length) return;
+  box.append(h("details", { class: "task-tpl-box", open: open0 !== undefined ? open0 : !hasTasks },
+    h("summary", {}, `Plantillas de tareas (${taskTplList.length})`),
+    h("div", { class: "task-tpl-grid" }, taskTplList.map(taskTplCard))));
 }
-function applyTaskTemplate(tpl) {
+// Pide los campos de la plantilla (si tiene), la rellena en el backend y carga el resultado en el formulario
+async function useTaskTemplate(tpl, edit = false) {
+  let values = {};
+  const fields = tpl.fields || [];
+  if (fields.length) {
+    const dlgFields = fields.map((f) => ({
+      key: f.key, label: (f.label || f.key) + (f.required ? " *" : ""),
+      type: f.type === "list" ? "textarea" : f.type === "number" ? "number" : "text",
+      value: f.default ?? "", required: !!f.required,
+      help: f.type === "list" ? [f.help, "Una por línea"].filter(Boolean).join(" · ") : f.help,
+    }));
+    const p = uiDialog({ title: tpl.name, text: "Completa los datos de la plantilla:", fields: dlgFields, accept: "Continuar", cancelValue: null });
+    // Campos «folder»: botón «Elegir…» que abre el selector de carpetas que ya existe (pickFolder)
+    const dlg = $$("dialog.ui-dialog").pop();
+    const boxes = dlg ? [...dlg.querySelectorAll(".ui-field")] : [];
+    fields.forEach((f, i) => {
+      if (f.type !== "folder" || !boxes[i]) return;
+      const inp = boxes[i].querySelector("input");
+      inp.after(h("button", { type: "button", class: "ghost small task-tpl-pick", onclick: () =>
+        pickFolder(f.label || "Elegir carpeta", (path) => { inp.value = path; inp.dispatchEvent(new Event("input")); }) },
+        ico("folder"), "Elegir…"));
+    });
+    const v = await p;
+    if (v === null) return;
+    values = v;
+  }
+  try {
+    const filled = await api(`/api/task-templates/${tpl.id}/fill`, { method: "POST", body: { values } });
+    applyTaskTemplate(filled, edit);
+  } catch (e) { toast(e.message, 6000); }
+}
+function applyTaskTemplate(tpl, edit = false) {
+  resetTaskForm();   // siempre como tarea nueva: no hereda una edición anterior
   const f = $("#task-form");
   f.elements.name.value = tpl.name;
   f.elements.prompt.value = tpl.prompt;
   f.elements.kind.value = tpl.kind;
   taskWhenInput();
   f.elements.when.value = tpl.when;
-  if (tpl.kind === "daily" && tpl.days) {
-    f.querySelectorAll("input[name=day]").forEach((x) => { x.checked = tpl.days.includes(+x.value); });
+  const days = (tpl.days && tpl.days.length) ? tpl.days : [0, 1, 2, 3, 4, 5, 6];   // sin días = todos
+  if (tpl.kind === "daily") {
+    f.querySelectorAll("input[name=day]").forEach((x) => { x.checked = days.includes(+x.value); });
+  } else if (tpl.kind === "interval" && f.elements.weekdays) {
+    f.elements.weekdays.checked = days.length === 5 && days.every((d, i) => d === i);   // exactamente L-V
   }
   f.elements.what.value = tpl.what;
-  if (tpl.write_roots) f.elements.write_roots.value = tpl.write_roots;
+  f.elements.write_roots.value = tpl.write_roots || "";
   syncLevelNote(); taskPreview();
   f.scrollIntoView({ behavior: "smooth", block: "start" });
-  toast("Ejemplo cargado: revisa el encargo y crea la tarea");
+  toast(edit ? "Plantilla cargada: modifícala y vuelve a guardarla como plantilla"
+             : "Plantilla cargada: revisa el encargo y crea la tarea");
 }
+// Incluidas: «Guardar copia» crea una plantilla de usuario con los mismos datos (el id se regenera del nombre)
+async function copyTaskTemplate(tpl) {
+  const { included, ...body } = tpl;
+  try {
+    await api("/api/task-templates", { method: "POST", body });
+    toast("Copia guardada en tus plantillas");
+    loadTaskTemplates();
+  } catch (e) { toast(e.message, 6000); }
+}
+async function deleteTaskTemplate(tpl) {
+  if (!(await uiConfirm(`¿Borrar la plantilla «${tpl.name}»? Las tareas ya creadas con ella no se tocan.`, { aceptar: "Borrar", peligro: true }))) return;
+  try {
+    await api(`/api/task-templates/${tpl.id}`, { method: "DELETE" });
+    toast("Plantilla borrada");
+    loadTaskTemplates();
+  } catch (e) { toast(e.message, 6000); }
+}
+// «Guardar como plantilla»: construye la plantilla desde los valores actuales del formulario de tarea
+async function saveTaskTemplate() {
+  const f = $("#task-form");
+  if (!f.elements.name.value.trim() || !f.elements.prompt.value.trim()) { toast("Ponle nombre y encargo a la tarea antes de guardarla como plantilla"); return; }
+  const kind = f.elements.kind.value;
+  if (kind !== "daily" && kind !== "interval") { toast("Las plantillas solo admiten «cada día» o «cada N minutos»"); return; }
+  if (!f.elements.when.value) { toast("Indica cuándo se ejecuta la tarea"); return; }
+  const b = taskFormBody(f);
+  const v = await uiForm("Guardar como plantilla", [
+    { key: "name", label: "Nombre de la plantilla", value: b.name, required: true,
+      help: "Se guarda en tus plantillas; podrás usarla para crear tareas nuevas." },
+  ], { aceptar: "Guardar" });
+  if (v === null) return;
+  const tpl = { name: v.name.trim(), prompt: b.prompt, kind,
+    when: kind === "daily" ? b.schedule.time : b.schedule.minutes,
+    days: b.days || [], what: f.elements.what.value,
+    write_roots: (b.write_roots || []).join("\n"), fields: [] };
+  try {
+    await api("/api/task-templates", { method: "POST", body: tpl });
+    toast("Plantilla guardada");
+    loadTaskTemplates();
+  } catch (e) { toast(e.message, 6000); }
+}
+$("#task-form .row.end").append(h("button", { type: "button", class: "ghost", id: "task-save-tpl", onclick: saveTaskTemplate }, ico("copy"), "Guardar como plantilla"));
 function syncLevelNote() {
   const f = $("#task-form"), note = $("#task-level-note");
   if (!f || !note) return;
@@ -432,6 +519,9 @@ const TEAM_TEMPLATES = [
 const modelLabel = (v) => { if (!v) return "sin modelo"; const [p, m] = v.split("::"); return p === "local" ? "Modelo local" : m; };
 const modelKind = (v) => (v || "").startsWith("local::") ? "cpu" : "globe";
 const teamProblem = (v) => (TEAM.all?.model_problems || {})[v] || null;   // «ese modelo ya no está disponible»
+// Respaldo de un miembro: en el equipo es un array de «proveedor::modelo»; en el editor, texto separado por comas.
+const fallbackList = (v) => (Array.isArray(v) ? v : String(v || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
+const fallbackText = (v) => fallbackList(v).join(", ");
 async function loadTeam() {
   if (TEAM.data && TEAM.dirty) { drawTeam(); return; }      // hay cambios sin guardar: no se pisan
   const ticket = TEAM.ticket = (TEAM.ticket || 0) + 1;
@@ -592,7 +682,11 @@ function drawTeamEditor() {
     h("label", {}, "Papel (qué hace y cuándo delegarle)", h("textarea", { rows: 4, oninput: set("role") }, m.role || "")),
     h("label", {}, "Modelo", sel),
     teamProblem(m.model) ? h("p", { class: "team-model-warn" }, teamProblem(m.model)
-      + ". Elige otro modelo: si no, al delegarle se usará el del director y se avisará en el informe.") : null,
+      + ". Elige otro modelo: si no, al delegarle se usará su respaldo o el del director y se avisará en el informe.") : null,
+    h("label", {}, "Respaldo (fallback)", h("input", {
+      value: fallbackText(m.fallback),
+      placeholder: "opencode-go::muse-ember-1.1-free, local::local",
+      oninput: (e) => { m.fallback = fallbackList(e.target.value); TEAM.dirty = true; } })),
     h("label", {}, "Puede…", (() => { const t2 = selectEl("", m.tools, [["none", "Solo responder (sin herramientas)"],
       ["read", "Leer archivos, web y correo (sin modificar nada)"],
       ["mail", "Correo privado: leer correo, archivos y web (nunca enviar)"]]);

@@ -14,6 +14,77 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-09 — Plantillas B/C, failover por cuota, cuota de Command Code, panel «Equipo» y varios chats a la vez (pre-release 0.49.0)
+
+Quién: Muse Ember 1.1 (director) con el equipo «Desarrollo G3» (obreros Flash de Command Code;
+Revisor glm-5.4). Rama `g3/plantillas-a`. Versión 0.49.0 (pre-release `v0.49.0-pre` en GitHub).
+
+- **Paso B (interfaz de plantillas)** (`panels.js`, `style.css`): la sección Tareas usa el CRUD del
+  paso A (galería de plantillas del servidor + «Mis plantillas»), con buscador, crear/editar/borrar
+  y rellenar variables; sustituye a las plantillas escritas a mano que sólo aparecían sin tareas.
+- **Paso C (crear tarea desde plantilla + sync)** (`task_templates.py`, `sync.py`): crear una tarea
+  programada directamente desde una plantilla y sincronización bidireccional de plantillas de
+  usuario entre dispositivos (mismo mecanismo que el resto de ajustes).
+- **Paso D (failover por cuota)** (`team.py`, `server.py`, editor de Equipo en `panels.js`): campo
+  opcional `fallback` por miembro (cadena `proveedor::modelo`). `run_member` prueba la cadena en
+  orden ante 429/cuota o «modelo inexistente» y anota el cambio en el informe; el modelo del
+  director sólo se usa como último recurso y nunca por cuota. Trampa conocida: el fixture de
+  `test_app.py` recarga los módulos `g3g3ai` (dos clases `ProviderError` distintas); importar la
+  excepción dentro del test tras la recarga (ver `tests/test_lote30_failover.py`).
+- **Paso E (cuota de Command Code)** (`providers.py`): `limits_kind`/`provider_limits` reconocen
+  `api.commandcode.ai` y consultan `/alpha/billing/credits`, `/alpha/usage/summary` y
+  `/alpha/billing/subscriptions` (auth Bearer), devolviendo medidores de 5 h / semana / mes en el
+  mismo formato que OpenCode Go/Z.ai: la interfaz los pinta sin cambios, igual que el resto.
+- **Panel «Equipo» (Code)** (`index.html`, `chat.js`, `style.css`): pestaña nueva junto a
+  Cambios/Terminal/Plan con (1) miembros del equipo trabajando ahora mismo (eventos
+  `member_progress`): texto, segundos y modelo; (2) delegaciones terminadas y consumo agrupado
+  por proveedor/modelo (`member_usage` ya lleva `provider`/`model`); (3) consumo del mes por
+  proveedor (`/api/usage`) y límites de cada proveedor (`/api/providers/{pid}/limits`).
+- **Varios chats a la vez** (`server.py`, `chat.js`, `models-ui.js`): como en Claude, cada
+  conversación tiene su propio stream (`S.streams`/`S.lives`); cambiar de chat no detiene nada
+  (la generación sigue en segundo plano y avisa al terminar). Tope en el servidor
+  (`concurrency_block`): **máximo 3 en la nube + 1 en local (4 en total)**; la máquina sólo puede
+  tener un modelo local a la vez, así que un segundo envío local se rechaza con explicación.
+  `chat_internal` (tareas programadas) cuenta para el mismo tope.
+- **Pruebas**: `tests/test_lote29_sync_plantillas.py`, `tests/test_lote30_failover.py`,
+  `tests/test_lote31_multichat.py` y el test de límites de Command Code en `test_app.py`;
+  suite completa en verde y `node --check` en los JS tocados (ver el commit).
+- **Pendiente/verificar**: CI de la rama y pre-release `v0.49.0-pre` en GitHub (el tag con guion
+  marca la Release como preliminar: `prerelease: contains(github.ref_name, '-')` en `build.yml`);
+  probar a mano el multi-chat 3 nube + 1 local y que al volver a un chat en curso se reengancha
+  la vista (el servidor ya guardaba el run por conversación).
+
+---
+
+## 2026-12-09 — Traspaso a esta máquina: relevo nuevo y estado del paso A de plantillas
+
+Quién: G3 (glm-5.3-flash). Sin commit (archivos nuevos sin seguir, o commit aparte si se prefiere).
+
+El usuario quiere que Claude continúe el desarrollo de G3 desde ESTA máquina (usuario `avarela`,
+repo en `C:\Github\G3G3AI`, remoto `varelacambon15/G3G3AI` con push funcionando). Verificado el
+estado real:
+
+- **Rama `g3/plantillas-a`** (= `feat/opencode-integration` + `90b5d60`), árbol limpio. El commit
+  `90b5d60` («paso A de 3») añade `g3g3ai/task_templates.py` (plantillas incluidas + CRUD de
+  usuario con validación y `fill()` de `{{variables}}`), 5 JSON en `automation_templates/`,
+  endpoints GET/POST/DELETE `/api/task-templates` + POST `/{tid}/fill` en `server.py` y
+  `tests/test_lote28_plantillas.py`. **Sin UI** (no tocó `static/`) **ni sincronización** entre
+  dispositivos.
+- **Pasos B y C sin documentar** en ningún sitio (deducción: B = interfaz de plantillas;
+  C = sync/crear tarea desde plantilla). Confirmar diseño con el usuario antes de programar.
+- **Esta máquina NO tiene** `.venv`, `gh`, `opencode` ni Claude Code (sí Python 3.12.10 y Git con
+  credenciales). Las pruebas del paso A NO se han ejecutado aquí.
+- **Nuevo:** `docs/RELEVO_CLAUDE.md` — relevo autosuficiente adaptado a esta máquina (rutas,
+  entorno pendiente de instalar, estado del paso A, prioridades, proveedores ya investigados y
+  decisión del usuario de nada de pago por uso). Sustituye a `RELEVO_OPUS.md` para este equipo
+  (aquel sigue siendo válido como contexto histórico de la máquina anterior).
+- **Verificar:** leer `docs/RELEVO_CLAUDE.md`; `git status --short` limpio; primera tarea práctica:
+  montar `.venv` y pasar `py -3 -m pytest -q tests/test_lote28_plantillas.py`.
+- **Pendiente:** instalación del entorno (pide permiso), diseño/confirmación de pasos B y C,
+  datos del usuario de `RELEVO_OPUS.md` §3.1 (MTP, DSpark, archivado de correo), encargos 22-28.
+
+---
+
 ## 2026-12-08 — MTP para Qwen4 en llama.cpp (encargo 29, lote 25)
 
 Quién: GLM (worker, encargo de Claude). Sin commit.

@@ -321,7 +321,7 @@ function pickModel(value) {
   // Elegir un modelo local no cargado = cargarlo ya (lote 22): se libera el que hubiera cargado (uno solo a la vez).
   // Elegir uno de API no toca el local. Si se está respondiendo con el local, la carga espera al siguiente envío.
   if (item?.pid !== "local") S.loadWatch = null;
-  else if (item.path && !S.streaming && !isLoadedModel(item)) loadLocalFromPicker(item, prevValue);
+  else if (item.path && !S.streaming && !(typeof localRunning === "function" && localRunning()) && !isLoadedModel(item)) loadLocalFromPicker(item, prevValue);
   else if (isLoadedModel(item) && S.loadWatch && S.loadWatch.value !== value) S.loadWatch = null;
   if (retry && !S.streaming) setTimeout(() => send("", [], true), 0);   // desde la tarjeta de error: reintentar con el nuevo
 }

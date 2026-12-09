@@ -211,6 +211,6 @@ def test_delegate_edit_exception_does_not_abort_turn(env, monkeypatch):
     evs = _chat(client, h, "reparte el trabajo entre ayudantes")
     results = _results(evs, "delegate_edit")
     assert len(results) == 2, results
-    assert any(r.startswith("Error: el ayudante no pudo terminar") and "sin cuota" in r for r in results), results
+    assert any(r.startswith("Informe del ayudante: falló") and "sin cuota" in r for r in results), results
     assert any("Propuesta" in r and "dos.txt" in r for r in results), results
     assert any(e["type"] == "done" for e in evs)

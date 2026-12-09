@@ -231,6 +231,7 @@ DEFAULTS: dict = {
     "default_system_prompt": BASE_PROMPT,
     # Pasos máximos (llamadas a herramientas) por respuesta del agente (0 = sin límite)
     "agent_max_steps": 100,
+    "agent_auto_continue": 2,
     "temperature": 0.7,
     "max_tokens": 8192,
     # Escritorio de Windows (bandeja, atajos globales y avisos). En el resto de sistemas no hacen nada.

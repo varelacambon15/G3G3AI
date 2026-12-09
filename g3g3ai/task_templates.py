@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,9 @@ from .config import DATA_DIR
 INCLUDED_DIR = Path(__file__).parent / "automation_templates"
 # Carpeta de plantillas del usuario (CRUD)
 USER_DIR = DATA_DIR / "task_templates"
+# Índice de borrados {id: momento} para la sincronización: delete() no tiene acceso a la base de datos
+# (las lápidas SQLite de sync.py), así que se registra aquí y sync.py lo exporta/aplica.
+TOMBSTONES_FILE = DATA_DIR / "task_templates_tombstones.json"
 
 # Validaciones
 VALID_KINDS = {"daily", "interval"}
@@ -140,6 +144,29 @@ def save(tpl: dict) -> dict:
     return tpl
 
 
+def _tombstones() -> dict:
+    """Índice de borrados {id: momento} que usa la sincronización (sync.py)."""
+    try:
+        data = json.loads(TOMBSTONES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _record_tombstone(id: str, when: float) -> None:
+    """Anota un borrado (conserva siempre el momento más reciente)."""
+    tombs = _tombstones()
+    try:
+        prev = float(tombs.get(id, 0) or 0)
+    except (TypeError, ValueError):
+        prev = 0.0
+    if when <= prev:
+        return
+    tombs[id] = when
+    TOMBSTONES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOMBSTONES_FILE.write_text(json.dumps(tombs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def delete(id: str) -> bool:
     """Borra una plantilla del usuario. Las incluidas no se pueden borrar."""
     # Verificar que no sea incluida
@@ -152,6 +179,7 @@ def delete(id: str) -> bool:
         return False
     
     path.unlink()
+    _record_tombstone(id, time.time())   # para que la sincronización no la resucite
     return True
 
 

@@ -4,9 +4,9 @@
   y la dirección del otro equipo.
 - Todo lo que viaja va cifrado y autenticado con esa clave (Fernet = AES + HMAC). Sin la clave no se puede
   leer ni enviar nada, aunque se esté en la misma red.
-- Se sincronizan conversaciones, memoria y los ajustes comunes (proveedores con sus claves API, modo Auto,
-  imágenes, web, instrucciones…). Lo propio de cada equipo (carpetas, modelos locales, puerto, contraseña)
-  no se toca.
+- Se sincronizan conversaciones, memoria, los ajustes comunes (proveedores con sus claves API, modo Auto,
+  imágenes, web, instrucciones…) y las plantillas de tareas del usuario (las incluidas no viajan).
+  Lo propio de cada equipo (carpetas, modelos locales, puerto, contraseña) no se toca.
 - Regla de conflictos: gana el cambio más reciente. Los borrados también se sincronizan.
 """
 from __future__ import annotations
@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import re
 import secrets
 import socket
 import time
@@ -82,7 +84,7 @@ class Sync:
         self.memory = memory
         self.status: dict[str, dict] = {}   # url -> {ok, when, message, received, sent}
         self.last_applied: dict[str, int] = {"conversations": 0, "memories": 0, "projects": 0, "prompts": 0,
-                                             "settings": 0, "providers": 0}
+                                             "task_templates": 0, "settings": 0, "providers": 0}
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
         self._fernet_cache: tuple[str, object] | None = None
@@ -133,7 +135,8 @@ class Sync:
         tombs = [dict(r) for r in q("SELECT kind, uid, deleted FROM tombstones WHERE deleted > ?", (since,)).fetchall()]
         projs = [dict(r) for r in q("SELECT * FROM projects WHERE updated > ?", (since,)).fetchall()]
         prs = [dict(r) for r in q("SELECT * FROM prompts WHERE updated > ?", (since,)).fetchall()]
-        out = {"conversations": convs, "memories": mems, "tombstones": tombs, "projects": projs, "prompts": prs}
+        out = {"conversations": convs, "memories": mems, "tombstones": tombs, "projects": projs, "prompts": prs,
+               "task_templates": self._export_task_templates(since)}
         stamps = dict(self.cfg.data.get("settings_stamps") or {})
         if (self.cfg["settings_updated"] or 0) > since or any(float(t or 0) > since for t in stamps.values()):
             out["settings"] = {"updated": self.cfg["settings_updated"] or 0,
@@ -145,7 +148,7 @@ class Sync:
         """Aplica cambios recibidos. Devuelve cuántos elementos se actualizaron."""
         q, n = self.db._q, 0
         self.last_applied = {"conversations": 0, "memories": 0, "projects": 0, "prompts": 0,
-                             "settings": 0, "providers": 0}
+                             "task_templates": 0, "settings": 0, "providers": 0}
         tomb = {(t["kind"], t["uid"]): t["deleted"]
                 for t in (dict(r) for r in q("SELECT kind, uid, deleted FROM tombstones").fetchall())}
         for t in ch.get("tombstones", []):
@@ -262,9 +265,104 @@ class Sync:
             n += 1
             self.last_applied["prompts"] += 1
 
+        n += self._apply_task_templates(ch.get("task_templates") or {})
+
         st = ch.get("settings")
         if st:
             n += self._apply_settings(st)
+        return n
+
+    # Plantillas de tareas del usuario ----------------------------------------------
+    def _export_task_templates(self, since: float) -> dict:
+        """Plantillas de tareas del usuario: archivos JSON en task_templates.USER_DIR (las incluidas no viajan).
+
+        Como no viven en SQLite, la marca de versión es el mtime del archivo (solo viajan los de mtime > since).
+        Los borrados usan un índice JSON propio (task_templates_tombstones.json, {id: momento}) que actualiza
+        task_templates.delete(): la tabla SQLite de lápidas no es accesible desde ese módulo, así que se eligió
+        el índice JSON como la opción más simple que encaja con el código existente.
+        """
+        from . import task_templates as tt
+        tpls = []
+        if tt.USER_DIR.exists():
+            for path in sorted(tt.USER_DIR.glob("*.json")):
+                try:
+                    mtime = path.stat().st_mtime
+                    if mtime <= since:
+                        continue
+                    tpl = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(tpl, dict) or not tpl.get("id"):
+                    continue
+                tpl["updated"] = mtime
+                tpls.append(tpl)
+        tombs = {}
+        for tid, when in tt._tombstones().items():
+            try:
+                when = float(when)
+            except (TypeError, ValueError):
+                continue
+            if when > since:
+                tombs[tid] = when
+        return {"templates": tpls, "tombstones": tombs}
+
+    def _apply_task_templates(self, ch: dict) -> int:
+        """Aplica plantillas recibidas: gana la versión más reciente (mtime) y los borrados no resucitan.
+
+        Una plantilla inválida se ignora sin tumbar el apply (mismo espíritu que el resto de categorías).
+        Al escribir se fija el mtime del archivo al updated recibido (os.utime) para no reenviarla en bucle.
+        """
+        from . import task_templates as tt
+        n = 0
+        tombs = tt._tombstones()
+        for tid, deleted in (ch.get("tombstones") or {}).items():
+            if not isinstance(tid, str) or not re.fullmatch(r"[a-z0-9_]+", tid):
+                continue    # id seguro para nombre de archivo (nada de ../)
+            try:
+                deleted = float(deleted)
+            except (TypeError, ValueError):
+                continue
+            try:
+                prev = float(tombs.get(tid, 0) or 0)
+            except (TypeError, ValueError):
+                prev = 0.0
+            if deleted <= prev:
+                continue
+            path = tt.USER_DIR / f"{tid}.json"
+            try:
+                if path.exists() and path.stat().st_mtime < deleted:
+                    path.unlink()
+                    n += 1
+            except OSError:
+                pass
+            tt._record_tombstone(tid, deleted)   # se propaga al siguiente export y bloquea resucitaciones
+            tombs[tid] = deleted
+        for tpl in ch.get("templates") or []:
+            if not isinstance(tpl, dict):
+                continue
+            tpl = dict(tpl)
+            tid = tpl.get("id") or ""
+            if not isinstance(tid, str) or not re.fullmatch(r"[a-z0-9_]+", tid):
+                continue
+            try:
+                updated = float(tpl.pop("updated", 0) or 0)
+                prev = float(tombs.get(tid, 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if prev >= updated:
+                continue    # borrada aquí después de esa versión: no resucita
+            path = tt.USER_DIR / f"{tid}.json"
+            try:
+                if path.exists() and path.stat().st_mtime >= updated:
+                    continue    # lo local es igual o más reciente
+                tt._validate_template(tpl)
+                tt.USER_DIR.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(tpl, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.utime(path, (updated, updated))
+            except (tt.TemplateError, OSError):
+                continue
+            n += 1
+            self.last_applied["task_templates"] += 1
         return n
 
     @staticmethod
