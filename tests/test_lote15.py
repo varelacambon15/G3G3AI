@@ -15,6 +15,22 @@ import pytest
 from test_app import _FakeHubClient, _write_gguf, auth, env, free_port, load_model  # noqa: F401
 
 
+_ultimo_mtime = 0
+
+
+def _bump_mtime(folder: Path) -> None:
+    """Fuerza un mtime del directorio estrictamente creciente. La caché de local_models se invalida por
+    el mtime de la carpeta y, con reloj grueso (tmpfs, contenedores, GH Actions), escribir dos archivos
+    seguidos no cambia el mtime: la firma queda igual y el test fallaba al azar (además, la escritura
+    posterior «resetea» el mtime que el bump había adelantado). El valor recordado garantiza que cada
+    llamada deja un mtime mayor que todas las anteriores, venga el reloj de donde venga."""
+    global _ultimo_mtime
+    st = folder.stat()
+    nuevo = max(st.st_mtime_ns, _ultimo_mtime + 1_000_000)
+    os.utime(folder, ns=(st.st_atime_ns, nuevo))
+    _ultimo_mtime = nuevo
+
+
 def _wait_until(fn, timeout: float = 10.0) -> bool:
     end = time.time() + timeout
     while time.time() < end:
@@ -97,9 +113,11 @@ def test_local_models_cache_and_partials(env):
     first = hub.local_models()
     assert any(m["name"] == "a-Q4_K_M.gguf" for m in first)
     (folder / "b-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\0" * 10)  # cambia la firma del directorio
+    _bump_mtime(folder)
     second = hub.local_models()
     assert any(m["name"] == "b-Q4_K_M.gguf" for m in second)
     (folder / "c-Q4_K_M.gguf.part").write_bytes(b"GGUF" + b"\0" * 4)
+    _bump_mtime(folder)
     part = next(m for m in hub.local_models() if m["name"] == "c-Q4_K_M.gguf")
     assert part["partial"] is True and part["path"].endswith("c-Q4_K_M.gguf")
 
