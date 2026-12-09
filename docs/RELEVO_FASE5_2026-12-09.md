@@ -22,7 +22,8 @@ Todo lo de aquí está re-verificado en disco tras el corte de sesión; nada sal
 
 ## 3. Causa de las muertes del runner
 - **Antivirus Sophos** (visore de eventos, Application, «Sophos System Protection», id 42): 15:05:46 «python.exe belongs to virus/spyware Impact_9b (T1486)»; 15:05:47 «tests\test_lote15.py» y «run_fase5.py» belong to «Cleanup_3e (T1218.010)». El evento nombra el mismo archivo que quedó con la fila a medias. El registro no dice «proceso terminado»: causa muy probable, no probada.
-- **La muerte en `test_lote20.py` (≈15:12) no tiene causa registrada**: Sophos no logged nada a esa hora y no hay traza. No viene del código: nada en `tests/` mata procesos, y los `taskkill` de `g3g3ai/` apuntan a los PID de sus propios hijos.
+- **La muerte en `test_lote20.py` (≈15:12): causa no determinada.** Evidencia: murió durante su 2º test (carga de modelos locales), según se vio en la sesión y sin poder re-confirmarse desde disco (la salida guardada tiene 1 byte); sin `.done`, sin fila en el `.tsv`, sin traza en el log; Sophos no registró nada a esa hora. Nada en `tests/` mata procesos y los `taskkill` de `g3g3ai/` apuntan a los PID de sus propios hijos.
+- **Antecedente (`test_lote15.py`, 15:05):** exit 0 sin resumen con la fila a medias, y `tests/test_lote15.py` apareció modificado y hubo que restaurarlo con `git checkout`. Junto con lo anterior sugiere código de la app que hace `os._exit(0)` o limpieza de procesos dentro de pytest (por comprobar en el forense a fondo).
 - A las 15:17:23 el equipo entró en espera por la tapeta (System, Kernel-Power 506). Un runner no sobrevive a eso.
 
 ## 4. Relanzada (desde `C:\Github\G3G3AI`; nunca dos runners a la vez; equipo despierto)
