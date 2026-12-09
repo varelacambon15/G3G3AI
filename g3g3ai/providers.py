@@ -832,7 +832,7 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
     if local and opts.get("n_ctx"):  # nunca pedir más salida de la que cabe: lo demás es contexto para la conversación
         from .context import local_reply_tokens
         max_tokens = local_reply_tokens(int(opts["n_ctx"]), int(opts.get("max_tokens") or 2048))
-    continuations = nudges = verifies = empties = thinking_retries = degen_retries = plan_nudges = 0
+    continuations = nudges = verifies = empties = thinking_retries = degen_retries = plan_nudges = effort_dropped = 0
     billing_seen: dict = {}
     reasoning_seen = False
     cjk_ok = any(_CJK.search(str(m.get("content") or "")) for m in messages if m.get("role") == "user")
@@ -869,6 +869,13 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
                     "temperature": opts.get("temperature"), "max_tokens": max_tokens,
                     "stream_options": {"include_usage": True}}
             body = {k: v for k, v in body.items() if v is not None}
+            if not local and not effort_dropped:
+                # P6 freno de razonamiento: los modelos de nube que «piensan» reciben un
+                # esfuerzo acotado para no quemar cientos de miles de tokens razonando.
+                effort = str(opts.get("reasoning_effort") or (ctx.cfg.get("reasoning_effort") if ctx else None)
+                             or "").strip().lower()
+                if effort in ("low", "medium", "high"):
+                    body["reasoning_effort"] = effort
             if local:
                 body["cache_prompt"] = True  # reutiliza el prefijo ya procesado: el turno siguiente no relee todo el prompt
                 body["return_progress"] = True  # llama.cpp informa de cuánto lleva leído del prompt (barra de progreso)
@@ -970,6 +977,14 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
                     yield {"type": "content", "text": DEGEN_MSG}
                     return
                 except (ProviderError, httpx.TransportError) as e:
+                    if (isinstance(e, ProviderError) and body.get("reasoning_effort")
+                            and not content and not calls
+                            and re.search(r"reasoning|unsupported|unknown|not support|unexpected", str(e), re.I)):
+                        # P6: este proveedor no admite ajustar el razonamiento; se retira y se reintenta sin él
+                        effort_dropped = 1
+                        del body["reasoning_effort"]
+                        yield {"type": "status", "text": "↪ El proveedor no admite el freno de razonamiento; sigue sin él…"}
+                        continue
                     smaller = cap_from_error(str(e), max_tokens) if isinstance(e, ProviderError) else None
                     if smaller and not content and not calls and attempt < 2:
                         max_tokens = body["max_tokens"] = smaller

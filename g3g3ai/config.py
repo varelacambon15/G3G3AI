@@ -234,6 +234,7 @@ DEFAULTS: dict = {
     "agent_auto_continue": 2,
     "temperature": 0.7,
     "max_tokens": 8192,
+    "reasoning_effort": "low",  # P6: freno de razonamiento (low | medium | high | auto = sin enviar)
     # Escritorio de Windows (bandeja, atajos globales y avisos). En el resto de sistemas no hacen nada.
     "close_to_tray": True,       # cerrar la ventana la oculta en la bandeja del sistema
     "desktop_open_at_login": False,      # abrir G3 al iniciar Windows (minimizado en la bandeja)

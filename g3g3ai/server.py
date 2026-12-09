@@ -3065,7 +3065,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         project = db.get_project(conv["project_id"]) if conv.get("project_id") else None
         profile_temp = pcfg.get("temperature") if pcfg else None
         opts = {"temperature": body.get("temperature", profile_temp if profile_temp is not None else cfg["temperature"]),
-                "max_tokens": body.get("max_tokens", cfg["max_tokens"])}
+                "max_tokens": body.get("max_tokens", cfg["max_tokens"]),
+                "reasoning_effort": cfg.get("reasoning_effort", "low")}
         denied_log: list[dict] = []   # acciones que la tarea sin supervisión denegó por falta de permiso
 
         def memory_for(chosen_pid: str) -> bool:
@@ -3911,7 +3912,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         last_user = max((i for i, m in enumerate(msgs_all) if m["role"] == "user"), default=-1)
         base = {**conv, "messages": msgs_all[:last_user + 1]}   # la última pregunta, sin la respuesta que ya hubiera
         opts = {"temperature": body.get("temperature", cfg["temperature"]),
-                "max_tokens": body.get("max_tokens", cfg["max_tokens"])}
+                "max_tokens": body.get("max_tokens", cfg["max_tokens"]),
+                "reasoning_effort": cfg.get("reasoning_effort", "low")}
 
         async def prepare(pid: str, model: str) -> tuple[list, dict]:
             """Mensajes y opciones del proveedor para comparar (mismo historial en los dos paneles)."""
@@ -3985,7 +3987,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         last_user = max((i for i, m in enumerate(msgs_all) if m["role"] == "user"), default=-1)
         base = {**conv, "messages": msgs_all[:last_user + 1]}
         opts = {"temperature": body.get("temperature", cfg["temperature"]),
-                "max_tokens": body.get("max_tokens", cfg["max_tokens"])}
+                "max_tokens": body.get("max_tokens", cfg["max_tokens"]),
+                "reasoning_effort": cfg.get("reasoning_effort", "low")}
 
         async def gen():
             t0, text, used_in, used_out, cost = time.time(), "", 0, 0, None
