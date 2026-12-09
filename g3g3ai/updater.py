@@ -325,6 +325,8 @@ class Updater:
                 except Exception:  # noqa: BLE001
                     pass
             time.sleep(1.5)
+            if os.environ.get("PYTEST_CURRENT_TEST"):   # P8: bajo pytest, salir a lo bruto rompería la suite entera
+                return
             os._exit(0)
         threading.Thread(target=bye, daemon=True).start()
 
@@ -335,8 +337,15 @@ def wait_for_previous() -> None:
     if not pid:
         return
     for _ in range(60):
-        try:
-            os.kill(int(pid), 0)
-        except (OSError, ValueError):
+        if os.name == "nt":          # P8: en Windows os.kill(pid, 0) TERMINA el proceso; se sondea sin matar
+            from .tasks import _pid_alive
+            alive = _pid_alive(int(pid))
+        else:
+            try:
+                os.kill(int(pid), 0)
+                alive = True
+            except (OSError, ValueError):
+                alive = False
+        if not alive:
             return
         time.sleep(0.25)
