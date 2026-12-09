@@ -1,0 +1,13 @@
+{
+  "id": "vigilar_web",
+  "name": "Vigilar una web y avisarme si cambia",
+  "description": "Vigila una página web y avisa si cambia",
+  "category": "vigilancia",
+  "kind": "interval",
+  "when": 60,
+  "days": [],
+  "what": "read",
+  "write_roots": "",
+  "prompt": "Comprueba si ha cambiado la página web que te indico en el encargo; si cambia, resume qué es distinto y avísame en el informe.",
+  "fields": []
+}

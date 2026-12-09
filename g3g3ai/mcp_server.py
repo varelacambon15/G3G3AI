@@ -1,9 +1,9 @@
-"""G3G3AI como servidor MCP (transporte HTTP «streamable»): Claude Code y otros clientes MCP pueden delegarle trabajo.
+"""G3 como servidor MCP (transporte HTTP «streamable»): Claude Code y otros clientes MCP pueden delegarle trabajo.
 
     claude mcp add --transport http g3g3ai http://127.0.0.1:8800/mcp
 
 Herramientas:
-- ask: pregunta o encarga algo a G3G3AI con el modelo que elijas (local o de API). Queda como conversación en la app.
+- ask: pregunta o encarga algo a G3 con el modelo que elijas (local o de API). Queda como conversación en la app.
 - list_models: modelos disponibles (local cargado y proveedores activos).
 
 Las tareas con herramientas se ejecutan SIN SUPERVISIÓN (nadie puede aprobar acciones desde Claude): todo lo que pediría
@@ -16,7 +16,7 @@ import json
 PROTOCOL = "2025-06-18"
 TOOLS = [
     {"name": "ask",
-     "description": ("Pregunta o encarga una tarea a G3G3AI, el cliente de IA local del usuario. Úsalo para consultas que "
+     "description": ("Pregunta o encarga una tarea a G3, el cliente de IA local del usuario. Úsalo para consultas que "
                      "conviene resolver con un modelo local (privado, gratis) o con otro proveedor (OpenCode Go, DeepSeek, "
                      "Gemini…), o para tareas sobre los archivos y el correo del usuario en su equipo. Devuelve la respuesta "
                      "y un conversation_id para continuar la conversación."),
@@ -30,7 +30,7 @@ TOOLS = [
          "conversation_id": {"type": "string", "description": "Para continuar una conversación anterior"}},
          "required": ["prompt"]}},
     {"name": "list_models",
-     "description": "Lista los modelos que G3G3AI puede usar ahora: el modelo local cargado y los proveedores de API activos.",
+     "description": "Lista los modelos que G3 puede usar ahora: el modelo local cargado y los proveedores de API activos.",
      "inputSchema": {"type": "object", "properties": {
          "provider": {"type": "string", "description": "Si se indica, lista los modelos de ese proveedor"}}}},
 ]
@@ -60,7 +60,7 @@ async def handle(msg: dict, call_tool) -> dict | None:
         asked = (msg.get("params") or {}).get("protocolVersion")
         return result(rid, {"protocolVersion": asked or PROTOCOL, "capabilities": {"tools": {"listChanged": False}},
                             "serverInfo": {"name": "g3g3ai", "version": __version__},
-                            "instructions": "G3G3AI: cliente de IA local del usuario. Usa «ask» para delegarle consultas."})
+                            "instructions": "G3: cliente de IA local del usuario. Usa «ask» para delegarle consultas."})
     if method == "ping":
         return result(rid, {})
     if method == "tools/list":
@@ -73,7 +73,7 @@ async def handle(msg: dict, call_tool) -> dict | None:
         try:
             text, is_err = await call_tool(name, args)
         except Exception as e:  # noqa: BLE001
-            text, is_err = f"Error interno de G3G3AI: {e}", True
+            text, is_err = f"Error interno de G3: {e}", True
         return result(rid, text_result(text, is_err))
     return error(rid, -32601, f"Método no soportado: {method}")
 

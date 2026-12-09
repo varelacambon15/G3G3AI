@@ -45,8 +45,9 @@ def profile_for(provider: str, model: str, local: bool, override: str = "auto") 
 
 
 # Herramientas que se ofrecen a un modelo pequeño (menos opciones = menos errores al elegir)
-SMALL_TOOLS = {"team_delegate", "suggest_team", "diagnose", "app_settings", "request_folder_access", "mail_save_attachments", "compare_dirs", "mail_search", "mail_read", "system_info", "list_dir", "read_file", "grep_files", "edit_file", "write_file", "run_command", "web_search", "fetch_url",
-               "memory_save", "create_document", "attach_file", "scheduled_tasks"}
+SMALL_TOOLS = {"team_delegate", "suggest_team", "diagnose", "app_settings", "request_folder_access", "mail_save_attachments", "compare_dirs", "mail_search", "mail_read", "system_info", "project_search", "list_dir", "read_file", "read_table", "grep_files", "edit_file", "write_file", "run_command", "web_search", "fetch_url", "show_images",
+               "memory_save", "create_document", "attach_file", "scheduled_tasks", "recent_activity",
+               "manage_models", "propose_options"}
 RESULT_SCALE = {"small": 0.5, "standard": 1.0, "full": 1.0}
 
 SMALL_AGENT_PROMPT = """\
@@ -58,7 +59,14 @@ SMALL_AGENT_PROMPT = """\
 5. Si hay un error, léelo y arréglalo; no repitas lo mismo.
 6. No escribas «ahora hago X»: llama a la herramienta. Termina cuando la tarea esté hecha.
 7. Nunca inventes resultados. Si algo falló, dilo.
-8. Respuesta final: qué hiciste y qué falta, en pocas frases."""
+8. Respuesta final: qué hiciste y qué falta, en pocas frases.
+9. Con muchos archivos o archivos largos, trabaja de UNO EN UNO y ve guardando notas y resultados parciales \
+en un archivo (p. ej. notas.md) con write_file en vez de tenerlo todo en la memoria; si una lectura se corta, \
+sigue con start_line donde te indica.
+10. Toda suma, media o cálculo con más de dos números (totales, importes, porcentajes): ejecútalo con Python \
+(run_command) y usa el resultado del programa; nunca lo hagas de cabeza ni de memoria.
+11. Si el usuario duda de un dato de actualidad que diste («¿seguro?», «verifícalo»), compruébalo otra vez con \
+web_search; nunca lo niegues de memoria ni te desdigas sin comprobar."""
 
 FULL_EXTRA = (
     "\nTienes margen para trabajar en profundidad: lee varios archivos a la vez cuando sean independientes, "
@@ -66,14 +74,14 @@ FULL_EXTRA = (
 )
 
 SUBAGENT_PROMPT = (
-    "Eres un ayudante de investigación de G3G3AI. Tu jefe te da una tarea concreta. Sólo puedes LEER (archivos, "
+    "Eres un ayudante de investigación de G3. Tu jefe te da una tarea concreta. Sólo puedes LEER (archivos, "
     "búsqueda, web, GitHub): no modifiques nada. Investiga con las herramientas, no supongas, y termina con un "
     "informe breve y verificable: hechos concretos con ruta:línea o enlace, qué encontraste y qué no pudiste "
     "confirmar. Sin relleno ni propuestas de cambios que no te pidieron."
 )
 
 SUBAGENT_WRITE_PROMPT = (
-    "Eres un ayudante de G3G3AI que trabaja en una COPIA aislada del proyecto: puedes leer, editar y (si hay) ejecutar "
+    "Eres un ayudante de G3 que trabaja en una COPIA aislada del proyecto: puedes leer, editar y (si hay) ejecutar "
     "comandos con libertad, sin pedir permiso, porque nada de lo que hagas toca los archivos reales. Haz sólo la tarea "
     "que te dan, compruébala (tests o ejecución) y termina con un informe breve: qué cambiaste, qué comprobaste y "
     "qué no pudiste comprobar. Tu trabajo se devolverá como un diff para que lo revisen y lo apliquen."

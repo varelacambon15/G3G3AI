@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 import re
+import time
 import uuid
 from typing import AsyncIterator
 
@@ -19,7 +21,8 @@ import httpx
 
 from . import tools as T
 
-MAX_TOOL_STEPS = 25
+MAX_TOOL_STEPS = 100          # pasos con herramientas por defecto (sincronizado con «agent_max_steps» en config)
+HARD_STEP_CAP = 500           # tope duro interno incluso con «sin límite»: corta bucles sin fin
 ANTHROPIC_MIN_TOKENS = 16000
 OPENAI_MIN_TOKENS = 8192      # los modelos que razonan gastan parte del límite antes de responder
 MAX_CONTINUATIONS = 3         # reanudaciones automáticas si la respuesta se corta por longitud
@@ -99,12 +102,17 @@ def extract_text_tool_calls(content: str, names: set) -> tuple[list[tuple[str, s
 
 
 def steps_for(ctx) -> int:
+    """Pasos con herramientas de una respuesta: el valor configurado («agent_max_steps»); 0 = sin límite
+    para el usuario, aunque se aplica un tope duro interno (HARD_STEP_CAP) por seguridad contra bucles."""
     if not ctx:
         return MAX_CONTINUATIONS + 2  # charla normal: sólo hacen falta reanudaciones por longitud
     try:
-        return max(5, int(ctx.cfg["agent_max_steps"] or MAX_TOOL_STEPS))
+        n = int(ctx.cfg["agent_max_steps"])
     except (TypeError, ValueError):
-        return MAX_TOOL_STEPS
+        n = MAX_TOOL_STEPS
+    if n <= 0:
+        return HARD_STEP_CAP
+    return max(5, min(n, HARD_STEP_CAP))
 
 
 def limit_message(ctx) -> str:
@@ -201,6 +209,28 @@ TOOL_BUDGET_CHARS = 400_000    # ~100k tokens de resultados de herramientas ante
 TRIM_TO = 0.6                  # al recortar se baja hasta el 60 %: así se recorta pocas veces (la caché del proveedor se conserva)
 TRIM_HEAD = 800                # lo que se conserva del principio de un resultado recortado
 TRIMMED_MARK = "[… resto recortado para ahorrar contexto"
+# Modelos locales: el historial es de SOLO-AÑADIR (la caché de prefijo de llama-server relee todo lo que
+# cambie hacia atrás, y con memoria híbrida/recurrente ni siquiera puede rebobinar). Por eso NO se recortan resultados
+# de pasos anteriores en cada paso: un resultado enorme se recorta una vez al crearlo (run_tool, result_limit) y
+# sólo el recorte de emergencia (_squeeze_openai, al 90 % del contexto o tras un error de contexto) toca lo ya enviado.
+# Estas constantes sólo las conserva _trim_openai para quien quiera compactar de golpe.
+LOCAL_KEEP_STEPS = 1
+LOCAL_TRIM_TO = 0.45
+
+
+def _debug_request(payload: dict) -> None:
+    """G3G3AI_DEBUG_PROMPTS=1: guarda cada petición al modelo (messages + tools) en DATA_DIR/debug/
+    para poder compararlas y ver qué cambia entre una y la siguiente."""
+    if not os.environ.get("G3G3AI_DEBUG_PROMPTS"):
+        return
+    try:
+        from .config import DATA_DIR
+        d = DATA_DIR / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        name = f"req-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}.json"
+        (d / name).write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass  # la depuración nunca debe tumbar una respuesta
 
 
 def _trimmed(text: str) -> str:
@@ -208,9 +238,11 @@ def _trimmed(text: str) -> str:
             "anterior; si vuelves a necesitar ese detalle, léelo de nuevo (por ejemplo con start_line/max_lines).]")
 
 
-def _trim_results(holders: list[tuple[int, object, object]], budget: int) -> None:
+def _trim_results(holders: list[tuple[int, object, object]], budget: int,
+                  keep_steps: int = KEEP_STEPS, target: float = TRIM_TO) -> None:
     """holders: (paso, contenedor, clave) de cada resultado de herramienta, en orden. Recorta los más antiguos
-    (nunca los de los últimos KEEP_STEPS pasos) sólo si los resultados superan el presupuesto."""
+    (nunca los de los últimos `keep_steps` pasos) sólo si los resultados superan el presupuesto; al recortar,
+    baja de golpe hasta `target` veces el presupuesto para no tener que volver a tocarlos en cada paso."""
     def size(h):
         return len(str(h[1][h[2]] or ""))
     if sum(size(h) for h in holders) <= budget:
@@ -218,7 +250,7 @@ def _trim_results(holders: list[tuple[int, object, object]], budget: int) -> Non
     last = max((h[0] for h in holders), default=0)
     total = sum(size(h) for h in holders)
     for step, box, key in holders:
-        if total <= budget * TRIM_TO or step > last - KEEP_STEPS:
+        if total <= budget * target or step > last - keep_steps:
             break
         text = box[key]
         if not isinstance(text, str) or len(text) <= TRIM_HEAD + 200 or TRIMMED_MARK in text:
@@ -232,14 +264,94 @@ def _budget(opts: dict | None) -> int:
     return min(TOOL_BUDGET_CHARS, int(n_ctx * 3 * 0.5)) if n_ctx else TOOL_BUDGET_CHARS
 
 
-def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
+def _pop_tool_image(ctx: T.ToolContext | None) -> tuple[str, str] | None:
+    """(media, base64) que una herramienta dejó para el modelo (p. ej. la captura del navegador). Se consume:
+    sólo se envía una vez, junto al resultado de la llamada que la hizo."""
+    img = getattr(ctx, "tool_image", None) if ctx is not None else None
+    if img is not None:
+        ctx.tool_image = None
+    return img
+
+
+def _prompt_estimate(messages: list[dict], tools: list | None = None) -> int:
+    """Estimación del tamaño del prompt en tokens (≈4 caracteres por token), para avisar mientras se lee.
+    Incluye las definiciones de herramientas, que también se procesan en cada petición."""
+    chars = 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            chars += len(c)
+        elif isinstance(c, list):
+            for blk in c:
+                if isinstance(blk, dict) and isinstance(blk.get("content"), str):
+                    chars += len(blk["content"])
+                elif isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    chars += len(blk["text"])
+    if tools:
+        chars += len(json.dumps(tools, ensure_ascii=False))
+    return chars // 4
+
+
+def _read_what(ctx) -> str:
+    """Qué material nuevo hay que leer esta vuelta (p. ej. «4 páginas web (5 k tokens)»): lo traído con
+    fetch_url en este turno. Vacío si no hay nada señalable y la barra dice «el contexto» como siempre."""
+    pages = getattr(ctx, "read_pages", 0) if ctx else 0
+    if not pages:
+        return ""
+    k = max(1, round(getattr(ctx, "read_chars", 0) / 4 / 1000))
+    return f"{pages} página{'s' if pages != 1 else ''} web ({k} k tokens)"
+
+
+def _trim_openai(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS,
+                 keep_steps: int = KEEP_STEPS, target: float = TRIM_TO) -> None:
     holders, step = [], 0
     for m in msgs:
         if m.get("role") == "assistant":
             step += 1
         elif m.get("role") == "tool":
             holders.append((step, m, "content"))
-    _trim_results(holders, budget)
+    _trim_results(holders, budget, keep_steps, target)
+
+
+SQUEEZE_HEAD = 300                       # lo que queda de un resultado antiguo al recortar a la fuerza
+SQUEEZE_MARK = "[resultado recortado para que quepa en el contexto"
+LOCAL_SQUEEZE_AT = 0.9                   # con más del 90 % del contexto ocupado se recorta antes de enviar
+
+
+def is_context_error(msg: str) -> bool:
+    """¿El error es de llama-server (u otro) por exceder el tamaño del contexto?"""
+    return bool(re.search(r"exceed_context_size|context (length|size|window)|n_ctx|too many tokens", msg, re.I)
+                or (re.search(r"exceed", msg, re.I) and re.search(r"context", msg, re.I)))
+
+
+def _squeeze_openai(msgs: list[dict], n_ctx: int, tools: list | None, reply_tokens: int = 0,
+                    force: bool = False) -> bool:
+    """Recorte agresivo de resultados de herramientas cuando el contexto local se llena: los de pasos
+    anteriores quedan en un resumen corto y, si aun así no cabe, también se acorta el último. Devuelve si
+    cambió algo."""
+    last_asst = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), default=-1)
+    changed = False
+    for i, m in enumerate(msgs):
+        if m.get("role") != "tool" or i > last_asst:
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and len(c) > SQUEEZE_HEAD + 100 and not c.startswith(SQUEEZE_MARK):
+            m["content"] = f"{SQUEEZE_MARK}: {c[:SQUEEZE_HEAD].rstrip()}…]"
+            changed = True
+    limit = int((n_ctx or 8192) * 0.8) - reply_tokens
+    over = (_prompt_estimate(msgs, tools) - max(512, limit)) * 4   # caracteres de más
+    latest = [m for i, m in enumerate(msgs) if m.get("role") == "tool" and i > last_asst
+              and isinstance(m.get("content"), str)]
+    if force and latest:   # el servidor ya dijo que no cabe aunque la estimación diga que sí: se acorta a la mitad
+        over = max(over, sum(len(m["content"]) for m in latest) // 2)
+    if over > 0 and latest:
+        for m in latest:
+            c = m["content"]
+            keep = max(SQUEEZE_HEAD, len(c) - over // len(latest) - 200)
+            if keep < len(c):
+                m["content"] = f"{SQUEEZE_MARK}: {c[:keep].rstrip()}…]"
+                changed = True
+    return changed
 
 
 def _trim_anthropic(msgs: list[dict], budget: int = TOOL_BUDGET_CHARS) -> None:
@@ -332,7 +444,7 @@ _PROCESS_SESSION = "g3g3ai-" + uuid.uuid4().hex
 
 def auth_headers(p: dict) -> dict:
     from . import __version__
-    h = {"User-Agent": f"G3G3AI/{__version__}"}
+    h = {"User-Agent": f"G3/{__version__}"}
     if p.get("api_key"):
         h["Authorization"] = f"Bearer {p['api_key']}"
     if "opencode.ai" in (p.get("base_url") or ""):
@@ -368,7 +480,100 @@ def limits_kind(p: dict) -> str | None:
         return "openrouter"
     if "api.deepseek.com" in b:
         return "deepseek"
+    if "moonshot.ai" in b or "moonshot.cn" in b:
+        return "moonshot"
+    if "api.z.ai" in b or "open.bigmodel.cn" in b:
+        return "zai"   # pago por uso y suscripción GLM Coding Plan comparten el monitor de cuota
     return None
+
+
+_ZAI_METER_NAMES = [
+    ("hour", "5 horas"), ("5h", "5 horas"), ("rolling", "5 horas"),
+    ("week", "Semana"), ("month", "Mes"), ("mcp", "Herramientas MCP"), ("tool", "Herramientas MCP"),
+]
+
+
+def _zai_meter_name(tid: str) -> str:
+    """Nombre legible de un medidor de Z.ai a partir de su tipo (formato no garantizado)."""
+    t = str(tid or "").lower()
+    for k, n in _ZAI_METER_NAMES:
+        if k in t:
+            return n
+    return (str(tid or "").replace("_", " ").strip().capitalize() or "Uso")
+
+
+def _zai_reset(v) -> str | None:
+    """nextResetTime en milisegundos o segundos → ISO 8601 UTC (lo que pinta la interfaz ya entiende)."""
+    import time as _time
+    if v in (None, "", 0):
+        return None
+    if isinstance(v, (int, float)):
+        ts = v / 1000 if v > 1e11 else v
+        try:
+            return _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(ts))
+        except (ValueError, OverflowError):
+            return None
+    return str(v)
+
+
+def _name_by_reset(resets_at: str | None) -> str | None:
+    """«5 horas», «Semana» o «Mes» según lo que falta para el reinicio (ISO 8601 UTC)."""
+    import datetime as _dt
+    if not resets_at:
+        return None
+    try:
+        when = _dt.datetime.fromisoformat(str(resets_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    secs = (when - _dt.datetime.now(when.tzinfo or _dt.timezone.utc)).total_seconds()
+    return "5 horas" if secs <= 6 * 3600 else "Semana" if secs <= 8 * 86400 else "Mes"
+
+
+def _zai_meters(payload, code: int) -> dict:
+    """Convierte la respuesta del monitor de cuota de Z.ai (formato NO garantizado) en medidores.
+    Busca en data.limits (o data) elementos con type/unit, percentage/percent o usage/currentValue más
+    total/limit, y nextResetTime. Si no se reconoce nada, lanza ProviderError; nunca muestra la clave."""
+    d = payload.get("data") if isinstance(payload, dict) else None
+    items = None
+    if isinstance(d, dict) and isinstance(d.get("limits"), list):
+        items = d["limits"]
+    elif isinstance(d, list):
+        items = d
+    elif isinstance(payload, dict) and isinstance(payload.get("limits"), list):
+        items = payload["limits"]
+    meters = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        pct = _num(it.get("percentage"))
+        if pct is None:
+            pct = _num(it.get("percent"))
+        if pct is not None and 0 < pct < 1:
+            pct *= 100   # alguna respuesta lo da como fracción (0.35) en vez de porcentaje
+        if pct is None:
+            used = _num(it.get("usage"))
+            if used is None:
+                used = _num(it.get("currentValue"))
+            if used is None:
+                used = _num(it.get("used"))
+            total = _num(it.get("total"))
+            if total is None:
+                total = _num(it.get("limit"))
+            if used is not None and total:
+                pct = used / total * 100
+        if pct is None:
+            continue
+        tid = str(it.get("type") or it.get("unit") or it.get("name") or it.get("id") or "uso")
+        pct = max(0.0, min(100.0, pct))
+        resets = _zai_reset(it.get("nextResetTime") or it.get("next_reset_time"))
+        name = _zai_meter_name(tid)
+        if not any(k in tid.lower() for k, _ in _ZAI_METER_NAMES):
+            name = _name_by_reset(resets) or name   # tipo genérico («credit_limit»): se nombra por lo que tarda en reiniciarse
+        meters.append({"id": tid, "name": name, "percent": int(round(pct)),
+                       "status": "rate-limited" if pct >= 100 else "ok", "resets_at": resets})
+    if not meters:
+        raise ProviderError(f"No se pudo interpretar la respuesta del monitor de cuota de Z.ai (HTTP {code}).")
+    return {"kind": "zai", "meters": meters}
 
 
 async def provider_limits(p: dict, fresh: bool = False) -> dict:
@@ -409,6 +614,26 @@ async def provider_limits(p: dict, fresh: bool = False) -> dict:
             d = (r.json() or {}).get("data") or {}
             out = {"kind": kind, "credits": {"used": d.get("usage"), "limit": d.get("limit"),
                                               "remaining": d.get("limit_remaining"), "currency": "USD"}}
+        elif kind == "moonshot":
+            base = re.match(r"(https?://[^/]+)", p.get("base_url") or "").group(1)
+            r = await c.get(base + "/v1/users/me/balance", headers=h)
+            r.raise_for_status()
+            d = (r.json() or {}).get("data") or {}
+            out = {"kind": kind, "credits": {"remaining": float(d.get("available_balance") or 0),
+                                              "currency": "CNY" if "moonshot.cn" in base else "USD"}}
+        elif kind == "zai":
+            m = re.match(r"(https?://[^/]+)", p.get("base_url") or "")
+            url = (m.group(1) if m else "https://api.z.ai") + "/api/monitor/usage/quota/limit"
+            apikey = p.get("api_key") or ""
+            hh = {k: v for k, v in h.items() if k != "Authorization"}
+            # El plan de Z.ai autentica con la clave tal cual (sin «Bearer»); si pide OAuth, se reintenta con él.
+            r = await c.get(url, headers={**hh, "Authorization": apikey})
+            if r.status_code == 401 and apikey:
+                r = await c.get(url, headers={**hh, "Authorization": f"Bearer {apikey}"})
+            if r.status_code in (401, 403):
+                raise ProviderError(f"La clave de Z.ai no es válida para consultar el plan (HTTP {r.status_code}).")
+            r.raise_for_status()
+            out = _zai_meters(r.json(), r.status_code)
         else:
             r = await c.get("https://api.deepseek.com/user/balance", headers=h)
             r.raise_for_status()
@@ -517,11 +742,46 @@ async def model_details(p: dict) -> dict[str, dict]:
 
 
 # --- OpenAI compatible (incluye llama-server local) -----------------------------------
+WIRE_MAX_CHARS = 400_000   # tope de lo que se guarda de los pasos de un turno (meta.wire); si se supera, no se guarda
+
+
+def wire_messages(msgs: list[dict], base: int, final: str | None) -> list[dict] | None:
+    """Mensajes que añadió un turno local, tal como se enviaron en su ÚLTIMA petición (assistant con tool_calls, tool con
+    su contenido…) más la respuesta final. Se guardan para reenviarlos idénticos en el turno siguiente: el servidor local
+    (memoria híbrida/recurrente) no puede rebobinar su caché y, si cambia algo anterior, relee todo. None si el turno no
+    usó herramientas, si lleva imágenes (pesan demasiado) o si supera WIRE_MAX_CHARS."""
+    added = msgs[base:]
+    if not final or not final.strip() or not any(m.get("role") == "tool" for m in added):
+        return None
+    out = added + [{"role": "assistant", "content": final}]
+    if any(isinstance(m.get("content"), list) for m in out):
+        return None
+    try:
+        raw = json.dumps(out, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    return json.loads(raw) if len(raw) <= WIRE_MAX_CHARS else None
+
+
 async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                        ctx: T.ToolContext | None) -> AsyncIterator[dict]:
+    """Envoltorio: ejecuta los pasos y, en local, al terminar emite {"type": "wire"} con lo que añadió el turno."""
+    local = p["base_url"].startswith(("http://127.0.0.1", "http://localhost"))
+    track: dict = {}
+    async for ev in _openai_chat_steps(p, model, messages, opts, ctx, track):
+        yield ev
+    if local and ctx is not None and track.get("msgs") is not None:
+        wire = wire_messages(track["msgs"], len(messages), track.get("final"))
+        if wire:
+            yield {"type": "wire", "messages": wire}
+
+
+async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: dict,
+                             ctx: T.ToolContext | None, track: dict) -> AsyncIterator[dict]:
     url = p["base_url"].rstrip("/") + "/chat/completions"
     headers = auth_headers(p)
     msgs = list(messages)
+    track["msgs"] = msgs   # el envoltorio lo lee al final para guardar lo que añadió el turno (meta.wire)
     local = p["base_url"].startswith(("http://127.0.0.1", "http://localhost"))
     max_tokens = max(int(opts.get("max_tokens") or 0), OPENAI_MIN_TOKENS)
     if local and opts.get("n_ctx"):  # nunca pedir más salida de la que cabe: lo demás es contexto para la conversación
@@ -533,11 +793,25 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
     cjk_ok = any(_CJK.search(str(m.get("content") or "")) for m in messages if m.get("role") == "user")
     used_tools = False
     tail, after_length = "", False   # último carácter mostrado y si el paso anterior se cortó por longitud
+    # Las herramientas se congelan al empezar: si cambiaran entre pasos (p. ej. al activarse un grupo), cambiaría
+    # también el principio del prompt y la caché de prefijo dejaría de servir.
+    tools_spec = ctx.openai_specs() if ctx else None
+    announced = False  # aviso «Leyendo el contexto» una vez, antes de la primera palabra
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600), trust_env=not local) as c:
         for _ in range(steps_for(ctx)):
             # Un paso nuevo (tras herramientas o un aviso) empieza párrafo; una continuación por longitud, no.
             sep_pending, after_length = bool(tail) and not after_length, False
-            _trim_openai(msgs, _budget(opts))
+            squeezed = False   # el recorte de emergencia se intenta una sola vez por paso
+            track["final"] = None
+            if local:
+                # Historial de SOLO AÑADIR: lo ya enviado no se toca en cada paso (el servidor local, con memoria
+                # híbrida/recurrente, releería todo). Los resultados enormes se recortan una vez al crearlos
+                # (run_tool, result_limit); sólo el recorte de emergencia de abajo puede tocar pasos anteriores.
+                n_ctx = int(opts.get("n_ctx") or 0)
+                if n_ctx and used_tools and _prompt_estimate(msgs, tools_spec) > n_ctx * LOCAL_SQUEEZE_AT                         and _squeeze_openai(msgs, n_ctx, tools_spec, max_tokens):
+                    yield {"type": "status", "text": "🗜 Recortando resultados antiguos para que quepa…"}
+            else:
+                _trim_openai(msgs, _budget(opts))
             body = {"model": model, "messages": msgs, "stream": True,
                     "temperature": opts.get("temperature"), "max_tokens": max_tokens,
                     "stream_options": {"include_usage": True}}
@@ -547,8 +821,16 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                 body["return_progress"] = True  # llama.cpp informa de cuánto lleva leído del prompt (barra de progreso)
                 if not opts.get("thinking"):
                     body["chat_template_kwargs"] = {"enable_thinking": False}  # Qwen3 y similares: sin «pensar» (más rápido)
-            if ctx:
-                body["tools"] = ctx.openai_specs()
+            if tools_spec is not None:
+                body["tools"] = tools_spec
+            _debug_request({"model": model, "messages": msgs, "tools": tools_spec})
+            if local and not announced:  # si el motor no manda progreso, al menos se ve que está leyendo
+                announced = True
+                est = _prompt_estimate(msgs, tools_spec)
+                what = _read_what(ctx)
+                if est >= 4000:  # sólo cuando de verdad hay mucho que leer (no en cada mensaje)
+                    yield {"type": "status", "text": (f"Leyendo {what}…" if what else
+                                                      f"Leyendo el contexto (~{format(est, ',').replace(',', '.')} tokens)…")}
             content, calls, finish, details = "", {}, None, []
             usage_seen = None
             for attempt in range(3):
@@ -565,15 +847,22 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                                 pct = int(100 * done / todo) if todo > 0 else 100
                                 if todo >= 512 and (pct >= last_pct + 5 or pct >= 100):   # sólo si hay mucho que leer
                                     last_pct = pct
-                                    yield {"type": "progress", "done": max(0, done), "total": todo,
-                                           "ms": pp.get("time_ms")}
+                                    ev = {"type": "progress", "done": max(0, done), "total": todo,
+                                          "ms": pp.get("time_ms")}
+                                    what = _read_what(ctx)
+                                    if what:
+                                        ev["what"] = what   # «Leyendo 4 páginas web (5 k tokens)» en la barra
+                                    yield ev
                             if j.get("error"):  # error a mitad de la respuesta
                                 e = j["error"]
                                 raise ProviderError(hint_for(str(e.get("message") if isinstance(e, dict) else e)))
                             if j.get("timings"):
                                 t = j["timings"]
                                 yield {"type": "stats", "tokens_per_second": t.get("predicted_per_second"),
-                                       "tokens": t.get("predicted_n"), "prompt_tokens": t.get("prompt_n")}
+                                       "prompt_tokens_per_second": t.get("prompt_per_second"),
+                                       "tokens": t.get("predicted_n"), "prompt_tokens": t.get("prompt_n"),
+                                       "prompt_ms": t.get("prompt_ms"), "predicted_ms": t.get("predicted_ms"),
+                                       "cache_n": t.get("cache_n")}
                             elif j.get("usage"):
                                 u = j["usage"]
                                 yield {"type": "stats", "tokens": u.get("completion_tokens"),
@@ -632,6 +921,13 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                         max_tokens = body["max_tokens"] = smaller
                         yield {"type": "status", "text": f"↪ El proveedor limita la respuesta a {smaller} tokens; reintentando…"}
                         continue
+                    if (local and not squeezed and isinstance(e, ProviderError) and is_context_error(str(e))
+                            and not content and not calls and any(m.get("role") == "tool" for m in msgs)):
+                        # El contexto local se llenó en pleno turno: se recorta de golpe y se repite el MISMO paso.
+                        squeezed = True
+                        if _squeeze_openai(msgs, int(opts.get("n_ctx") or 0), tools_spec, max_tokens, force=True):
+                            yield {"type": "status", "text": "🗜 Recortando resultados antiguos para que quepa…"}
+                            continue
                     if isinstance(e, httpx.TransportError) and (content or calls):
                         yield {"type": "finish", "reason": "dropped", "truncated": True}
                         yield {"type": "content", "text": "\n\n[⚠ Se perdió la conexión con el modelo y la respuesta quedó "
@@ -650,6 +946,7 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     content = cleaned
                     calls = {i: {"id": "", "name": n, "args": a} for i, (n, a) in enumerate(found)}
                     finish = "tool_calls"
+            track["final"] = content   # texto de este paso: si es el último, es la respuesta que se guarda en meta.wire
             if finish == "length" and not content.strip() and not calls and reasoning_seen:
                 # Un modelo que razona agotó el límite pensando, sin escribir nada: pedir «continúa» lo haría
                 # empezar a pensar otra vez. Se reintenta con más margen.
@@ -726,6 +1023,12 @@ async def _openai_chat(p: dict, model: str, messages: list[dict], opts: dict,
                 yield ev
             for i, k in enumerate(ordered):
                 msgs.append({"role": "tool", "tool_call_id": k["id"] or f"call_{i}", "content": sinks[i][0]})
+            img = _pop_tool_image(ctx)
+            if img:   # la captura del navegador va como imagen del turno siguiente (sólo si el modelo ve imágenes)
+                media, b64 = img
+                msgs.append({"role": "user", "content": [
+                    {"type": "text", "text": "(Captura de pantalla del navegador)"},
+                    {"type": "image_url", "image_url": {"url": f"data:{media};base64,{b64}"}}]})
             if ctx.abort_loop:
                 yield {"type": "content", "text": "\n\n[Detenido: repetí la misma acción varias veces sin avanzar. "
                                                   "Dime cómo quieres que siga.]"}
@@ -744,6 +1047,7 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
     continuations = nudges = verifies = 0
     used_tools = False
     tail, after_length = "", False
+    tools_spec = ctx.anthropic_specs() if ctx else None   # congeladas: mismas herramientas en cada paso (caché)
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=600)) as c:
         for _ in range(steps_for(ctx)):
             sep_pending, after_length = bool(tail) and not after_length, False
@@ -754,8 +1058,9 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     "max_tokens": max(int(opts.get("max_tokens") or 0), ANTHROPIC_MIN_TOKENS)}
             if system:
                 body["system"] = system
-            if ctx:
-                body["tools"] = ctx.anthropic_specs()
+            if tools_spec is not None:
+                body["tools"] = tools_spec
+            _debug_request({"model": model, "system": system, "messages": msgs, "tools": tools_spec})
             blocks: dict[int, dict] = {}
             stop_reason = None
             a_in = 0
@@ -843,6 +1148,11 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                 yield ev
             for b, sk in zip(uses, sinks):
                 results.append({"type": "tool_result", "tool_use_id": b["id"], "content": sk[0]})
+            img = _pop_tool_image(ctx)
+            if img:   # la captura del navegador se adjunta al mismo mensaje de resultados
+                media, b64 = img
+                results.append({"type": "text", "text": "(Captura de pantalla del navegador)"})
+                results.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}})
             msgs.append({"role": "user", "content": results})
             if ctx.abort_loop:
                 yield {"type": "content", "text": "\n\n[Detenido: repetí la misma acción varias veces sin avanzar. "

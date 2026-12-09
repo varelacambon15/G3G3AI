@@ -35,32 +35,54 @@ def export_bytes(sync, cfg, password: str, include_conversations: bool = False) 
     if not include_conversations:
         ch["conversations"] = []
     ch["tombstones"] = []
-    ch["settings"] = {"updated": time.time(), "values": {k: cfg[k] for k in SYNC_KEYS}}
+    # Las marcas por clave hacen que la copia sea «remoto nuevo» y sus ajustes se puedan aplicar al restaurar.
+    ch["settings"] = {"updated": time.time(), "values": {k: cfg[k] for k in SYNC_KEYS},
+                      "stamps": {k: time.time() for k in SYNC_KEYS}}
     payload = json.dumps({"app": "g3g3ai", "version": 1, "created": time.time(), "changes": ch},
                          ensure_ascii=False).encode("utf-8")
     salt = secrets.token_bytes(16)
     return MAGIC + base64.b64encode(salt) + b"\n" + _fernet(password, salt).encrypt(payload)
 
 
-def import_bytes(sync, data: bytes, password: str) -> dict:
-    """Aplica una copia. Devuelve un resumen de lo importado."""
+def _read(data: bytes, password: str) -> dict:
+    """Descifra la copia y devuelve el documento; BackupError en español si no es válida."""
     from cryptography.fernet import InvalidToken
     if not data.startswith(MAGIC):
-        raise BackupError("Este archivo no es una copia de seguridad de G3G3AI.")
+        raise BackupError("El archivo no parece una copia válida de G3.")
     try:
         salt_b64, token = data[len(MAGIC):].split(b"\n", 1)
         payload = _fernet(password, base64.b64decode(salt_b64)).decrypt(token)
         doc = json.loads(payload)
     except (InvalidToken, ValueError):
         raise BackupError("Contraseña incorrecta o archivo dañado.")
+    if not isinstance(doc, dict) or not isinstance(doc.get("changes"), dict):
+        raise BackupError("El archivo no parece una copia válida de G3.")
+    return doc
+
+
+def inspect_bytes(data: bytes, password: str) -> dict:
+    """Resumen de lo que trae una copia, sin aplicarla (para avisar antes de restaurar)."""
+    doc = _read(data, password)
+    ch = doc.get("changes") or {}
+    settings = ch.get("settings") or {}
+    return {"settings": len((settings.get("values") or {})), "conversations": len(ch.get("conversations") or []),
+            "memories": len(ch.get("memories") or []), "projects": len(ch.get("projects") or []),
+            "prompts": len(ch.get("prompts") or []), "created": doc.get("created")}
+
+
+def import_bytes(sync, data: bytes, password: str) -> dict:
+    """Aplica una copia. Devuelve un resumen de lo importado (con los ajustes que de verdad se aplicaron)."""
+    doc = _read(data, password)
     ch = doc.get("changes") or {}
     ch.setdefault("settings", None)
     if ch.get("settings"):
         ch["settings"]["updated"] = time.time()  # lo importado manda sobre lo actual
+        # Restaurar es una acción deliberada: los ajustes de la copia sustituyen a los de aquí, no sólo rellenan.
+        sync.cfg.data["settings_synced"] = False
     # lo que se importa «resucita» aunque se hubiera borrado aquí después (se quitan sus lápidas de borrado)
     for kind, key, items in (("memory", "uid", ch.get("memories", [])), ("conversation", "id", ch.get("conversations", []))):
         for it in items:
             sync.db._q("DELETE FROM tombstones WHERE kind=? AND uid=?", (kind, it.get(key) or it.get("uid")))
     n = sync.apply(ch)
-    return {"settings": bool(ch.get("settings")), "memories": len(ch.get("memories", [])),
-            "conversations": len(ch.get("conversations", [])), "applied": n}
+    return {"settings": bool(ch.get("settings")), "settings_applied": int(sync.last_applied.get("settings", 0)),
+            "memories": len(ch.get("memories", [])), "conversations": len(ch.get("conversations", [])), "applied": n}

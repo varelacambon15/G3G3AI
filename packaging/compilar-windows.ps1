@@ -1,9 +1,9 @@
-﻿# Compila G3G3AI en tu propio PC con Windows (sin depender de GitHub Actions).
+﻿# Compila G3 en tu propio PC con Windows (sin depender de GitHub Actions).
 # Uso: doble clic en packaging\compilar-windows.bat  (o: powershell -ExecutionPolicy Bypass -File packaging\compilar-windows.ps1)
 # Resultado en la carpeta dist:
-#   G3G3AI.exe                     versión ligera
-#   G3G3AI-windows-completo.zip    edición completa (llama.cpp, stable-diffusion.cpp, Python y Git incluidos)
-param([switch]$SinCompleta)
+#   G3-Setup-<versión>.exe        instalador (Inno Setup 6.5+; si falta, avisa y genera sólo el zip)
+#   G3-windows-portable.zip       versión portátil: programa + todos los extras (Gemma 4 E2B se descarga al primer uso: GitHub no admite archivos de más de 2 GB)
+param()
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -39,20 +39,41 @@ $vpy = Join-Path $root ".build-venv\Scripts\python.exe"
 & $vpy -m pip install -r requirements.txt pyinstaller pywebview --quiet
 if ($LASTEXITCODE -ne 0) { throw "Falló la instalación de dependencias" }
 
-Paso "Compilando G3G3AI.exe (tarda unos minutos)"
+Paso "Compilando G3 en modo carpeta (tarda unos minutos)"
 & $vpy -m PyInstaller --noconfirm --distpath dist packaging\g3g3ai.spec
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\G3G3AI.exe")) { throw "Falló la compilación" }
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\G3\G3.exe")) { throw "Falló la compilación" }
 
-if (-not $SinCompleta) {
-    Paso "Edición completa: descargando llama.cpp, stable-diffusion.cpp, Python y Git portátiles"
-    if (Test-Path "dist\full") { Remove-Item -Recurse -Force "dist\full" }
-    & $vpy packaging\fetch_extras.py windows dist\full\G3G3AI-extras
-    Copy-Item dist\G3G3AI.exe dist\full\G3G3AI.exe -Force
-    if (Test-Path "dist\G3G3AI-windows-completo.zip") { Remove-Item "dist\G3G3AI-windows-completo.zip" -Force }
-    Compress-Archive -Path dist\full\* -DestinationPath dist\G3G3AI-windows-completo.zip
+$version = (Select-String -Path "g3g3ai\__init__.py" -Pattern '__version__ = "([^"]+)"').Matches[0].Groups[1].Value
+Write-Host "Versión: $version"
+
+Paso "Descargando los extras para el zip portátil"
+if (Test-Path "dist\portable") { Remove-Item -Recurse -Force "dist\portable" }
+New-Item -ItemType Directory -Path "dist\portable" | Out-Null
+Copy-Item -Path "dist\G3\*" -Destination "dist\portable" -Recurse -Force
+New-Item -ItemType File -Path "dist\portable\portable.txt" | Out-Null   # modo portátil: datos\ al lado del exe
+& $vpy packaging\fetch_extras.py windows dist\portable\G3G3AI-extras
+
+Paso "Creando el zip portátil G3-windows-portable.zip"
+if (Test-Path "dist\G3-windows-portable.zip") { Remove-Item "dist\G3-windows-portable.zip" -Force }
+Compress-Archive -Path "dist\portable\*" -DestinationPath "dist\G3-windows-portable.zip"
+
+Paso "Instalador con Inno Setup"
+$iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+if (-not $iscc) {
+    foreach ($p in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+        if (Test-Path $p) { $iscc = @{ Source = $p }; break }
+    }
+}
+if ($iscc) {
+    & $iscc.Source "/DAppVersion=$version" packaging\g3-setup.iss
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\G3-Setup-$version.exe")) { throw "Falló el instalador (ISCC)" }
+} else {
+    Write-Warning "Inno Setup 6 no está instalado: no se genera G3-Setup-$version.exe."
+    Write-Warning "Para generar el instalador: winget install -e --id JRSoftware.InnoSetup  (o: choco install innosetup)"
+    Write-Warning "Mientras tanto, usa el zip portátil dist\G3-windows-portable.zip"
 }
 
 Paso "Listo"
-Write-Host "  dist\G3G3AI.exe" -ForegroundColor Green
-if (-not $SinCompleta) { Write-Host "  dist\G3G3AI-windows-completo.zip   (o directamente dist\full\G3G3AI.exe con su carpeta G3G3AI-extras)" -ForegroundColor Green }
+Write-Host "  dist\G3-windows-portable.zip" -ForegroundColor Green
+if ($iscc) { Write-Host "  dist\G3-Setup-$version.exe" -ForegroundColor Green }
 Start-Process explorer.exe (Join-Path $root "dist")

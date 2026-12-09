@@ -13,7 +13,7 @@ import android.os.Build;
 import android.webkit.JavascriptInterface;
 
 /**
- * Avisos del sistema para la página («la respuesta está lista», «G3G3AI necesita tu permiso»). Sólo puede
+ * Avisos del sistema para la página («la respuesta está lista», «G3 necesita tu permiso»). Sólo puede
  * mostrar notificaciones, así que es seguro exponerlo también a la interfaz servida por el PC.
  */
 final class Notifier {
@@ -24,7 +24,7 @@ final class Notifier {
     Notifier(Activity activity) {
         this.activity = activity;
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "Respuestas de G3G3AI", NotificationManager.IMPORTANCE_DEFAULT);
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "Respuestas de G3", NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("Avisa cuando una respuesta termina o la IA necesita tu permiso mientras usas otra app");
             activity.getSystemService(NotificationManager.class).createNotificationChannel(ch);
         }
@@ -50,7 +50,7 @@ final class Notifier {
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         PendingIntent pi = PendingIntent.getActivity(activity, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(activity, CHANNEL) : new Notification.Builder(activity);
-        b.setSmallIcon(R.drawable.ic_launcher)
+        b.setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(clip(title, 80))
                 .setContentText(clip(body, 200))
                 .setStyle(new Notification.BigTextStyle().bigText(clip(body, 600)))

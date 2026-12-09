@@ -1,5 +1,5 @@
 "use strict";
-/* G3G3AI · Chat directo (dentro de la app de Android): habla con las APIs sin pasar por un equipo.
+/* G3 · Chat directo (dentro de la app de Android): habla con las APIs sin pasar por un equipo.
    Las peticiones HTTP las hace la app (puente G3Native) para no depender de CORS. */
 
 const $ = (s) => document.querySelector(s);
@@ -500,7 +500,7 @@ async function stream(p, model) {
     S.streaming = null;
     setSendIcon(false);
     if (document.hidden && window.G3Notify) {     // estabas en otra app: aviso del sistema
-      try { window.G3Notify.notify(msg.error ? "G3G3AI: no se pudo responder" : "G3G3AI ha respondido", (msg.error || msg.content || "").slice(0, 200)); } catch { /* */ }
+      try { window.G3Notify.notify(msg.error ? "G3: no se pudo responder" : "G3 ha respondido", (msg.error || msg.content || "").slice(0, 200)); } catch { /* */ }
     }
     if (msg.content || msg.reasoning || msg.error) conv.messages.push(msg);
     saveConvs();
@@ -671,7 +671,7 @@ $("#settings-save").addEventListener("click", async () => {
 // --- Arranque ---------------------------------------------------------------------------
 renderConvs(); renderMessages(); renderModels();
 
-// «Compartir con G3G3AI»: texto al cuadro; fotos como adjuntos. Los documentos necesitan el PC (allí se leen y se hace OCR).
+// «Compartir con G3»: texto al cuadro; fotos como adjuntos. Los documentos necesitan el PC (allí se leen y se hace OCR).
 window.g3Share = async ({ text = "", files = [] } = {}) => {
   if (window.G3Notify) { try { window.G3Notify.requestPermission(); } catch { /* */ } }
   const imgs = files.filter((f) => /^image\//.test(f.mime)), others = files.length - imgs.length;
@@ -687,16 +687,22 @@ window.g3Share = async ({ text = "", files = [] } = {}) => {
 };
 
 // --- Importar desde la copia en la nube (archivo cifrado del PC) ----------------------------------
-// Formato: «G3G3AI-CLOUD-1\n» + sal en base64 + «\n» + token Fernet (PBKDF2-SHA256 600 000 iteraciones → clave de 32 bytes:
-// 16 para firmar con HMAC-SHA256 y 16 para AES-128-CBC). Todo con la criptografía del propio navegador.
+// Formato nuevo: «G3G3AI-CLOUD-1\n» + sal en base64 + «\n» + huella sha256 + «\n» + token Fernet.
+// Se acepta también el formato anterior (sin huella). PBKDF2-SHA256 600 000 iteraciones → clave de 32 bytes:
+// 16 para firmar con HMAC-SHA256 y 16 para AES-128-CBC. Todo con la criptografía del propio navegador.
 const b64urlBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 async function decryptCloud(bytes, password) {
   const text = new TextDecoder().decode(bytes);
   const MAGIC = "G3G3AI-CLOUD-1\n", MAGIC2 = "G3G3AI-BACKUP-1\n";
   const magic = text.startsWith(MAGIC) ? MAGIC : text.startsWith(MAGIC2) ? MAGIC2 : null;
-  if (!magic) throw new Error("ese archivo no es una copia de G3G3AI");
+  if (!magic) throw new Error("ese archivo no es una copia de G3");
   const rest = text.slice(magic.length), nl = rest.indexOf("\n");
-  const salt = Uint8Array.from(atob(rest.slice(0, nl)), (c) => c.charCodeAt(0)), token = b64urlBytes(rest.slice(nl + 1).trim());
+  if (nl < 0) throw new Error("el archivo está dañado");
+  const salt = Uint8Array.from(atob(rest.slice(0, nl)), (c) => c.charCodeAt(0));
+  let tail = rest.slice(nl + 1).trim(), tokenText = tail;
+  const nl2 = tail.indexOf("\n");
+  if (nl2 >= 0) tokenText = tail.slice(nl2 + 1).trim();       // formato nuevo: se salta la huella
+  const token = b64urlBytes(tokenText);
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
   const key = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 600000 }, base, 256));
   const signKey = await crypto.subtle.importKey("raw", key.slice(0, 16), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);

@@ -1,0 +1,13 @@
+{
+  "id": "resumen_dia",
+  "name": "Resumen de mi día",
+  "description": "Resumen diario de correo, tareas y archivos cambiados",
+  "category": "productividad",
+  "kind": "daily",
+  "when": "08:00",
+  "days": [0, 1, 2, 3, 4],
+  "what": "read",
+  "write_roots": "",
+  "prompt": "Usa la herramienta recent_activity para obtener el correo reciente de las últimas 24 horas, las tareas programadas que fallaron o terminaron ayer y los archivos cambiados ayer en mis carpetas de trabajo. Resume en este orden: correo importante (remitente y asunto), tareas de ayer y archivos cambiados. Termina con «Qué haría hoy primero» y una o dos acciones concretas.",
+  "fields": []
+}

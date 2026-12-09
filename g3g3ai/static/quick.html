@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G3 · Pregunta rápida</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  html, body { overflow: auto; background: var(--bg); }
+  body.quick-body { height: 100dvh; }
+  .quick { height: 100dvh; max-width: 820px; margin: 0 auto; padding: 10px 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .quick-head { display: flex; align-items: center; gap: 6px; padding: 2px 2px 6px; border-bottom: 1px solid var(--border); -webkit-app-region: drag; }
+  .quick-head > * { -webkit-app-region: no-drag; }
+  .quick-head .brand { font-family: var(--serif); font-weight: 600; color: var(--text); white-space: nowrap; }
+  .quick-head .brand .logo { color: var(--accent); }
+  .quick-head select { max-width: 160px; padding: 5px 8px; font-size: 13px; }
+  .quick-chip { font-size: 12px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+  .quick-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .quick-actions button { text-align: left; padding: 10px 12px; }
+  .quick-actions button:hover { background: var(--hover); }
+  .quick-response { flex: 1; min-height: 90px; overflow: auto; white-space: pre-wrap; line-height: 1.55; padding: 6px 2px; }
+  .quick-response:empty::before { content: "Escribe una pregunta o elige una acción."; color: var(--muted); }
+  .quick-note { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .quick-input { display: flex; gap: 8px; align-items: flex-end; }
+  .quick-input textarea { flex: 1; resize: none; min-height: 42px; max-height: 160px; }
+  .quick-foot { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .quick-foot .grow { flex: 1; }
+  #quick-error { min-height: 18px; }
+</style>
+</head>
+<body class="quick-body">
+<div class="quick">
+  <header class="quick-head">
+    <span class="brand"><span class="logo">✦</span> G3</span>
+    <span id="selection-chip" class="quick-chip hidden"></span>
+    <span class="grow"></span>
+    <select id="provider-select" title="Proveedor" aria-label="Proveedor"></select>
+    <select id="model-select" title="Modelo" aria-label="Modelo"></select>
+    <button id="capture-btn" class="icon-btn" title="Preguntar sobre la pantalla (Ctrl+Alt+P)" aria-label="Capturar pantalla" data-icon="camera"></button>
+    <button id="close-btn" class="icon-btn" title="Cerrar (Esc)" aria-label="Cerrar" data-icon="x"></button>
+  </header>
+
+  <div id="actions" class="quick-actions hidden"></div>
+  <div id="attachments" class="chips"></div>
+  <div id="response" class="quick-response" aria-live="polite"></div>
+  <div id="selection-note" class="quick-note hidden"></div>
+  <p id="quick-error" class="error"></p>
+
+  <div class="quick-input">
+    <textarea id="prompt" rows="2" placeholder="Pregunta rápida… (Enter envía · Ctrl+Enter abre en la app · Esc cierra)"></textarea>
+    <button id="send-btn" class="primary">Preguntar</button>
+  </div>
+  <div class="quick-foot">
+    <span id="status" class="muted small"></span>
+    <span class="grow"></span>
+    <button id="replace-btn" class="ghost small hidden" title="Pega la respuesta en el programa donde tenías el texto">Reemplazar selección</button>
+    <button id="copy-btn" class="ghost small hidden">Copiar</button>
+    <button id="open-btn" class="primary small hidden">Abrir en la app</button>
+  </div>
+</div>
+<script src="/static/js/quick.js"></script>
+</body>
+</html>

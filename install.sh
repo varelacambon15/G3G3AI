@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Instalador de G3G3AI para Linux (x64 y ARM, incluido SteamOS).
+# Instalador de G3 para Linux (x64 y ARM, incluido SteamOS).
 # No necesita root: todo se instala en tu carpeta personal.
 #
 #   ./install.sh               instala todo (entorno Python + llama.cpp + servicio)

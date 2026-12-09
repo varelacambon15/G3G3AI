@@ -62,6 +62,19 @@ def live(tmp_path, monkeypatch):
     t.join(timeout=10)
 
 
+# La navegación agrupa las vistas (lote 17): Biblioteca, Automatizar y Configuración son secciones
+# con pestañas; para pulsar una pestaña hay que abrir antes su grupo (si no, está oculta).
+GROUP_VIEWS = {"files": "library", "prompts": "library", "profiles": "library",
+               "tasks": "automate", "team": "automate",
+               "models": "config", "connectors": "config", "settings": "config"}
+
+
+def goto(page, view):
+    if view in GROUP_VIEWS:
+        page.click(f"[data-view={GROUP_VIEWS[view]}]")
+    page.click(f"[data-view={view}]")
+
+
 def launch(p, **kw):
     try:
         return p.chromium.launch(**kw)
@@ -82,22 +95,30 @@ def test_ui_end_to_end(live):
         page.goto(f"{base}/?token={cfg['token']}")
         page.wait_for_selector("#input")
 
+        # C1: los enlaces que escribe la IA llevan su URL de verdad (antes salía href="$2")
+        link = page.evaluate("() => md('[ejemplo](https://x.y/z)')")
+        assert 'href="https://x.y/z"' in link, link
+
         # 1) Todas las vistas se abren; el panel de Code sólo se ve en Code
         for view, marker in (("chat", "#messages"), ("code", "#code-panel"), ("models", "#view-models"),
                              ("tasks", "#task-form"), ("files", "#view-files"), ("settings", "#settings-form")):
-            page.click(f"[data-view={view}]")
+            goto(page, view)
             page.wait_for_selector(marker, state="visible", timeout=5000)
             assert page.is_visible("#code-panel") == (view == "code"), view
-        # Ajustes por pestañas: cada sección muestra sólo lo suyo
+        # Ajustes por pestañas (5): cada sección muestra sólo lo suyo
         page.click("#settings-tabs [data-stab=data]")
-        page.wait_for_selector("#usage-box >> text=Este mes", timeout=5000)     # Uso y coste
-        assert page.is_visible("#bk-export")                                      # Copia de seguridad
-        assert not page.is_visible("#mail-box")
-        page.click("#settings-tabs [data-stab=mail]")
         page.wait_for_selector("#mail-box >> text=La IA puede buscar en mi correo", timeout=5000)   # Correo
-        assert not page.is_visible("#usage-box")
+        assert page.is_visible("#bk-export")                                      # Copia de seguridad
+        assert not page.is_visible("#usage-box")                                  # Uso y coste vive en General
         page.click("#settings-tabs [data-stab=general]")
-        assert page.is_visible("#settings-form [name=temperature]") and not page.is_visible("#settings-form [name=port]")
+        page.wait_for_selector("#usage-box >> text=Este mes", timeout=5000)        # Uso y coste
+        assert not page.is_visible("#mail-box")
+        # En General no se ven opciones de otras pestañas: la temperatura vive en «Modelos y proveedores»
+        # y el puerto en «Datos y dispositivos»
+        assert not page.is_visible("#settings-form [name=temperature]") and not page.is_visible("#settings-form [name=port]")
+        page.click("#settings-tabs [data-stab=models]")
+        page.wait_for_selector("#settings-form [name=temperature]", timeout=5000)
+        assert not page.is_visible("#settings-form [name=port]")
         # Buscador de ajustes: encuentra opciones de cualquier pestaña (también avanzadas), sin acentos
         page.fill("#settings-search", "puerto")
         assert page.is_visible("#settings-form [name=port]") and not page.is_visible("#settings-form [name=temperature]")
@@ -136,7 +157,8 @@ def test_ui_end_to_end(live):
         page.wait_for_selector(".msg.assistant .bubble >> text=primera parte, segunda parte.", timeout=5000)
         page.wait_for_selector("#ctx-meter:not(.hidden)", timeout=5000)           # medidor de contexto
 
-        # 2a) Exportar la conversación
+        # 2a) Exportar la conversación (está en el menú «⋯» de la cabecera)
+        page.click("#top-menu-btn")
         page.click("#top-export")
         with page.expect_download() as dl:
             page.click(".export-opt[data-fmt=md]")
@@ -155,8 +177,11 @@ def test_ui_end_to_end(live):
         # 2d) Proyectos: crear, poner instrucciones y conversar dentro (la IA las recibe)
         page.click("[data-view=projects]")
         page.wait_for_selector("text=Crear el primero")
-        page.once("dialog", lambda d: d.accept("Nóminas"))
         page.click("text=Crear el primero")
+        page.wait_for_selector(".ui-dialog[open] input")            # diálogo propio, no el del navegador
+        page.fill(".ui-dialog[open] input", "Nóminas")
+        page.press(".ui-dialog[open] input", "Enter")
+        page.wait_for_selector(".ui-dialog", state="detached")
         page.wait_for_selector(".proj-name")
         page.fill(".proj-cols textarea", "Instrucción secreta PROJ-77")
         page.dispatch_event(".proj-cols textarea", "change")
@@ -202,22 +227,29 @@ def test_ui_end_to_end(live):
         page.keyboard.press("Escape")
         page.click("[data-view=chat]")
 
-        # 2h) «Compartir con G3G3AI» desde Android: texto y archivos al cuadro, sin enviar
+        # 2h) «Compartir con G3» desde Android: texto y archivos al cuadro, sin enviar
         page.evaluate("""() => window.g3Share({text: 'Mira esto', files: [{name: 'nota.txt', mime: 'text/plain', data: btoa('hola')}]})""")
         page.wait_for_selector("#attachments >> text=nota.txt", timeout=5000)
         assert page.input_value("#input") == "Mira esto"
         page.evaluate("() => { S.attachments = []; renderAttachments(); }")
         page.fill("#input", "")
 
-        # 2i) Permisos desde el chat: Manual / Semi-auto / Auto
-        page.click(".perm-chip")
+        # 2i) Permisos desde el chat (menú «+», sección «Cómo trabaja»): Manual / Semi-auto / Auto
+        page.click("#plus-btn")
+        page.wait_for_selector("#perm-slot .perm-chip")
+        page.click("#perm-slot .perm-chip")
         page.click('#perm-menu b >> text="Auto"')
-        page.wait_for_selector(".perm-chip.perm-auto")
         st = page.evaluate("async () => (await (await fetch('/api/settings')).json())")
         assert st["ai_commands"] == "auto" and st["ai_write"] == "auto"
-        page.click(".perm-chip")
+        page.click("#plus-btn")                       # elegir en el menú de permisos cierra el «+»: se reabre
+        page.wait_for_selector("#perm-slot .perm-chip.perm-auto")
+        page.click("#plus-btn")                       # se cierra pulsando el mismo botón
+        page.click("#plus-btn")
+        page.click("#perm-slot .perm-chip")
         page.click('#perm-menu b >> text="Manual"')
-        page.wait_for_selector(".perm-chip.perm-manual")
+        page.click("#plus-btn")
+        page.wait_for_selector("#perm-slot .perm-chip.perm-manual")
+        page.click("#plus-btn")                       # dejar el menú cerrado
 
         # 2j) Irse a otra conversación mientras responde y volver: la respuesta sigue a la vista
         page.click("#new-chat")
@@ -242,7 +274,7 @@ def test_ui_end_to_end(live):
         page.wait_for_selector("#model-picker .mp-row.hi")
         page.keyboard.press("Enter")
         assert not page.is_visible("#model-picker")
-        assert page.input_value("#model-select") == "local::local"
+        assert page.input_value("#model-select").startswith("local::")   # algún modelo de «En este equipo»
         page.keyboard.press("Control+Shift+M")
         page.wait_for_selector("#model-picker")
         page.keyboard.press("Escape")
@@ -267,7 +299,7 @@ def test_ui_end_to_end(live):
             assert text in page.inner_text(f"#ctab-{tab}")
 
         # 4) Tareas programadas: crear una desde el formulario y verla en la lista
-        page.click("[data-view=tasks]")
+        goto(page, "tasks")
         page.fill("#task-form [name=name]", "Prueba UI")
         page.fill("#task-form [name=prompt]", "Resume el estado del proyecto")
         page.select_option("#task-form [name=kind]", "interval")
@@ -289,6 +321,71 @@ def test_ui_end_to_end(live):
     assert errors == [], errors
 
 
+def test_new_project_uses_custom_dialog_on_mobile(live):
+    """«Nuevo proyecto» usa el diálogo propio (no prompt del navegador) y funciona a 375 px."""
+    base, cfg = live
+    native: list[str] = []
+    errors: list[str] = []
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_context(viewport={"width": 375, "height": 812}, is_mobile=True, has_touch=True).new_page()
+        page.on("dialog", lambda d: (native.append(d.type), d.dismiss()))
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        page.wait_for_selector("#input")
+        page.click("#menu-btn")                                           # en móvil la barra lateral está oculta
+        page.click("[data-view=projects]")
+        page.click("text=Crear el primero")
+        page.wait_for_selector(".ui-dialog[open]")
+        assert page.get_attribute(".ui-dialog[open]", "role") == "dialog"
+        assert page.get_attribute(".ui-dialog[open]", "aria-modal") == "true"
+        page.keyboard.press("Escape")                                     # Esc cancela
+        page.wait_for_selector(".ui-dialog", state="detached")
+        assert page.locator(".proj-card").count() == 0
+        page.click("text=Crear el primero")
+        page.wait_for_selector(".ui-dialog[open] input")
+        page.fill(".ui-dialog[open] input", "Desde el móvil")
+        page.press(".ui-dialog[open] input", "Enter")                      # Enter acepta
+        page.wait_for_selector(".proj-name")
+        assert page.input_value(".proj-name") == "Desde el móvil"
+        assert native == []
+        browser.close()
+    assert errors == [], errors
+
+
+def test_task_form_new_fields(live):
+    base, cfg = live
+    errors: list[str] = []
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        goto(page, "tasks")
+        page.wait_for_selector("#task-form")
+        assert page.locator("#task-form select[name=model]").count() == 1
+        assert page.locator("#task-form textarea[name=write_roots]").count() == 1
+        assert page.locator("#task-form select[name=what]").count() == 1      # «Qué puede hacer»
+        assert page.locator("#task-form input[name=timeout_min]").count() == 1
+        page.select_option("#task-form [name=what]", "create")                # «Crear archivos nuevos»
+        page.fill("#task-form [name=name]", "Tarea solo crear")
+        page.fill("#task-form [name=prompt]", "Crea un archivo nuevo")
+        page.select_option("#task-form [name=kind]", "interval")
+        page.fill("#task-form [name=when]", "30")
+        folder = str(Path(cfg["write_roots"][0]) / "sub")
+        page.fill("#task-form [name=write_roots]", folder)
+        page.click("#task-form button.primary")
+        page.wait_for_selector("#task-list >> text=Tarea solo crear", timeout=5000)
+        tasks = page.evaluate("async () => (await (await fetch('/api/tasks')).json()).tasks")
+        t = next(x for x in tasks if x["name"] == "Tarea solo crear")
+        assert isinstance(t["write_roots"], list) and t["write_roots"] == [folder] or t["write_roots"] == [str(Path(folder).resolve())]
+        assert t["create_only"] is True
+        assert "solo crea archivos nuevos" in page.inner_text("#task-list")
+        assert "Escribe solo en:" in page.inner_text("#task-list")
+        browser.close()
+    assert errors == [], errors
+
+
 def test_first_run_wizard_and_check_everything(live):
     base, cfg = live
     cfg.set("onboarded", False)
@@ -300,7 +397,7 @@ def test_first_run_wizard_and_check_everything(live):
         page.goto(f"{base}/?token={cfg['token']}")
         # Sin nada configurado, el asistente se abre solo
         page.wait_for_selector("#wizard[open] >> text=¿Con qué IA quieres trabajar?", timeout=8000)
-        assert page.is_visible("#wizard >> text=En la nube") and page.is_visible("#wizard >> text=En este equipo")
+        assert page.is_visible("#wizard >> text=En la nube") and page.is_visible("#wizard >> text=En este ordenador")
         page.click("#wizard .wiz-nav .primary")                                   # → carpetas
         page.wait_for_selector("#wizard >> text=¿Dónde puede trabajar?")
         folder = str(Path(cfg["write_roots"][0]) / "Trabajo IA")
@@ -317,16 +414,42 @@ def test_first_run_wizard_and_check_everything(live):
         page.wait_for_selector("#wizard", state="hidden")
         assert cfg["onboarded"] is True
         # «Comprobar todo» desde Ajustes, con botón que lleva a donde se arregla
-        page.click("[data-view=settings]")
+        goto(page, "settings")
         page.click("#open-diag")
         page.wait_for_selector("#diag-dialog .diag-summary", timeout=60000)
         page.click("#diag-dialog .diag button:has-text('Abrir proveedores')")
-        page.wait_for_selector("#settings-tabs [data-stab=providers].active")
+        page.wait_for_selector("#settings-tabs [data-stab=models].active")
         browser.close()
     assert errors == [], errors
 
 
-def test_team_view(live):
+def test_settings_save_without_desktop_fields(live):
+    """#1: en Linux/macOS no se pintan los campos de bandeja/escritorio; el autoguardado no debe romperse."""
+    base, cfg = live
+    errors: list[str] = []
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        goto(page, "settings")
+        page.wait_for_selector("#settings-form [name=archive_after_days]")
+        # Simula una plataforma en la que esos campos no existen (en Windows sí están).
+        page.evaluate("""() => {
+          for (const el of [...document.querySelectorAll('#settings-form [name]')]) {
+            if (el.name.startsWith('desktop_') || el.name === 'close_to_tray' || el.name === 'quick_actions') el.remove();
+          }
+        }""")
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT") as resp:
+            page.fill("#settings-form [name=archive_after_days]", "5")
+            page.dispatch_event("#settings-form [name=archive_after_days]", "change")
+        assert resp.value.status == 200
+        page.wait_for_selector("#save-state[data-state=saved]", timeout=5000)
+        assert cfg["archive_after_days"] == 5
+        browser.close()
+    assert errors == [], errors
+
+
     base, cfg = live
     errors: list[str] = []
     with playwright_sync.sync_playwright() as p:
@@ -334,13 +457,13 @@ def test_team_view(live):
         page = browser.new_context(viewport={"width": 1280, "height": 820}).new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(f"{base}/?token={cfg['token']}")
-        page.click("[data-view=team]")
-        page.wait_for_selector(".tnode.dir >> text=G3G3AI")
+        goto(page, "team")
+        page.wait_for_selector(".tnode.dir >> text=G3")
         assert page.is_visible(".tnode.ext >> text=Claude Code")                   # el director externo, arriba
         page.click("#team-templates button:has-text('Investigador')")
         page.click("#team-templates button:has-text('Revisor')")
         assert page.locator(".tnode.mem").count() == 2 and page.is_checked("#team-enabled")
-        assert page.locator(".tlines path").count() == 3                            # Claude→G3G3AI y G3G3AI→cada miembro
+        assert page.locator(".tlines path").count() == 3                            # Claude→G3 y G3→cada miembro
         page.fill("#team-editor input", "Revisora")                                 # editar el seleccionado (Revisor)
         page.wait_for_selector(".tnode.mem >> text=Revisora")
         assert page.evaluate("document.activeElement.tagName") == "INPUT"           # se puede seguir escribiendo
@@ -381,7 +504,7 @@ def test_voice_dictation_with_fake_microphone(live, tmp_path):
         assert page.get_attribute("#mic-btn", "data-state") == ""
         page.click("#mic-btn", button="right")                   # clic derecho: configuración
         page.wait_for_selector("dialog >> text=Dictado por voz")
-        assert page.is_visible("text=Listo: se transcribe en este equipo")
+        assert page.is_visible("text=Listo: se transcribe en este ordenador")
         browser.close()
 
 
@@ -484,7 +607,7 @@ def test_streaming_pins_favorites_and_project_teams(live):
         page.click("[data-view=chat]")
 
         # 3) Equipos guardados y asignados a un proyecto
-        page.click("[data-view=team]")
+        goto(page, "team")
         page.wait_for_selector("#team-pick")
         page.click("#team-bar button:has-text('Nuevo equipo')")
         page.fill(".team-name", "Juego 3D")
@@ -495,8 +618,11 @@ def test_streaming_pins_favorites_and_project_teams(live):
         assert page.eval_on_selector("#team-pick", "s => s.options[s.selectedIndex].text") == "Juego 3D"
         tid = cfg["teams"][0]["id"]
         page.click("[data-view=projects]")
-        page.once("dialog", lambda d: d.accept("Juego"))
         page.click("text=Crear el primero")
+        page.wait_for_selector(".ui-dialog[open] input")
+        page.fill(".ui-dialog[open] input", "Juego")
+        page.press(".ui-dialog[open] input", "Enter")
+        page.wait_for_selector(".ui-dialog", state="detached")
         page.wait_for_selector(f".proj-cols select option[value='{tid}']", state="attached")
         page.select_option(".proj-cols select", tid)
         page.wait_for_selector("#toast >> text=Guardado")
@@ -521,7 +647,7 @@ def test_connectors_and_plugins_view(live, tmp_path):
         page = browser.new_context(viewport={"width": 1280, "height": 860}).new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(f"{base}/?token={cfg['token']}")
-        page.click("[data-view=connectors]")
+        goto(page, "connectors")
         page.wait_for_selector("#conn-github .conn-state", timeout=20000)
         page.wait_for_selector("#conn-catalog .conn-card >> text=Navegador web")
         # Un conector remoto desde el catálogo
@@ -571,3 +697,144 @@ def test_ai_suggests_a_team_card_and_saves_it(live):
         page.wait_for_function("document.querySelector('#team-pick') && document.querySelector('#team-pick').selectedOptions[0].text === 'Juego 3D'")
         browser.close()
     assert errors == [], errors
+
+
+def test_ui_mobile_sheet_gallery_and_queue(live):
+    """A 375 px: hoja inferior de Code con las mismas pestañas, cámara separada y cola persistente."""
+    base, cfg = live
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        ctx = browser.new_context(viewport={"width": 375, "height": 812}, is_mobile=True, has_touch=True)
+        page = ctx.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        page.wait_for_selector("#input")
+
+        # Galería/archivos (sin capture, múltiple) y cámara (capture) son dos entradas distintas
+        assert page.get_attribute("#gallery-input", "capture") is None
+        assert page.get_attribute("#gallery-input", "multiple") is not None
+        assert page.get_attribute("#camera-input", "capture") == "environment"
+        page.click("#plus-btn")
+        assert page.is_visible("#gallery-btn") and page.is_visible("#camera-btn")
+        page.keyboard.press("Escape")
+
+        panel_parent = page.evaluate("() => document.querySelector('#code-panel').parentElement.id")
+        assert panel_parent == "view-chat"
+
+        page.evaluate("setView('code')")                 # en móvil el menú está plegado
+        # El panel de Code está en el menú «⋯» de la cabecera (lote 17)
+        page.click("#top-menu-btn")
+        page.wait_for_selector("#code-sheet-btn:not(.hidden)", timeout=5000)
+        assert not page.is_visible("#code-panel")        # oculto a <900 px
+        page.click("#code-sheet-btn")
+        page.wait_for_selector("#code-sheet:not(.hidden) #ctab-changes", timeout=5000)
+        assert page.is_visible("#code-sheet [data-ctab=changes]")
+        assert page.is_visible("#code-sheet [data-ctab=term]")
+        assert page.is_visible("#code-sheet [data-ctab=plan]")
+        assert page.evaluate("() => document.querySelector('#code-panel').parentElement.id") == "code-sheet-host"
+        page.eval_on_selector("#code-sheet [data-ctab=term]", "e => e.click()")
+        assert page.is_visible("#code-sheet #ctab-term")
+        # Nada se sale de la pantalla a 375 px (con las áreas táctiles de 44 px)
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        page.eval_on_selector("#code-sheet-close", "e => e.click()")
+        assert not page.is_visible("#code-sheet")
+        assert page.evaluate("() => document.querySelector('#code-panel').parentElement.id") == "view-chat"
+
+        # Cola persistente tras recargar la página
+        page.evaluate("""async () => {
+            const ms = await (await fetch('/api/models/local')).json();
+            await fetch('/api/llama/load', {method:'POST', headers:{'Content-Type':'application/json'},
+                                            body: JSON.stringify({path: ms.find(m => !m.mmproj).path})});
+        }""")
+        for _ in range(60):
+            if page.evaluate("async () => (await (await fetch('/api/llama/status')).json()).state") == "ready":
+                break
+            time.sleep(0.25)
+        page.evaluate("setView('chat')")
+        page.fill("#input", "respuesta lenta")
+        page.click("#send-btn")
+        page.fill("#input", "mensaje en cola")
+        page.click("#send-btn")                         # mientras responde, pasa a la cola
+        page.wait_for_function("S.queue.some(q => q.text === 'mensaje en cola')", timeout=5000)
+        page.reload()
+        page.wait_for_selector("#input")
+        page.wait_for_function("S.queue.some(q => q.text === 'mensaje en cola')", timeout=5000)
+        assert page.is_visible("#queue .q-text")
+        assert "mensaje en cola" in page.inner_text("#queue")
+        assert not errors, errors
+        browser.close()
+
+
+def test_ui_prompt_template_and_temporary_chat(live):
+    """El menú «/» rellena una plantilla con variables y el chat temporal se anuncia con su franja."""
+    base, cfg = live
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        page.wait_for_selector("#input")
+
+        # Escribir «/» muestra comandos y plantillas; «/correo» filtra a la plantilla de ejemplo
+        page.click("#input")
+        page.fill("#input", "/")
+        page.wait_for_selector("#prompt-menu .mp-row", timeout=5000)
+        assert "Responder correo formal" in page.inner_text("#prompt-menu")
+        page.fill("#input", "/correo")
+        page.wait_for_function("() => [...document.querySelectorAll('#prompt-menu .mp-row b')].some(b => b.textContent.includes('Responder correo formal'))")
+        page.click("#prompt-menu .mp-row")
+
+        # Formulario de variables (tono y texto) y texto final listo en el cuadro
+        page.wait_for_selector("dialog.ui-dialog[open] .ui-form", timeout=5000)
+        page.fill("dialog.ui-dialog[open] input", "formal")
+        page.fill("dialog.ui-dialog[open] textarea", "Estimado cliente, le confirmo la reunión.")
+        page.click("dialog.ui-dialog[open] button.primary")
+        page.wait_for_function("() => document.querySelector('#input').value.includes('Estimado cliente')")
+        value = page.input_value("#input")
+        assert "formal" in value and "Estimado cliente" in value
+
+        # Gestión de la biblioteca
+        page.evaluate("openPromptsDialog()")
+        page.wait_for_selector(".prompts-dialog[open]")
+        assert "Responder correo formal" in page.inner_text(".prompts-dialog")
+        page.click(".prompts-dialog button.primary")     # Nueva plantilla
+        page.wait_for_selector("dialog.ui-dialog[open] .ui-form")
+        page.fill("dialog.ui-dialog[open] input", "Prueba UI")
+        page.fill("dialog.ui-dialog[open] textarea", "Hola {nombre}")
+        page.click("dialog.ui-dialog[open] button.primary")
+        page.wait_for_selector(".prompts-dialog[open]")
+        assert "Prueba UI" in page.inner_text(".prompts-dialog")
+        page.evaluate("document.querySelector('.prompts-dialog').close()")
+
+        # Chat temporal: franja visible y estado marcado
+        page.evaluate("startTempChat()")
+        page.wait_for_selector("#temp-banner")
+        assert "temporal" in page.inner_text("#temp-banner").lower()
+        assert page.evaluate("!!S.temp") is True
+        page.evaluate("newChat()")
+        page.wait_for_function("() => !document.querySelector('#temp-banner')")
+        assert not errors, errors
+        browser.close()
+
+
+def test_ui_profile_selector_and_citation_chip(live):
+    """Lote 11: el selector de perfil existe junto al modelo y las citas [n] se convierten en chips."""
+    base, cfg = live
+    with playwright_sync.sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/?token={cfg['token']}")
+        page.wait_for_selector("#profile-select option", state="attached")
+        options = page.eval_on_selector_all("#profile-select option", "os => os.map(o => o.textContent)")
+        assert any("Programador" in o for o in options) and any("Privado" in o for o in options)
+
+        html = page.evaluate("""() => md('Como dice [1] y [2].', [
+            {n: 1, title: 'Noticia', url: 'https://ejemplo.es/a', snippet: 'Algo'},
+            {n: 2, title: 'Informe', path: 'C:/docs/informe.pdf', lines: '3-8'}])""")
+        assert 'class="cite"' in html and ">1</a>" in html and ">2</a>" in html
+        assert not errors
+        browser.close()

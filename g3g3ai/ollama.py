@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import httpx
@@ -26,14 +27,18 @@ LINUX_INSTALL = "curl -fsSL https://ollama.com/install.sh | sh"
 
 # Sugerencias por tamaño recomendado (nombres de la biblioteca de Ollama; puede haber versiones más nuevas)
 SUGGESTIONS = {
-    "3–4B": ["qwen3:4b", "gemma3:4b"],
+    "3–4B": ["qwen3.5:4b", "gemma3:4b"],
     "7–8B": ["qwen3:8b", "llama3.1:8b"],
     "12–14B": ["qwen3:14b", "gemma3:12b"],
     "MoE ~30B-A3B": ["qwen3:30b"],
+    "MoE ~35B-A3B": ["qwen3:30b", "qwen3:32b"],
     "27–32B": ["qwen3:32b", "gemma3:27b"],
 }
 VISION = {"3–4B": "gemma3:4b", "7–8B": "qwen2.5vl:7b", "12–14B": "gemma3:12b", "MoE ~30B-A3B": "gemma3:12b",
-          "27–32B": "gemma3:27b"}
+          "MoE ~35B-A3B": "gemma3:12b", "27–32B": "gemma3:27b"}
+
+# Caché de la lista de modelos cuando la versión de Ollama no cambia (la vista Modelos se sondea a menudo).
+_models_cache: dict = {"base": "", "version": "", "models": [], "t": 0.0}
 
 
 def base_url(cfg) -> str:
@@ -65,12 +70,18 @@ async def status(cfg) -> dict:
                 out["running"] = True
                 out["installed"] = True  # en marcha (quizá en otro equipo o en Docker)
                 out["version"] = v.json().get("version")
-                tags = await c.get(f"{base}/api/tags")
-                for m in (tags.json().get("models") or []) if tags.status_code == 200 else []:
-                    d = m.get("details") or {}
-                    out["models"].append({"name": m.get("name"), "size": m.get("size", 0),
-                                          "params": d.get("parameter_size"), "quant": d.get("quantization_level"),
-                                          "family": d.get("family")})
+                cached = (_models_cache["base"] == base and _models_cache["version"] == out["version"]
+                          and time.time() - _models_cache["t"] < 10)
+                if cached:
+                    out["models"] = [dict(m) for m in _models_cache["models"]]
+                else:
+                    tags = await c.get(f"{base}/api/tags")
+                    for m in (tags.json().get("models") or []) if tags.status_code == 200 else []:
+                        d = m.get("details") or {}
+                        out["models"].append({"name": m.get("name"), "size": m.get("size", 0),
+                                              "params": d.get("parameter_size"), "quant": d.get("quantization_level"),
+                                              "family": d.get("family")})
+                    _models_cache.update(base=base, version=out["version"], models=out["models"], t=time.time())
     except httpx.HTTPError:
         pass
     return out
@@ -94,10 +105,26 @@ class OllamaManager:
             try:
                 await coro
                 self.job["status"] = "done"
+                _models_cache["t"] = 0.0  # la lista de modelos ha cambiado
+            except asyncio.CancelledError:
+                self.job["status"], self.job["error"] = "cancelled", None
+                self._log("Cancelado")
+            except asyncio.TimeoutError:
+                self.job["status"] = "error"
+                self.job["error"] = "La operación tardó demasiado (30 min) y se canceló."
+                self._log("ERROR: tiempo máximo agotado")
             except Exception as e:  # noqa: BLE001
                 self.job["status"], self.job["error"] = "error", str(e)
                 self._log("ERROR: " + str(e))
         self._task = asyncio.create_task(runner())
+        return self.job
+
+    def cancel(self) -> dict:
+        """Cancela el trabajo en curso (descarga, instalación…)."""
+        if self._task and not self._task.done():
+            self._task.cancel()
+        elif self.job.get("status") == "running":
+            self.job["status"] = "cancelled"
         return self.job
 
     # Instalar / arrancar ------------------------------------------------------------------
@@ -147,7 +174,7 @@ class OllamaManager:
 
     # Modelos -------------------------------------------------------------------------------
     def pull(self, name: str) -> dict:
-        return self._start(f"descargar {name}", self._pull(name))
+        return self._start(f"descargar {name}", asyncio.wait_for(self._pull(name), 1800))
 
     async def _pull(self, name: str):
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=None), trust_env=False) as c:
@@ -155,6 +182,8 @@ class OllamaManager:
                 if r.status_code >= 400:
                     raise RuntimeError(f"Ollama respondió {r.status_code}: {(await r.aread())[:300]!r}")
                 last = ""
+                last_change = time.time()
+                last_completed = -1
                 async for line in r.aiter_lines():
                     if not line.strip():
                         continue
@@ -163,20 +192,36 @@ class OllamaManager:
                     except json.JSONDecodeError:
                         continue
                     if ev.get("error"):
-                        raise RuntimeError(ev["error"])
+                        raise RuntimeError(self._translate(ev["error"]))
                     if ev.get("total"):
                         self.job["total"], self.job["completed"] = ev["total"], ev.get("completed", 0)
+                        if ev.get("completed") != last_completed:
+                            last_completed = ev.get("completed")
+                            last_change = time.time()
+                        elif time.time() - last_change > 120:
+                            raise RuntimeError("Ollama dejó de enviar progreso durante 2 minutos; "
+                                               "la descarga se ha detenido. Vuelve a intentarlo.")
                     st = ev.get("status", "")
                     if st and st != last:
                         self._log(st)
                         last = st
         self._log(f"✔ {name} listo")
 
+    @staticmethod
+    def _translate(msg: str) -> str:
+        low = str(msg).lower()
+        if "not found" in low or "pull" in low and "access" in low:
+            return "Ese modelo no existe en la biblioteca de Ollama (revisa el nombre, p. ej. «qwen3:8b»)."
+        if "denied" in low or "unauthorized" in low:
+            return "Ollama no permite descargar ese modelo con la sesión actual."
+        return str(msg)
+
     async def delete(self, name: str) -> None:
         async with httpx.AsyncClient(timeout=30, trust_env=False) as c:
             r = await c.request("DELETE", f"{base_url(self.cfg)}/api/delete", json={"model": name})
             if r.status_code >= 400:
                 raise RuntimeError(f"No se pudo borrar {name}: {r.text[:200]}")
+        _models_cache["t"] = 0.0
 
     @staticmethod
     def _run(cmd: list[str], timeout: int = 1800) -> tuple[int, str]:

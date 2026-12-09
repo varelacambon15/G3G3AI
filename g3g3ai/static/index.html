@@ -5,21 +5,36 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#f5f4ed" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#1f1e1c" media="(prefers-color-scheme: dark)">
-<title>G3G3AI</title>
+<title>G3</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/static/icon.svg">
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+<body class="booting">
+<div id="boot" class="boot" role="status" aria-live="polite"><div class="logo-big">✦</div><span class="spinner" aria-label="Cargando"></span></div>
 <div id="login" class="overlay hidden">
   <form id="login-form" class="card login-card">
     <div class="logo-big">✦</div>
-    <h1>G3G3AI</h1>
-    <p class="muted">Introduce la contraseña que aparece en el equipo (Ajustes → Acceso remoto).</p>
+    <h1>G3</h1>
+    <p class="muted">Introduce la contraseña que aparece en el ordenador (Ajustes → Acceso remoto).</p>
     <input id="login-token" type="password" placeholder="Contraseña" autocomplete="current-password" required>
     <button class="primary" type="submit">Entrar</button>
     <p id="login-error" class="error"></p>
+  </form>
+</div>
+<div id="lock-screen" class="lock-screen hidden" role="dialog" aria-modal="true" aria-label="G3 bloqueado">
+  <form id="lock-form" class="card login-card lock-card">
+    <div class="logo-big">🔒</div>
+    <h1>G3 está bloqueado</h1>
+    <p class="muted">Introduce tu PIN para ver tus conversaciones.</p>
+    <input id="lock-pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8"
+           placeholder="PIN (4–8 dígitos)" autocomplete="off" required>
+    <button class="primary" type="submit">Desbloquear</button>
+    <button id="lock-hello" class="ghost" type="button" hidden>Usar Windows Hello</button>
+    <p id="lock-error" class="error"></p>
+    <p class="muted small lock-forgot">¿Has olvidado el PIN? Se puede quitar desde el propio ordenador con
+      <code>python -m g3g3ai --reset-lock</code> y volver a activarlo en Ajustes → Seguridad.</p>
   </form>
 </div>
 
@@ -27,26 +42,28 @@
   <!-- Barra lateral -->
   <aside id="sidebar">
     <div class="side-head">
-      <span class="brand"><span class="logo" data-icon="spark"></span> G3G3AI</span>
+      <span class="brand"><span class="logo" data-icon="spark"></span> G3</span>
       <button id="side-collapse" class="icon-btn" title="Ocultar barra lateral" aria-label="Ocultar barra lateral" data-icon="sidebar"></button>
     </div>
     <button id="new-chat" class="new-chat"><span class="plus" data-icon="plus"></span> Nueva conversación</button>
+    <button id="side-search" class="new-chat side-search-btn" title="Buscar conversaciones, acciones y ajustes (Ctrl K)"><span class="plus" data-icon="search"></span> Buscar <kbd class="kbd">Ctrl K</kbd></button>
     <nav class="tabs side-nav">
       <button data-view="chat" class="active"><span class="ico" data-icon="chat"></span> Chats</button>
       <button data-view="projects"><span class="ico" data-icon="project"></span> Proyectos</button>
       <button data-view="code"><span class="ico" data-icon="code"></span> Code</button>
-      <button data-view="team"><span class="ico" data-icon="users"></span> Equipo</button>
-      <button data-view="connectors"><span class="ico" data-icon="plug"></span> Conectores</button>
-      <button data-view="models"><span class="ico" data-icon="cube"></span> Modelos</button>
-      <button data-view="tasks"><span class="ico" data-icon="clock"></span> Tareas</button>
-      <button data-view="files"><span class="ico" data-icon="folder"></span> Archivos</button>
+      <button data-view="library"><span class="ico" data-icon="library"></span> Biblioteca</button>
+      <button data-view="automate"><span class="ico" data-icon="clock"></span> Automatizar <span id="tasks-badge" class="nav-badge hidden">0</span></button>
     </nav>
     <div class="side-search"><input id="conv-search" type="search" placeholder="Buscar conversaciones…">
       <button id="conv-favs" class="icon-btn conv-favs" title="Ver sólo las favoritas" aria-label="Ver sólo las favoritas" aria-pressed="false"><span class="ico" data-icon="star"></span></button></div>
+    <div class="conv-filters">
+      <select id="tag-filter" class="tag-filter" aria-label="Filtrar por etiqueta"><option value="">Todas las etiquetas</option></select>
+      <button id="archived-btn" class="icon-btn archived-btn" title="Ver conversaciones archivadas" aria-label="Ver archivadas" aria-pressed="false"><span class="ico" data-icon="folder"></span></button>
+    </div>
     <div id="conv-list" class="conv-list"></div>
-    <button id="update-btn" class="update-btn hidden" title="Hay una versión nueva de G3G3AI"><span class="ico" data-icon="download"></span> <span class="ub-text">Nueva versión</span></button>
+    <button id="update-btn" class="update-btn hidden" title="Hay una versión nueva de G3"><span class="ico" data-icon="download"></span> <span class="ub-text">Nueva versión</span></button>
     <div class="side-foot">
-      <button data-view="settings" class="foot-btn tabs-like"><span class="ico" data-icon="gear"></span> Ajustes</button>
+      <button data-view="config" class="foot-btn tabs-like"><span class="ico" data-icon="gear"></span> Configuración</button>
       <span id="status-pill" class="pill" title="Estado del modelo local">—</span>
     </div>
   </aside>
@@ -56,12 +73,45 @@
     <header class="topbar">
       <button id="menu-btn" class="icon-btn" title="Mostrar barra lateral" aria-label="Mostrar barra lateral" data-icon="menu"></button>
       <span id="top-title" class="top-title"></span>
-      <button id="undo-btn" class="ghost small hidden" title="Devuelve los archivos que la IA modificó o creó en esta conversación a como estaban">↩ Deshacer cambios</button>
-      <button id="top-export" class="icon-btn hidden" title="Exportar conversación" aria-label="Exportar conversación" data-icon="download"></button>
-      <button id="top-new" class="icon-btn" title="Nueva conversación" aria-label="Nueva conversación" data-icon="new"></button>
+      <button id="code-panel-btn" class="icon-btn hidden" title="Mostrar u ocultar el panel de Code (Ctrl+J)" aria-label="Mostrar u ocultar el panel de Code" aria-pressed="true" data-icon="panelRight"></button>
+      <div class="menu-anchor">
+        <button id="top-menu-btn" class="icon-btn" title="Más opciones de la conversación" aria-label="Más opciones" aria-haspopup="menu">⋯</button>
+        <div id="top-menu" class="popover top-menu hidden" role="menu">
+          <button id="top-new"><span class="ico" data-icon="new"></span> Nueva conversación</button>
+          <button id="top-export" class="hidden"><span class="ico" data-icon="download"></span> Exportar conversación</button>
+          <button id="undo-btn" class="hidden"><span class="ico" data-icon="rewind"></span> Deshacer cambios de la IA</button>
+          <button id="code-sheet-btn" class="hidden"><span class="ico" data-icon="code"></span> Panel de Code</button>
+          <button id="continue-code-btn"><span class="ico" data-icon="code"></span> Continuar en Code</button>
+          <button id="top-shortcuts"><span class="ico" data-icon="bolt"></span> Atajos de teclado</button>
+        </div>
+      </div>
     </header>
 
     <main>
+      <!-- Grupos de la nueva navegación: sólo las pestañas; el contenido son las vistas de siempre.
+           Van las primeras para que las pestañas queden encima del contenido (main es flex en columna). -->
+      <section id="view-library" class="view view-group" aria-label="Biblioteca">
+        <div class="sub-tabs" id="library-tabs" role="tablist">
+          <button data-view="files"><span class="ico" data-icon="folder"></span> Archivos</button>
+          <button data-view="prompts"><span class="ico" data-icon="doc"></span> Mis instrucciones</button>
+          <button data-view="profiles"><span class="ico" data-icon="users"></span> Perfiles</button>
+        </div>
+      </section>
+      <section id="view-automate" class="view view-group" aria-label="Automatizar">
+        <div class="sub-tabs" id="automate-tabs" role="tablist">
+          <button data-view="tasks"><span class="ico" data-icon="clock"></span> Tareas</button>
+          <button data-view="team"><span class="ico" data-icon="users"></span> Equipo</button>
+        </div>
+      </section>
+      <section id="view-config" class="view view-group" aria-label="Configuración">
+        <div class="sub-tabs" id="config-tabs" role="tablist">
+          <button data-view="models"><span class="ico" data-icon="cube"></span> Modelos</button>
+          <button data-view="connectors"><span class="ico" data-icon="plug"></span> Conectores</button>
+          <button data-view="settings"><span class="ico" data-icon="gear"></span> Ajustes</button>
+          <button id="config-diag"><span class="ico" data-icon="check"></span> Comprobar todo</button>
+        </div>
+      </section>
+
       <!-- CHAT -->
       <section id="view-chat" class="view active">
         <div class="chat-main">
@@ -74,47 +124,57 @@
               <div class="composer-row">
                 <div class="left-tools">
                   <div class="menu-anchor">
-                    <button id="plus-btn" class="round-btn" title="Añadir" aria-label="Añadir" data-icon="plus"></button>
-                    <div id="plus-menu" class="popover hidden">
-                      <button id="attach-btn"><span class="ico" data-icon="clip"></span> Adjuntar archivo o documento</button>
-                      <button id="camera-btn"><span class="ico" data-icon="camera"></span> Hacer o elegir una foto</button>
-                      <button id="image-btn"><span class="ico" data-icon="image"></span> Generar una imagen</button>
-                    </div>
-                  </div>
-                  <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
-                  <div class="menu-anchor">
-                    <button id="tools-btn" class="round-btn" title="Herramientas y permisos" aria-label="Herramientas" data-icon="sliders"></button>
-                    <div id="tools-menu" class="popover hidden">
+                    <button id="plus-btn" class="round-btn" title="Añadir y cómo trabaja la IA" aria-label="Añadir" aria-haspopup="menu" data-icon="plus"></button>
+                    <div id="plus-menu" class="popover pop-menu hidden">
+                      <div class="pop-sec">Añadir</div>
+                      <button id="attach-btn"><span class="ico" data-icon="clip"></span> Archivo o imagen</button>
+                      <button id="gallery-btn"><span class="ico" data-icon="image"></span> Galería / archivos</button>
+                      <button id="camera-btn"><span class="ico" data-icon="camera"></span> Cámara</button>
+                      <button id="image-btn"><span class="ico" data-icon="spark"></span> Generar una imagen</button>
+                      <button id="music-btn" class="hidden"><span class="ico" data-icon="mic"></span> Generar música</button>
+                      <button id="video-btn" class="hidden"><span class="ico" data-icon="play"></span> Generar un vídeo</button>
+                      <button id="media-setup-btn" class="hidden"><span class="ico" data-icon="gear"></span> Música y vídeo: configurar en Multimedia</button>
+                      <button id="prompts-btn"><span class="ico" data-icon="doc"></span> Plantilla /</button>
+                      <div class="pop-sec">Cómo trabaja</div>
                       <label class="switch-row" id="auto-label">
                         <span><b>Auto</b><small>Elige local o API según la tarea</small></span>
                         <input type="checkbox" id="auto-toggle" class="switch">
                       </label>
                       <label class="switch-row">
-                        <span><b>Búsqueda web</b><small>Buscar en internet y leer páginas</small></span>
-                        <input type="checkbox" id="web-toggle" class="switch">
-                      </label>
-                      <label class="switch-row">
-                        <span><b>Agente</b><small>Archivos y comandos (con tu permiso)</small></span>
+                        <span><b>Agente</b><small id="tools-hint">Archivos y comandos (con tu permiso)</small></span>
                         <input type="checkbox" id="tools-toggle" class="switch">
                       </label>
                       <div class="switch-row mode-row">
-                        <span><b>Permisos</b><small id="mode-hint">Pregunta según Ajustes</small></span>
-                        <select id="mode-select" aria-label="Permisos del agente">
+                        <span><b>Modo</b><small id="mode-hint">Pregunta según Ajustes</small></span>
+                        <select id="mode-select" aria-label="Modo del agente">
                           <option value="normal">Normal</option>
                           <option value="plan">Plan</option>
                           <option value="edits">Aceptar ediciones</option>
                         </select>
                       </div>
+                      <div class="switch-row perm-row">
+                        <span><b>Permisos</b><small>Manual, semi-auto o auto</small></span>
+                        <span id="perm-slot"></span>
+                      </div>
+                      <div class="switch-row profile-row-menu">
+                        <span><b>Perfil</b><small>Cambia modelo e instrucciones de una vez</small></span>
+                        <select id="profile-select" title="Perfil de uso" aria-label="Perfil de uso"></select>
+                      </div>
+                      <button id="temp-btn"><span class="ico" data-icon="lock"></span> Chat temporal</button>
                       <button id="system-btn"><span class="ico" data-icon="doc"></span> Instrucciones y carpeta del proyecto</button>
                     </div>
                   </div>
+                  <input id="gallery-input" type="file" accept="image/*" multiple hidden>
+                  <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
                   <div id="active-tools" class="active-tools"></div>
-                  <span id="ctx-meter" class="ctx-meter hidden" title="Contexto usado"></span>
+                  <button id="ctx-meter" class="ctx-ring hidden" title="Contexto usado" aria-label="Uso del contexto"></button>
                 </div>
                 <div class="right-tools">
-                  <button id="fav-btn" class="fav-btn" title="Marcar este modelo como favorito" aria-label="Favorito">☆</button>
-                  <select id="model-select" title="Modelo" aria-label="Modelo"></select>
+                  <select id="model-select" class="state-holder" aria-hidden="true" tabindex="-1"></select>
+                  <button id="fav-btn" class="fav-btn state-holder" title="Marcar este modelo como favorito" aria-label="Favorito" data-icon="starOutline"></button>
                   <button id="usage-chip" class="usage-chip hidden" title="Uso del plan y gasto" aria-label="Uso del plan y gasto"></button>
+                  <button id="budget-chip" class="usage-chip hidden" title="Gasto del mes" aria-label="Gasto del mes"></button>
+                  <button id="think-btn" class="icon-btn think-btn hidden" title="Pensar antes de responder (más lento, mejor en problemas difíciles)" aria-label="Pensar antes de responder" aria-pressed="false" data-icon="brain"></button>
                   <button id="model-btn" class="model-btn" title="Elegir modelo (Ctrl+Mayús+M)" aria-haspopup="listbox"><span class="mb-name">Modelo</span><span class="mb-caret">▾</span></button>
                   <button id="mic-btn" class="icon-btn mic-btn" title="Dictar (Ctrl+Mayús+Espacio)" aria-label="Dictar" data-icon="mic"></button>
                   <button id="send-btn" class="send-btn" title="Enviar" aria-label="Enviar">↑</button>
@@ -126,8 +186,9 @@
         </div>
         <!-- Panel de Code: proyecto, cambios, terminal y plan -->
         <aside id="code-panel" class="code-panel">
+          <div id="code-resizer" class="code-resizer" role="separator" aria-orientation="vertical" aria-label="Cambiar el ancho del panel (doble clic para restablecer)" tabindex="0"></div>
           <div class="code-proj">
-            <label>📂 Proyecto <input id="code-dir" type="text" placeholder="Carpeta del proyecto (p. ej. C:\\Proyectos\\app)"></label>
+            <label><span class="ico" data-icon="folder"></span> Proyecto <input id="code-dir" type="text" placeholder="Carpeta del proyecto (p. ej. C:\\Proyectos\\app)"></label>
             <button id="code-dir-pick" class="ghost small" title="Elegir la carpeta en el explorador">Elegir…</button>
             <button id="code-dir-set" class="ghost small">Usar</button>
           </div>
@@ -140,6 +201,11 @@
           <div id="ctab-term" class="code-body hidden"></div>
           <div id="ctab-plan" class="code-body hidden"></div>
         </aside>
+        <!-- Hoja inferior de Code en móvil: aquí se mueve el mismo #code-panel (sin duplicar lógica) -->
+        <div id="code-sheet" class="code-sheet hidden" role="dialog" aria-label="Panel de Code">
+          <div class="cs-head"><span class="cs-grab"></span><button id="code-sheet-close" class="icon-btn" aria-label="Cerrar panel"><span class="ico" data-icon="x"></span></button></div>
+          <div id="code-sheet-host" class="cs-host"></div>
+        </div>
         <!-- Panel de vista previa (HTML / SVG / Mermaid) -->
         <aside id="artifact" class="artifact hidden">
           <div class="artifact-head">
@@ -148,9 +214,9 @@
             <span class="art-actions">
               <button id="artifact-code" class="ghost small">Código</button>
               <button id="artifact-copy" class="ghost small" title="Copiar el código">Copiar</button>
-              <button id="artifact-dl" class="ghost small" title="Descargar">⬇</button>
-              <button id="artifact-open" class="ghost small" title="Abrir en una pestaña">↗</button>
-              <button id="artifact-close" class="icon-btn" aria-label="Cerrar">✕</button>
+              <button id="artifact-dl" class="ghost small" title="Descargar" aria-label="Descargar"><span class="ico" data-icon="download"></span></button>
+              <button id="artifact-open" class="ghost small" title="Abrir en una pestaña" aria-label="Abrir en una pestaña"><span class="ico" data-icon="external"></span></button>
+              <button id="artifact-close" class="icon-btn" aria-label="Cerrar"><span class="ico" data-icon="x"></span></button>
             </span>
           </div>
           <iframe id="artifact-frame" sandbox="allow-scripts allow-forms allow-modals" title="Vista previa"></iframe>
@@ -178,52 +244,112 @@
             </details>
           </div>
           <div class="card">
-            <h2>Recomendados para tu equipo</h2>
-            <div id="hw-box"><p class="muted">Analizando el equipo…</p></div>
+            <h2>Recomendados para tu ordenador</h2>
+            <div id="hw-box"><p class="muted">Analizando el ordenador…</p></div>
           </div>
           <div class="card">
             <h2>Buscar y descargar modelos <small>Hugging Face · formato GGUF</small></h2>
             <form id="hub-search" class="row hub-form">
-              <input id="hub-q" class="grow" type="search" placeholder="Buscar: qwen 8b, gemma 4b, llama, coder…">
-              <select id="hub-sort" title="Orden en Hugging Face">
+              <input id="hub-q" class="grow" type="search" placeholder="Buscar: qwen 8b, gemma 4b, llama, coder… (vacío = explorar con filtros)">
+              <select id="hub-sort" title="Orden de los resultados">
                 <option value="downloads">Más descargados</option>
                 <option value="trending">Tendencia</option>
                 <option value="likes">Más «me gusta»</option>
-                <option value="updated">Más recientes</option>
+                <option value="recent">Más recientes</option>
+                <option value="updated">Actualizados</option>
+                <option value="size">Tamaño</option>
               </select>
               <button class="primary">Buscar</button>
             </form>
             <div class="hub-explore">
               <span class="muted">Explorar:</span>
-              <button class="chip-btn" data-q="instruct" data-cap="">💬 Chat general</button>
-              <button class="chip-btn" data-q="coder" data-cap="code">🧑‍💻 Código</button>
-              <button class="chip-btn" data-q="vl" data-cap="vision">👁 Visión</button>
-              <button class="chip-btn" data-q="r1" data-cap="reasoning">🧠 Razonamiento</button>
-              <button class="chip-btn" data-q="a3b" data-cap="">⚡ MoE rápidos</button>
-              <button class="chip-btn" data-q="4b" data-cap="" data-size="s">🪶 Pequeños</button>
-              <button class="chip-btn" data-q="stable diffusion" data-cap="image">🎨 Imágenes</button>
+              <button class="chip-btn" data-cap="chat" data-size=""><span class="ico" data-icon="chat"></span> Chat general</button>
+              <button class="chip-btn" data-cap="code" data-size=""><span class="ico" data-icon="code"></span> Código</button>
+              <button class="chip-btn" data-cap="vision" data-size=""><span class="ico" data-icon="eye"></span> Visión</button>
+              <button class="chip-btn" data-cap="reasoning" data-size=""><span class="ico" data-icon="brain"></span> Razonamiento</button>
+              <button class="chip-btn" data-type="moe" data-size=""><span class="ico" data-icon="bolt"></span> MoE rápidos</button>
+              <button class="chip-btn" data-size="s" data-cap=""><span class="ico" data-icon="chat"></span> Pequeños</button>
+              <button class="chip-btn" data-cap="embeddings" data-size=""><span class="ico" data-icon="file"></span> Embeddings</button>
             </div>
-            <div id="hub-filters" class="hub-filters hidden">
-              <select id="f-size" title="Tamaño">
+            <div id="hub-filters" class="hub-filters">
+              <label class="toggle" title="Sólo modelos que quepan en la memoria de este ordenador">
+                <input type="checkbox" id="f-fits"> Cabe en este equipo</label>
+              <select id="f-size" title="Tamaño en parámetros">
                 <option value="">Cualquier tamaño</option>
-                <option value="xs">Diminutos (≤ 2B)</option>
-                <option value="s">Pequeños (3–4B)</option>
-                <option value="m">Medianos (7–9B)</option>
-                <option value="l">Grandes (12–14B)</option>
-                <option value="xl">Muy grandes (≥ 20B)</option>
-                <option value="moe">Sólo MoE</option>
+                <option value="xs">≤ 2B</option>
+                <option value="s">3–4B</option>
+                <option value="m">7–9B</option>
+                <option value="l">12–14B</option>
+                <option value="xl">20–35B</option>
+                <option value="xxl">&gt; 35B</option>
               </select>
-              <label class="toggle"><input type="checkbox" id="f-vision"> 👁 Visión</label>
-              <label class="toggle"><input type="checkbox" id="f-code"> 🧑‍💻 Código</label>
-              <label class="toggle"><input type="checkbox" id="f-reason"> 🧠 Razonamiento</label>
-              <label class="toggle" title="Según la memoria detectada en este equipo"><input type="checkbox" id="f-fits"> ✅ Sólo los que caben</label>
-              <select id="f-order" title="Ordenar resultados">
-                <option value="">Orden de Hugging Face</option>
-                <option value="small">Más pequeños primero</option>
-                <option value="big">Más grandes primero</option>
-                <option value="recent">Actualizados recientemente</option>
+              <select id="f-type" title="Denso o mezcla de expertos">
+                <option value="">Denso o MoE</option>
+                <option value="dense">Denso</option>
+                <option value="moe">MoE</option>
               </select>
+              <select id="f-family" title="Familia del modelo">
+                <option value="">Cualquier familia</option>
+                <option value="qwen">Qwen</option>
+                <option value="gemma">Gemma</option>
+                <option value="llama">Llama</option>
+                <option value="mistral">Mistral</option>
+                <option value="granite">Granite</option>
+                <option value="phi">Phi</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="smollm">SmolLM</option>
+                <option value="otras">Otras</option>
+              </select>
+              <select id="f-author" title="Autor del repositorio">
+                <option value="">Cualquier autor</option>
+                <option value="official">Oficiales</option>
+                <option value="unsloth">unsloth</option>
+                <option value="bartowski">bartowski</option>
+                <option value="ggml-org">ggml-org</option>
+              </select>
+              <select id="f-quant" title="Cuantización disponible">
+                <option value="">Cualquier cuantización</option>
+                <option value="Q4_K_M">Q4_K_M</option>
+                <option value="Q5Q6">Q5 / Q6</option>
+                <option value="Q8">Q8</option>
+                <option value="IQ">IQ</option>
+              </select>
+              <select id="f-license" title="Licencia">
+                <option value="">Cualquier licencia</option>
+                <option value="open">Abierta (Apache/MIT)</option>
+                <option value="conditional">Con condiciones</option>
+              </select>
+              <select id="f-lang" title="Idioma">
+                <option value="">Cualquier idioma</option>
+                <option value="es">Español</option>
+                <option value="multilingual">Multilingüe</option>
+              </select>
+              <select id="f-updated" title="Fecha de actualización">
+                <option value="">Cualquier fecha</option>
+                <option value="week">Última semana</option>
+                <option value="month">Último mes</option>
+                <option value="3months">Últimos 3 meses</option>
+                <option value="year">Último año</option>
+              </select>
+              <label class="gb-range" title="Tamaño del archivo en GB">GB
+                <input id="f-gb-min" type="number" min="0" step="0.5" placeholder="mín">
+                <input id="f-gb-max" type="number" min="0" step="0.5" placeholder="máx">
+              </label>
             </div>
+            <div class="hub-caps" id="f-caps">
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="chat"> Chat</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="tools"> Herramientas / agente</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="vision"> Visión</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="code"> Código</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="reasoning"> Razonamiento</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="embeddings"> Embeddings</label>
+              <label class="toggle"><input type="checkbox" class="f-cap" data-cap="voice"> Voz (ASR/TTS)</label>
+            </div>
+            <div class="hub-chips-row">
+              <div id="hub-chips" class="chips"></div>
+              <button id="hub-clear" class="ghost small" type="button">Limpiar filtros</button>
+            </div>
+            <p id="hub-updated" class="muted small-text"></p>
             <p id="hub-count" class="muted small-text"></p>
             <div id="downloads"></div>
             <ul id="hub-results" class="list"></ul>
@@ -244,8 +370,24 @@
         <div class="page connectors-page">
           <div class="row settings-head"><h1 class="page-title grow">Conectores</h1>
             <button id="conn-refresh" class="ghost small">Comprobar todos</button></div>
-          <p class="muted">Conecta G3G3AI con tus servicios: la IA los usa como herramientas (siempre pidiéndote permiso la primera vez). Compatible con los servidores MCP y los plugins de Claude Code.</p>
+          <p class="muted">Conecta G3 con tus servicios: la IA los usa como herramientas (siempre pidiéndote permiso la primera vez). Compatible con los servidores MCP y los plugins de Claude Code.</p>
           <div id="conn-github" class="card conn-github"></div>
+          <h2 class="conn-h">Extensión del navegador</h2>
+          <div id="conn-browser-ext" class="card">
+            <p class="muted small">Lleva G3 a Chrome o Edge: un panel lateral con chat, y menús contextuales para
+              preguntar sobre la selección, resumir la página, traducir, explicar o responder a un correo abierto.
+              Las conversaciones son normales y aparecen en la app.</p>
+            <ol class="muted small">
+              <li>Abre <code>edge://extensions</code> (o <code>chrome://extensions</code>) y activa el <b>modo desarrollador</b>.</li>
+              <li>Pulsa <b>«Cargar descomprimida»</b> y elige la carpeta de la extensión (el botón de abajo la abre).</li>
+              <li>Abre el panel lateral de la extensión y, en sus <b>Opciones</b>, pega la contraseña de G3
+                (Ajustes → Acceso) o un <b>código de emparejamiento</b> (Ajustes → Acceso → Conectar el móvil).</li>
+            </ol>
+            <div class="row">
+              <button id="ext-open-folder" class="primary small">Abrir la carpeta de la extensión</button>
+              <span id="ext-path" class="muted small"></span>
+            </div>
+          </div>
           <h2 class="conn-h">Tus conectores</h2>
           <div id="conn-mine" class="conn-mine"></div>
           <h2 class="conn-h">Añadir un conector</h2>
@@ -265,7 +407,7 @@
             <label class="check team-switch"><input type="checkbox" id="team-enabled"> Equipo activo</label>
             <button id="team-save" class="primary small">Guardar</button></div>
           <div class="team-bar" id="team-bar"></div>
-          <p class="muted">G3G3AI dirige y reparte el trabajo entre los miembros de su equipo: otros modelos con un papel concreto (por ejemplo, el modelo local para lo privado y uno potente para programar). Pulsa un recuadro para editarlo.</p>
+          <p class="muted">G3 dirige y reparte el trabajo entre los miembros de su equipo: otros modelos con un papel concreto (por ejemplo, el modelo local para lo privado y uno potente para programar). Pulsa un recuadro para editarlo.</p>
           <div class="team-templates" id="team-templates"></div>
           <div class="team-wrap">
             <div id="team-canvas" class="team-canvas"></div>
@@ -280,14 +422,17 @@
         <div class="page">
           <h1 class="page-title">Tareas programadas</h1>
           <div class="card">
-            <p class="muted">El agente trabaja solo a la hora que elijas, aunque no haya ninguna ventana abierta (G3G3AI debe estar en marcha). Es <b>sin supervisión</b>: nada que requiera tu permiso se ejecuta (solo los comandos de «Comandos permitidos»). Por defecto solo lee; marca «puede editar» para que cambie archivos de tus carpetas permitidas. El resultado queda en una conversación 🕒.</p>
+            <p class="muted">El agente trabaja solo a la hora que elijas, aunque no haya ninguna ventana abierta (G3 debe estar en marcha). Es <b>sin supervisión</b>: nada que requiera tu permiso se hace (solo los comandos de «Comandos permitidos»). En <b>«Qué puede hacer»</b> eliges hasta dónde llega sola: <b>solo leer y resumir</b>, <b>crear archivos nuevos</b> (sin tocar los que ya existen), <b>editar archivos</b> de tus carpetas permitidas, o <b>editar y ejecutar comandos</b> (lo peligroso se sigue bloqueando). El resultado queda en una conversación <span data-icon="clock" class="inline-ico"></span> y aquí ves su historial.</p>
+            <div id="task-templates" class="task-templates hidden"></div>
             <div id="task-list"></div>
           </div>
           <div class="card">
             <h2>Nueva tarea</h2>
             <form id="task-form" class="form-grid">
               <label>Nombre <input name="name" placeholder="Revisar tests cada noche" required></label>
-              <label>Encargo <textarea name="prompt" rows="4" placeholder="Ejecuta los tests del proyecto; si alguno falla, explica la causa probable." required></textarea></label>
+              <label>Encargo <textarea name="prompt" rows="4" placeholder="Ejecuta los tests del proyecto; si alguno falla, explica la causa probable." required></textarea>
+                <small class="muted">Puedes usar {fecha}, {ayer}, {hora}, {dia_semana}, {semana} (nº de semana) y {mes}; se sustituyen al ejecutar.</small>
+              </label>
               <label>Cuándo
                 <select name="kind">
                   <option value="daily">Cada día a las…</option>
@@ -296,16 +441,29 @@
                 </select>
               </label>
               <label id="task-when-wrap">Hora <input name="when" type="time" value="03:00"></label>
-              <label>Carpeta del proyecto (opcional) <input name="workdir" placeholder="C:\Proyectos\app"></label>
-              <label class="check"><input type="checkbox" name="edits"> Puede editar archivos (sin preguntar, solo en carpetas permitidas)</label>
-              <label>Qué puede hacer sola
-                <select name="level">
-                  <option value="semi">🤝 Semi-auto: lo habitual (python, pruebas, documentos) sin preguntar</option>
-                  <option value="manual">🔒 Manual: sólo leer y los «Comandos permitidos»</option>
-                  <option value="auto">⚡ Auto: cualquier comando (lo peligroso se sigue bloqueando)</option>
+              <div id="task-preview" class="muted"></div>
+              <label>Qué puede hacer
+                <select name="what">
+                  <option value="read">Solo leer y resumir</option>
+                  <option value="create">Crear archivos nuevos</option>
+                  <option value="edit">Editar archivos</option>
+                  <option value="editcmd">Editar y ejecutar comandos</option>
+                </select>
+                <small class="muted" id="task-level-note"></small>
+              </label>
+              <label>Modelo
+                <select name="model">
+                  <option value="">Modelo del chat actual</option>
                 </select>
               </label>
-              <p class="muted">Usará el modelo seleccionado ahora en el chat.</p>
+              <label>Carpeta del proyecto (opcional) <input name="workdir" placeholder="C:\Proyectos\app"></label>
+              <label>Carpetas donde puede escribir (una por línea)
+                <textarea name="write_roots" rows="3" placeholder="C:\Users\tú\Documents\Informes"></textarea>
+              </label>
+              <label>Tiempo máximo (minutos) <input name="timeout_min" type="number" min="1" max="240" value="30"></label>
+              <details class="tech"><summary>Opciones avanzadas</summary>
+                <label>Conversaciones del historial que se conservan <input name="keep_runs" type="number" min="1" max="50" value="20"></label>
+              </details>
               <div class="row end"><button class="primary">Crear tarea</button></div>
             </form>
           </div>
@@ -316,7 +474,7 @@
           <h1 class="page-title">Archivos</h1>
           <div class="card">
             <div class="row files-toolbar">
-              <button id="files-up" class="ghost small">⬆ Subir nivel</button>
+              <button id="files-up" class="ghost small"><span class="ico" data-icon="arrowUp"></span> Subir nivel</button>
               <input id="files-path" class="grow">
               <button id="files-go" class="ghost small">Ir</button>
             </div>
@@ -331,6 +489,21 @@
         </div>
       </section>
 
+      <!-- Biblioteca: Mis instrucciones (plantillas) y Perfiles -->
+      <section id="view-prompts" class="view">
+        <div class="page" id="prompts-page"></div>
+      </section>
+      <section id="view-profiles" class="view">
+        <div class="page">
+          <h1 class="page-title">Perfiles</h1>
+          <div class="card">
+            <h2>Perfiles de uso</h2>
+            <p class="muted">Un perfil cambia de una vez el modelo, las instrucciones, el modo (chat o agente), la temperatura y si puede usar la web o el correo. Elige el perfil en el menú «+» del cuadro de mensaje o escribe <code>@nombre</code> al principio del mensaje.</p>
+            <div id="profiles-box"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- AJUSTES -->
       <section id="view-settings" class="view">
         <div class="page">
@@ -340,25 +513,42 @@
           <p id="settings-noresults" class="muted hidden">No hay ninguna opción que coincida.</p>
           <div class="settings-tabs" id="settings-tabs">
             <button data-stab="general" class="active">General</button>
-            <button data-stab="providers">Proveedores</button>
-            <button data-stab="agent">Agente y permisos</button>
-            <button data-stab="local">Modelos locales</button>
-            <button data-stab="mail">Correo e integraciones</button>
-            <button data-stab="data">Datos y uso</button>
-            <button data-stab="access">Acceso</button>
+            <button data-stab="models">Modelos y proveedores</button>
+            <button data-stab="perms">Permisos</button>
+            <button data-stab="data">Datos y dispositivos</button>
+            <button data-stab="media">Multimedia</button>
+            <button data-stab="advanced">Avanzado</button>
           </div>
-          <div class="card pair-card" data-stab="access">
+          <div class="card" data-stab="models">
+            <h2>Modo Auto</h2>
+            <p class="muted">Elige qué modelo responde según la tarea: el rápido (normalmente local, gratis) para lo sencillo y el potente (normalmente una API) para código, análisis y documentos largos.</p>
+            <div id="router-box" class="form-grid"></div>
+          </div>
+          <div class="card pair-card" data-stab="data">
             <h2>Conectar el móvil</h2>
-            <p class="muted">Instala la app de Android (<a href="https://github.com/varelacambon15/G3G3AI/releases/latest" target="_blank" rel="noopener">descarga</a>) y conéctala a este equipo sin escribir nada largo. El móvil y el PC deben estar en la misma Wi-Fi (o en Tailscale).</p>
+            <p class="muted">Instala la app de Android (<a href="https://github.com/varelacambon15/G3G3AI/releases/latest" target="_blank" rel="noopener">descarga</a>) y conéctala a este ordenador sin escribir nada largo. El móvil y el PC deben estar en la misma Wi-Fi (o en Tailscale).</p>
             <div id="pair-box" class="pair-box"></div>
           </div>
-          <div class="card" data-stab="access">
+          <div class="card" data-stab="data">
             <h2>Acceso remoto (móvil / portátil)</h2>
             <div id="access-info"></div>
           </div>
-          <div class="card" data-stab="data">
+          <div class="card" data-stab="perms">
+            <h2>Bloqueo de la app</h2>
+            <p class="muted">Pide un PIN al abrir G3 o tras un rato sin usarlo. Las conversaciones no se ven hasta desbloquear; la extensión y la app con su contraseña siguen funcionando.</p>
+            <div id="lock-box"><p class="muted">Cargando…</p></div>
+          </div>
+          <div class="card" data-stab="general">
             <h2>Uso y coste</h2>
             <div id="usage-box"></div>
+          </div>
+          <div class="card" data-stab="data">
+            <h2>Diagnóstico para soporte</h2>
+            <p class="muted">Genera un .zip con la versión, el resultado de «Comprobar todo», los últimos registros y tus ajustes <b>sin contraseñas ni claves</b>. Compártelo sólo con quien te ayude.</p>
+            <button id="diag-export" class="ghost small">Exportar diagnóstico (.zip)</button>
+          </div>
+          <div class="card" data-stab="data">
+            <p class="muted">¿Cuál usar? Dispositivos en tu red → sincronización; todos tus equipos → nube; una copia en un USB → archivo.</p>
           </div>
           <div class="card no-autosave" data-stab="data">
             <h2>Tus datos en la nube (OneDrive o Google Drive)</h2>
@@ -366,7 +556,7 @@
           </div>
           <div class="card" data-stab="data">
             <h2>Copia de seguridad cifrada</h2>
-            <p class="muted">Lleva tu configuración (con las claves API), la memoria y, si quieres, las conversaciones a otro equipo. El archivo va cifrado con una contraseña que eliges; sin ella no se puede leer.</p>
+            <p class="muted">Lleva tu configuración (con las claves API), la memoria y, si quieres, las conversaciones a otro dispositivo. El archivo va cifrado con una contraseña que eliges; sin ella no se puede leer.</p>
             <div class="row"><label><input type="checkbox" id="bk-convs"> Incluir conversaciones</label></div>
             <div class="row">
               <input id="bk-pass" type="password" class="grow" placeholder="Contraseña de la copia (mín. 6 caracteres)" autocomplete="new-password">
@@ -376,36 +566,47 @@
             </div>
           </div>
           <div class="card" data-stab="data">
-            <h2>Sincronización entre equipos</h2>
+            <h2>Sincronización entre dispositivos</h2>
             <div id="sync-box"></div>
           </div>
-          <div class="card" data-stab="agent">
+          <div class="card" data-stab="perms">
             <h2>Herramientas de programación</h2>
             <div id="devtools-box"></div>
           </div>
-          <div class="card" data-stab="mail">
+          <div class="card" data-stab="data">
             <h2>Correo</h2>
             <div id="mail-box"></div>
           </div>
-          <div class="card" data-stab="mail">
-            <h2>Usar G3G3AI desde Claude Code</h2>
+          <div class="card" data-stab="data">
+            <h2>Usar G3 desde Claude Code</h2>
             <div id="claude-box"></div>
           </div>
-          <div class="card" data-stab="mail">
+          <div class="card" data-stab="data">
             <h2>Servidores MCP</h2>
             <div id="mcp-box"></div>
           </div>
-          <div class="card" data-stab="data">
+          <div class="card" data-stab="general">
             <h2>Memoria</h2>
-            <p class="muted">Lo que la IA recuerda de ti entre conversaciones. Puedes editarlo o borrarlo cuando quieras. Los interruptores están en «General».</p>
+            <p class="muted">Lo que la IA recuerda de ti entre conversaciones. Puedes editarlo o borrarlo cuando quieras. Los interruptores están arriba, en «General».</p>
             <form id="memory-add" class="row"><input id="memory-new" class="grow" placeholder="Añadir un recuerdo, p.ej. «Prefiere respuestas cortas»"><button class="primary small">Añadir</button></form>
             <ul id="memory-list" class="list"></ul>
             <div class="row end"><button id="memory-clear" class="ghost small">Borrar todo</button></div>
           </div>
-          <div class="card" data-stab="providers">
+          <div class="card" data-stab="models">
             <h2>Proveedores API</h2>
             <div id="providers-edit"></div>
-            <button id="add-provider" class="ghost small">+ Añadir proveedor u otro equipo</button>
+            <button id="add-provider" class="ghost small">+ Añadir proveedor u otro dispositivo</button>
+          </div>
+          <div class="card no-autosave" data-stab="media">
+            <h2>Probar música y vídeo</h2>
+            <p class="muted">Genera una muestra corta con el proveedor elegido abajo (guarda antes los cambios). Los proveedores en la nube cobran cada generación.</p>
+            <div id="media-test-box" class="row"></div>
+            <div id="media-test-out"></div>
+          </div>
+          <div class="card no-autosave" data-stab="media">
+            <h2>Programas del PC</h2>
+            <p class="muted">Programas que la IA puede usar en modo sin ventana con la herramienta <code>run_app</code> (Blender, FFmpeg, ImageMagick, Inkscape, GIMP, LibreOffice, Krita, Audacity, Godot): renderizar, convertir vídeos o documentos, exportar imágenes… Se buscan en este equipo; si alguno falta o está mal, corrige o escribe su ruta y pulsa «Guardar rutas».</p>
+            <div id="pcapps-box"><p class="muted">Buscando programas…</p></div>
           </div>
           <div class="card" data-stab="all">
             <h2 id="settings-form-title">General</h2>
@@ -423,26 +624,26 @@
 
 <!-- Selector de archivos para adjuntar -->
 <dialog id="picker">
-  <div class="dialog-head"><b id="picker-title">Adjuntar archivo</b><button class="icon-btn" data-close>✕</button></div>
+  <div class="dialog-head"><b id="picker-title">Adjuntar archivo</b><button class="icon-btn" data-close aria-label="Cerrar"><span class="ico" data-icon="x"></span></button></div>
   <div class="row">
     <label class="primary btn-like">Desde este dispositivo<input id="picker-upload" type="file" multiple hidden></label>
   </div>
-  <p class="muted">…o elige uno del equipo:</p>
-  <div class="row"><button id="picker-up" class="ghost small">⬆</button><span id="picker-path" class="muted grow"></span><button id="picker-use-dir" class="primary small hidden">Usar esta carpeta</button></div>
+  <p class="muted">…o elige uno del ordenador:</p>
+  <div class="row"><button id="picker-up" class="ghost small" title="Subir nivel" aria-label="Subir nivel"><span class="ico" data-icon="arrowUp"></span></button><span id="picker-path" class="muted grow"></span><button id="picker-use-dir" class="primary small hidden">Usar esta carpeta</button></div>
   <ul id="picker-list" class="list files"></ul>
 </dialog>
 
 <dialog id="preview">
   <div class="dialog-head"><b id="preview-title"></b>
-    <span><button id="preview-attach" class="ghost small">📎 Adjuntar al chat</button>
-    <a id="preview-download" class="ghost small btn-like">⬇ Descargar</a>
-    <button class="icon-btn" data-close>✕</button></span></div>
+    <span><button id="preview-attach" class="ghost small"><span class="ico" data-icon="clip"></span> Adjuntar al chat</button>
+    <a id="preview-download" class="ghost small btn-like"><span class="ico" data-icon="download"></span> Descargar</a>
+    <button class="icon-btn" data-close aria-label="Cerrar"><span class="ico" data-icon="x"></span></button></span></div>
   <div id="preview-body"></div>
 </dialog>
 
 <dialog id="models-dialog">
-  <div class="dialog-head"><b>Gestionar modelos del selector</b><button class="icon-btn" data-close>✕</button></div>
-  <p class="muted small-text">⭐ Los favoritos aparecen arriba del selector. 🙈 Los ocultos no aparecen. Se sincroniza con tus otros equipos.</p>
+  <div class="dialog-head"><b>Gestionar modelos del selector</b><button class="icon-btn" data-close aria-label="Cerrar"><span class="ico" data-icon="x"></span></button></div>
+  <p class="muted small-text"><span class="ico" data-icon="star"></span> Los favoritos aparecen arriba del selector. <span class="ico" data-icon="eyeOff"></span> Los ocultos no aparecen. Se sincroniza con tus otros dispositivos.</p>
   <div class="row">
     <input id="md-search" class="grow" type="search" placeholder="Buscar modelo…">
     <select id="md-filter">
@@ -456,7 +657,7 @@
 </dialog>
 
 <dialog id="system-dialog">
-  <div class="dialog-head"><b>Instrucciones de esta conversación</b><button class="icon-btn" data-close>✕</button></div>
+  <div class="dialog-head"><b>Instrucciones de esta conversación</b><button class="icon-btn" data-close aria-label="Cerrar"><span class="ico" data-icon="x"></span></button></div>
   <textarea id="system-text" rows="6"></textarea>
   <label class="project-field">Carpeta del proyecto (opcional)
     <span class="row"><input id="project-dir" class="grow" placeholder="Ej.: C:\\Users\\tu-usuario\\G3G3AI-trabajo\\mi-proyecto"><button id="project-dir-pick" type="button" class="ghost small">Elegir…</button></span>
@@ -467,12 +668,17 @@
 
 <div id="toast"></div>
 <script src="/static/js/core.js"></script>
+<script src="/static/js/lock.js"></script>
 <script src="/static/js/models-ui.js"></script>
 <script src="/static/js/panels.js"></script>
 <script src="/static/js/chat.js"></script>
+<script src="/static/js/prompts.js"></script>
+<script src="/static/js/compare.js"></script>
 <script src="/static/js/projects.js"></script>
 <script src="/static/js/local-models.js"></script>
 <script src="/static/js/settings.js"></script>
+<script src="/static/js/personas.js"></script>
+<script src="/static/js/organize.js"></script>
 <script src="/static/js/main.js"></script>
 </body>
 </html>

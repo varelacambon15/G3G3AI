@@ -1,11 +1,11 @@
-# G3G3AI — guía para programarse a sí misma
+# G3 — guía para programarse a sí misma
 
-> Este archivo lo carga G3G3AI como instrucciones del proyecto cuando trabaja en esta carpeta, y sirve también como
+> Este archivo lo carga G3 como instrucciones del proyecto cuando trabaja en esta carpeta, y sirve también como
 > primer mensaje de relevo para un chat nuevo ("lee G3G3AI.md y sigue"). Está escrito para una IA: sé literal.
 > Si algo de aquí no coincide con el código, **manda el código**: corrige este archivo en el mismo commit.
 
 ## Qué es
-G3G3AI: chat de IA local + por API. Servidor FastAPI (`g3g3ai/`) con interfaz web (`g3g3ai/static/`), app de escritorio
+G3: chat de IA local + por API. Servidor FastAPI (`g3g3ai/`) con interfaz web (`g3g3ai/static/`), app de escritorio
 (PyInstaller + pywebview: Windows `.exe`, Linux, macOS `.app`) y app de Android (`android/`, cliente WebView + «Chat directo»).
 El usuario habla español: responde y comenta en español; el código y los commits, también en español (como el resto del repo).
 
@@ -80,6 +80,6 @@ El usuario habla español: responde y comenta en español; el código y los comm
   4. Acelerar el agente: menos pasos por tarea, paralelizar lecturas, avisos de «modelo lento» con cambio de modelo sugerido.
 
 ## Primer mensaje para un chat nuevo (cópialo tal cual)
-> Lee `G3G3AI.md` y `git log --oneline -10`. Vas a trabajar en el propio repositorio de G3G3AI: rama `auto/<tema>`, cambios
+> Lee `G3G3AI.md` y `git log --oneline -10`. Vas a trabajar en el propio repositorio de G3: rama `auto/<tema>`, cambios
 > pequeños, pruebas, push, CI con la herramienta `github` (`runs` → `run` → `job_log`) y nada de publicar sin que yo lo
 > confirme. Dime en tres líneas qué has entendido y qué vas a hacer primero.

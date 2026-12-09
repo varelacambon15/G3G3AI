@@ -1,0 +1,30 @@
+{
+  "id": "informe_semanal",
+  "name": "Informe semanal de una carpeta los lunes",
+  "description": "Informe semanal de cambios en una carpeta",
+  "category": "informes",
+  "kind": "daily",
+  "when": "09:00",
+  "days": [0],
+  "what": "create",
+  "write_roots": "{{carpeta_informes}}",
+  "prompt": "Revisa los archivos de la carpeta {{carpeta}} y crea un informe semanal con los cambios, los pendientes y un resumen ejecutivo.",
+  "fields": [
+    {
+      "key": "carpeta",
+      "label": "Carpeta a revisar",
+      "type": "folder",
+      "default": "",
+      "help": "Carpeta con los archivos a revisar",
+      "required": true
+    },
+    {
+      "key": "carpeta_informes",
+      "label": "Carpeta para informes",
+      "type": "folder",
+      "default": "",
+      "help": "Dónde guardar los informes generados",
+      "required": true
+    }
+  ]
+}

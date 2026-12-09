@@ -68,7 +68,7 @@ async def call(cfg, a: dict, default_repo: str | None) -> str:
     if action != "search_code" and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         return "Error: indica repo como «propietario/nombre» (o trabaja dentro de una carpeta con remoto de GitHub)."
     headers = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
-               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "G3G3AI"}
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "G3"}
     async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as c:
         async def req(method: str, path: str, **kw):
             r = await c.request(method, API + path, **kw)

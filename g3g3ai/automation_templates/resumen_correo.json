@@ -1,0 +1,13 @@
+{
+  "id": "resumen_correo",
+  "name": "Resumen de mi correo cada mañana",
+  "description": "Resumen diario del correo recibido",
+  "category": "correo",
+  "kind": "daily",
+  "when": "08:00",
+  "days": [],
+  "what": "read",
+  "write_roots": "",
+  "prompt": "Busca los correos que llegaron desde ayer y hazme un resumen breve por remitente y asunto, marcando lo urgente.",
+  "fields": []
+}

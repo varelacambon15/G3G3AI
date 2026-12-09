@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import asyncio
-
+import hashlib
 import json
 from pathlib import Path
 from typing import AsyncIterator
@@ -35,8 +35,6 @@ SUMMARY_PROMPT = ("Resume la conversación siguiente para poder continuarla sin 
 
 # --- Memoria de trabajo del agente --------------------------------------------------------------
 ACTIVITY_PER_MESSAGE = 2500   # caracteres máximos de registro por respuesta
-ACTIVITY_TOTAL = 12000        # caracteres máximos de registro en todo el historial
-ACTIVITY_MESSAGES = 8         # sólo las últimas respuestas llevan registro
 _SKIP_TOOLS = {"todo_write", "memory_save", "memory_delete"}
 _KEYS = ("path", "script", "command", "pattern", "query", "url", "game", "prompt")
 
@@ -97,9 +95,36 @@ def activity_note(meta: dict | None) -> str:
     return f"\n\n<registro_de_herramientas>\n{body}\n</registro_de_herramientas>"
 
 
+def wire_hash(content: str | None) -> str:
+    """Huella del texto del mensaje del asistente al guardar `meta.wire`: si el texto se edita después, el wire ya no vale."""
+    return hashlib.sha1((content or "").encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def valid_wire(m: dict) -> list[dict] | None:
+    """Mensajes exactos (assistant con tool_calls, tool, texto final) que se enviaron en ese turno local, si siguen valiendo."""
+    meta = m.get("meta") or {}
+    wire = meta.get("wire")
+    if not isinstance(wire, list) or not wire or meta.get("wire_hash") != wire_hash(m.get("content")):
+        return None
+    if not all(isinstance(w, dict) and w.get("role") in ("assistant", "tool", "user") for w in wire):
+        return None
+    return wire
+
+
+def _expand(history: list[dict], wires: dict[int, list[dict]], start: int = 0) -> list[dict]:
+    """Historial listo para enviar: donde un turno tiene `wire`, sus mensajes exactos sustituyen al texto + registro."""
+    out: list[dict] = []
+    for i, h in enumerate(history):
+        w = wires.get(start + i)
+        out.extend(dict(x) for x in w) if w else out.append(h)
+    return out
+
+
 def estimate_tokens(messages: list[dict]) -> int:
     total = 0
     for m in messages:
+        if m.get("tool_calls"):
+            total += len(json.dumps(m["tool_calls"], ensure_ascii=False)) / CHARS_PER_TOKEN
         c = m.get("content")
         if isinstance(c, list):
             for part in c:
@@ -158,9 +183,12 @@ class HistoryBuilder:
 
     # Historial -------------------------------------------------------------------------
     async def build(self, conv: dict, pid: str, model: str, system: str, max_tokens: int,
-                    force: bool = False) -> AsyncIterator[dict]:
-        """Genera eventos para la interfaz y termina con {"type": "_history", "messages": [...]}."""
+                    force: bool = False, tools_tokens: int = 0) -> AsyncIterator[dict]:
+        """`tools_tokens`: tamaño real de las definiciones de herramientas (`self.tools_tokens(pid, ctx)`); en local
+        se descuenta del presupuesto. Los llamadores de server.py aún no lo pasan (0 = comportamiento anterior).
+        Genera eventos para la interfaz y termina con {"type": "_history", "messages": [...]}."""
         vision = self.supports_vision(pid)
+        local = pid == "local"
         msgs = conv["messages"]
         upto = conv.get("summary_upto") or 0
         # Imágenes que van «en vivo»: las de los mensajes más recientes
@@ -172,12 +200,14 @@ class HistoryBuilder:
                 live_ids.add(m["id"])
                 live_budget -= len(imgs)
 
-        history, notes = [], {}
+        history, notes, wires = [], {}, {}
         for m in msgs:
             if m["id"] <= upto or m["role"] not in ("user", "assistant"):
                 continue
             meta = m.get("meta") or {}
             text = meta.get("expanded") or m["content"]
+            if local and m["role"] == "user" and meta.get("presearch_note"):
+                text = (text or "") + meta["presearch_note"]   # la búsqueda previa que se envió con este mensaje, idéntica
             atts = [a for a in (meta.get("attachments") or []) if a.get("kind") in ("image", "pdf_scan")]
             if m["role"] != "user" or not atts:
                 history.append({"role": m["role"], "content": text})
@@ -185,6 +215,9 @@ class HistoryBuilder:
                     note = activity_note(meta)
                     if note:
                         notes[len(history) - 1] = note
+                    wire = valid_wire(m) if local else None
+                    if wire:   # modelo local: los mensajes exactos de ese turno (el prompt crece sólo por el final)
+                        wires[len(history) - 1] = wire
                 continue
             parts = [{"type": "text", "text": text or "(imagen adjunta)"}]
             descriptions = meta.setdefault("descriptions", {})
@@ -233,27 +266,36 @@ class HistoryBuilder:
             else:
                 history.append({"role": "user", "content": parts})
 
-        # Memoria de trabajo: registro de las herramientas usadas en las últimas respuestas
-        budget_chars = ACTIVITY_TOTAL
-        for idx in sorted(notes, reverse=True)[:ACTIVITY_MESSAGES]:
-            note = notes[idx][:budget_chars]
-            budget_chars -= len(note)
-            if budget_chars <= 0:
-                break
+        # Memoria de trabajo: registro de las herramientas usadas en cada respuesta. La nota de cada mensaje
+        # depende SÓLO de su metadata (recortada a ACTIVITY_PER_MESSAGE): si se recortara según cuántas notas
+        # más nuevas hay, los mensajes antiguos cambiarían entre turno y turno y la caché de prefijo del
+        # modelo local se perdería (el crecimiento total lo controla el resumen automático más abajo).
+        for idx, note in notes.items():
             history[idx]["content"] = (history[idx]["content"] or "") + note
 
         # Resumen automático si no cabe
-        budget = self.budget(pid, max_tokens)
+        # Modelo local: si el turno guardó los mensajes exactos que se enviaron (meta.wire), se reenvían tal cual en vez de
+        # la nota compacta de arriba. Ese texto compacto sólo sirve para resumir.
+        budget = self.budget(pid, max_tokens, tools_tokens)
+        full = _expand(history, wires)
         sys_msg = [{"role": "system", "content": system}] if system else []
         summary_msg = ([{"role": "user", "content": f"[Resumen de la conversación anterior]\n{conv['summary']}"},
                         {"role": "assistant", "content": "Entendido, continúo a partir de ese resumen."}]
                        if conv.get("summary") else [])
         keep_n = 2 if force else KEEP_RECENT  # /compact: se resume todo salvo el último intercambio
-        if (force or estimate_tokens(sys_msg + summary_msg + history) > budget) and len(history) > keep_n:
-            yield {"type": "status", "text": "🗜 Resumiendo la parte antigua de la conversación…"}
-            kept = history[-keep_n:]
-            while len(kept) > 2 and estimate_tokens(sys_msg + kept) > budget * 0.6:
+        # Al compactar se baja de golpe (al 45 % en local, al 60 % en las APIs): si se bajara sólo un poco,
+        # habría que volver a resumir en cada turno y cada resumen reescribe el principio del prompt.
+        target = 0.45 if pid == "local" else 0.6
+        if (force or estimate_tokens(sys_msg + summary_msg + full) > budget) and len(history) > keep_n:
+            if local and not force:   # inevitable: se reescribe el principio del prompt y el servidor lo relee una vez
+                yield {"type": "status", "text": "🗜 Reorganizando la conversación para que quepa (se relee una vez)…"}
+            else:
+                yield {"type": "status", "text": "🗜 Resumiendo la parte antigua de la conversación…"}
+            kept_start = len(history) - keep_n
+            kept = history[kept_start:]
+            while len(kept) > 2 and estimate_tokens(sys_msg + _expand(kept, wires, kept_start)) > budget * target:
                 kept = kept[2:]
+                kept_start += 2
             old = history[:len(history) - len(kept)]
             transcript = "\n\n".join(
                 f"{'USUARIO' if h['role'] == 'user' else 'ASISTENTE'}: "
@@ -276,28 +318,51 @@ class HistoryBuilder:
             conv["summary"], conv["summary_upto"] = summary, new_upto
             summary_msg = [{"role": "user", "content": f"[Resumen de la conversación anterior]\n{summary}"},
                            {"role": "assistant", "content": "Entendido, continúo a partir de ese resumen."}]
-            history = kept
+            full = _expand(kept, wires, kept_start)
             yield {"type": "compacted", "messages": len(old)}
-        yield {"type": "_history", "messages": summary_msg + history}
+        yield {"type": "_history", "messages": summary_msg + full}
 
-    def usage(self, conv: dict, pid: str, max_tokens: int) -> dict:
-        """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir."""
+    def usage(self, conv: dict, pid: str, max_tokens: int, system: str = "", ctx=None) -> dict:
+        """Estimación rápida del contexto usado (sin describir imágenes): resumen + mensajes aún sin resumir +
+        las definiciones de herramientas que se enviarán (pueden ser miles de tokens: antes no se contaban y el
+        medidor decía «2.100» cuando la petición real gastaba 17.000). Es lo mismo que mira `build` para decidir
+        si resume: prompt de sistema real + historial, contra el presupuesto. Antes se sumaba `max_tokens` al
+        presupuesto y se usaba un overhead fijo de 1800: el indicador decía «21 %» justo en el turno en que se
+        resumía, y con un modelo local pequeño mentía."""
         upto = conv.get("summary_upto") or 0
         msgs = [{"role": m["role"], "content": m["content"] or ""} for m in conv["messages"]
                 if m["id"] > upto and m["role"] in ("user", "assistant")]
         if conv.get("summary"):
             msgs.append({"role": "user", "content": conv["summary"]})
-        used = estimate_tokens(msgs) + SYSTEM_OVERHEAD
-        budget = self.budget(pid, max_tokens) + max_tokens if pid == "local" else self.budget(pid, max_tokens)
-        return {"used": int(used), "budget": int(budget), "summarized": bool(conv.get("summary"))}
+        sys_msg = [{"role": "system", "content": system}] if system else []
+        tools_tokens = self.tools_tokens(pid, ctx)
+        used = max(estimate_tokens(sys_msg + msgs), estimate_tokens(msgs) + SYSTEM_OVERHEAD) + tools_tokens
+        return {"used": int(used), "budget": int(self.budget(pid, max_tokens)),
+                "summarized": bool(conv.get("summary"))}
+
+    def tools_tokens(self, pid: str, ctx) -> int:
+        """Tokens de las definiciones de herramientas que se enviarían con este contexto (0 si no hay)."""
+        if ctx is None:
+            return 0
+        anthropic = False
+        try:
+            anthropic = (self.provider_for(pid) or {}).get("type") == "anthropic"
+        except Exception:  # noqa: BLE001  proveedor desconocido: se estima con el formato OpenAI
+            pass
+        try:
+            specs = ctx.anthropic_specs() if anthropic else ctx.openai_specs()
+        except Exception:  # noqa: BLE001
+            return 0
+        return int(len(json.dumps(specs, ensure_ascii=False)) / CHARS_PER_TOKEN)
 
     def local_ctx(self) -> int:
         return int((self.llama.params or {}).get("ctx") or self.cfg["llama_ctx"] or 8192)
 
-    def budget(self, pid: str, max_tokens: int) -> int:
+    def budget(self, pid: str, max_tokens: int, tools_tokens: int = 0) -> int:
         if pid == "local":
             # Antes se restaba el «Máx. tokens» entero (8192): con contextos de 5–17k el presupuesto salía negativo y se
             # resumía en cada turno. La respuesta local nunca pide más de 1/4 del contexto (ver providers).
             ctx = self.local_ctx()
-            return max(1024, int(ctx * 0.9) - local_reply_tokens(ctx, max_tokens))
+            # Las definiciones de herramientas (miles de tokens) también ocupan contexto: se descuentan si se conocen.
+            return max(1024, int(ctx * 0.9) - local_reply_tokens(ctx, max_tokens) - max(0, int(tools_tokens)))
         return int(self.cfg["context_budget"] or 60000)

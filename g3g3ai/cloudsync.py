@@ -1,6 +1,6 @@
 """Copia en la nube a través de la carpeta de OneDrive o Google Drive del propio equipo.
 
-G3G3AI no habla con Microsoft ni con Google: escribe un único archivo cifrado con tu contraseña
+G3 no habla con Microsoft ni con Google: escribe un único archivo cifrado con tu contraseña
 (PBKDF2-SHA256 + AES, el mismo formato que «Exportar copia») dentro de la carpeta que ya sincroniza su
 aplicación de escritorio. En cada equipo se elige esa carpeta y la contraseña una vez; a partir de ahí:
 
@@ -33,6 +33,11 @@ INTERVAL = 180          # segundos entre comprobaciones automáticas
 
 class CloudError(Exception):
     pass
+
+
+class CloudDamagedError(CloudError):
+    """El archivo de la nube no se puede descifrar porque está dañado (no por la contraseña)."""
+    damaged = True
 
 
 def candidates() -> list[dict]:
@@ -73,24 +78,46 @@ def candidates() -> list[dict]:
 
 def _seal(payload: bytes, password: str) -> bytes:
     salt = secrets.token_bytes(16)
-    return MAGIC + base64.b64encode(salt) + b"\n" + backup._fernet(password, salt).encrypt(payload)
+    token = backup._fernet(password, salt).encrypt(payload)
+    # La huella del texto cifrado (no secreta) permite distinguir «contraseña incorrecta» de «archivo dañado».
+    return MAGIC + base64.b64encode(salt) + b"\n" + hashlib.sha256(token).hexdigest().encode() + b"\n" + token
 
 
 def _open(data: bytes, password: str) -> dict:
     from cryptography.fernet import InvalidToken
     if not data.startswith(MAGIC):
-        raise CloudError("El archivo de la nube no es una copia de G3G3AI.")
+        raise CloudDamagedError("El archivo de la nube no es una copia de G3 o está dañado.")
+    rest = data[len(MAGIC):]
     try:
-        salt_b64, token = data[len(MAGIC):].split(b"\n", 1)
-        return json.loads(backup._fernet(password, base64.b64decode(salt_b64)).decrypt(token))
-    except (InvalidToken, ValueError) as e:
+        salt_b64, rest = rest.split(b"\n", 1)
+    except ValueError as e:
+        raise CloudDamagedError("El archivo de la nube está dañado (le falta la cabecera).") from e
+    if b"\n" in rest:                                 # formato nuevo: huella + texto cifrado
+        checksum, token = rest.split(b"\n", 1)
+        if hashlib.sha256(token).hexdigest().encode() != checksum.strip():
+            raise CloudDamagedError("El archivo de la nube está dañado (no coincide su huella).")
+    else:                                             # formato anterior: sólo el texto cifrado
+        token = rest
+    try:
+        salt = base64.b64decode(salt_b64)
+    except (ValueError, TypeError) as e:
+        raise CloudDamagedError("El archivo de la nube está dañado (cabecera no válida).") from e
+    try:
+        doc = json.loads(backup._fernet(password, salt).decrypt(token))
+    except InvalidToken as e:
         raise CloudError("La contraseña no coincide con la de la copia que ya hay en la nube.") from e
+    except (ValueError, UnicodeDecodeError) as e:
+        raise CloudDamagedError("El archivo de la nube está dañado.") from e
+    if not isinstance(doc, dict) or not isinstance(doc.get("changes", {}), dict):
+        raise CloudDamagedError("El archivo de la nube está dañado (contenido no válido).")
+    return doc
 
 
 class CloudSync:
     def __init__(self, cfg, sync):
         self.cfg, self.sync = cfg, sync
-        self.state = {"last_pull": None, "last_push": None, "error": None, "running": False}
+        self.state = {"last_pull": None, "last_push": None, "error": None, "running": False, "last_summary": {},
+                      "damaged": False}
         self._mtime = None
         self._hash = None
         self._task: asyncio.Task | None = None
@@ -119,7 +146,9 @@ class CloudSync:
         if not self.cfg["cloud_conversations"]:
             ch["conversations"] = []
         from .sync import SYNC_KEYS
-        ch["settings"] = {"updated": self.cfg["settings_updated"] or 0, "values": {k: self.cfg[k] for k in SYNC_KEYS}}
+        ch["settings"] = {"updated": self.cfg["settings_updated"] or 0,
+                          "values": {k: self.cfg[k] for k in SYNC_KEYS},
+                          "stamps": dict(self.cfg.data.get("settings_stamps") or {})}
         return ch
 
     def pull(self, password: str | None = None, force: bool = False) -> int:
@@ -133,7 +162,26 @@ class CloudSync:
         n = self.sync.apply(doc.get("changes") or {})
         self._mtime = mtime
         self.state["last_pull"] = time.time()
+        self.state["last_summary"] = dict(self.sync.last_applied)
+        self.state["damaged"] = False
         return n
+
+    def pull_settings(self) -> dict:
+        """«Traer los ajustes de la nube»: fuerza una vez que ganen los ajustes remotos."""
+        p = self.path
+        if not p.is_file():
+            raise CloudError("Todavía no hay una copia en la nube. Elige la carpeta y la contraseña primero.")
+        doc = _open(p.read_bytes(), self.cfg["cloud_password"])
+        st = (doc.get("changes") or {}).get("settings")
+        if not st:
+            raise CloudError("La copia de la nube no trae ajustes.")
+        self.cfg.data["settings_synced"] = False
+        n = self.sync.apply({"settings": st})
+        self._mtime = p.stat().st_mtime
+        self._hash = None                      # el siguiente envío reescribe ya mezclado
+        self.state["last_pull"] = time.time()
+        self.state["last_summary"] = dict(self.sync.last_applied)
+        return {"pulled": n, "summary": dict(self.sync.last_applied)}
 
     def push(self, force: bool = False) -> bool:
         ch = self._changes()
@@ -156,8 +204,20 @@ class CloudSync:
             return {"pulled": 0, "pushed": False}
         try:
             pulled = self.pull(force=force)
+        except CloudDamagedError as e:
+            self.state["damaged"] = True
+            self.state["error"] = str(e)
+            # Automático: no se toca la copia de la nube (podría ser la buena del otro equipo). Manual: el usuario
+            # ha confirmado con «Sincronizar ahora» y se reescribe con lo de este equipo.
+            if not force:
+                raise
+            self.state["damaged"] = False
+            self.state["last_pull"] = time.time()
+            pulled = 0
+        try:
             pushed = self.push(force=force)
             self.state["error"] = None
+            self.state["damaged"] = False
             return {"pulled": pulled, "pushed": pushed}
         except (CloudError, OSError) as e:
             self.state["error"] = str(e)
@@ -205,3 +265,7 @@ class CloudSync:
     async def now(self, force: bool = False) -> dict:
         async with self._lock:
             return await asyncio.to_thread(self.run_once, force)
+
+    async def pull_settings_now(self) -> dict:
+        async with self._lock:
+            return await asyncio.to_thread(self.pull_settings)

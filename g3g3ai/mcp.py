@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 
@@ -81,13 +82,19 @@ class MCPServer:
 
     async def start(self) -> None:
         async with self._lock:
+            self.last_try = time.monotonic()   # todo intento cuenta: si falla, no se relanza en bucle (ver call)
             if self.alive:
                 return
-            exe = shutil.which(self.argv[0]) or self.argv[0]
+            exe = shutil.which(self.argv[0])
+            if not exe and self.argv[0] in ("npx", "npx.cmd"):
+                from .connectors import find_npx      # Node instalado con G3 abierto: el PATH del proceso no lo tiene
+                exe = find_npx()
+            exe = exe or self.argv[0]
             try:
                 self.proc = await asyncio.create_subprocess_exec(
                     exe, *self.argv[1:], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE, env={**os.environ, **self.env})
+                    stderr=asyncio.subprocess.PIPE, env={**os.environ, **self.env},
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))   # npx.cmd abría una ventana de cmd
             except OSError as e:
                 self.error = f"No se pudo arrancar «{self.argv[0]}»: {e}"
                 raise MCPError(self.error)
@@ -169,6 +176,9 @@ class MCPServer:
 
     async def call(self, tool: str, args: dict) -> str:
         if not self.alive:
+            now = time.monotonic()
+            if self.error and now - self.last_try < RETRY_AFTER:
+                raise MCPError(self.error)   # acabó de fallar: se devuelve el error, no se relanza en bucle
             await self.start()
         r = await self.request("tools/call", {"name": tool, "arguments": args})
         parts = []
@@ -224,7 +234,7 @@ class MCPHttpServer:
     async def _post(self, obj: dict, timeout: float = CALL_TIMEOUT):
         import httpx
         h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-             "MCP-Protocol-Version": PROTOCOL, "User-Agent": f"G3G3AI/{__version__}", **self.headers}
+             "MCP-Protocol-Version": PROTOCOL, "User-Agent": f"G3/{__version__}", **self.headers}
         if self.session:
             h["Mcp-Session-Id"] = self.session
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=timeout), follow_redirects=True) as c:
@@ -268,6 +278,7 @@ class MCPHttpServer:
 
     async def start(self) -> None:
         async with self._lock:
+            self.last_try = time.monotonic()   # todo intento cuenta: si falla, no se relanza en bucle (ver call)
             if self._ok:
                 return
             try:
@@ -290,6 +301,9 @@ class MCPHttpServer:
 
     async def call(self, tool: str, args: dict) -> str:
         if not self._ok:
+            now = time.monotonic()
+            if self.error and now - self.last_try < RETRY_AFTER:
+                raise MCPError(self.error)   # acabó de fallar: se devuelve el error, no se relanza en bucle
             await self.start()
         try:
             r = await self.request("tools/call", {"name": tool, "arguments": args})
