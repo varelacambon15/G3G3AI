@@ -1071,7 +1071,7 @@ async def _openai_chat_steps(p: dict, model: str, messages: list[dict], opts: di
                     msgs.append({"role": "user", "content": vmsg})
                     continue
                 if ctx and used_tools and plan_nudges < 1 and any(
-                        t.get("status") != "completed" for t in (ctx.state.get("todos") or [])):
+                        t.get("status") != "completed" for t in ((getattr(ctx, "state", None) or {}).get("todos") or [])):
                     plan_nudges += 1
                     msgs.append({"role": "assistant", "content": content})
                     msgs.append({"role": "user", "content": "Quedan tareas del plan sin completar. Continúa o explica por qué paras."})
@@ -1209,7 +1209,7 @@ async def _anthropic_chat(p: dict, model: str, messages: list[dict], opts: dict,
                     msgs.append({"role": "user", "content": vmsg})
                     continue
                 if ctx and used_tools and plan_nudges < 1 and any(
-                        t.get("status") != "completed" for t in (ctx.state.get("todos") or [])):
+                        t.get("status") != "completed" for t in ((getattr(ctx, "state", None) or {}).get("todos") or [])):
                     plan_nudges += 1
                     msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
                     msgs.append({"role": "user", "content": "Quedan tareas del plan sin completar. Continúa o explica por qué paras."})
