@@ -520,6 +520,9 @@ def test_ui_download_button_in_card(live, monkeypatch):
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(f"{base}/?token={cfg['token']}")
         page.wait_for_selector("#input")
+        # #input es HTML estático: aparece antes de que init() termine. Si se llama openConversation
+        # antes de tiempo, el newChat() final del arranque borra el render y la tarjeta nunca sale.
+        page.wait_for_selector("body:not(.booting)", timeout=15000)
         page.evaluate(f"openConversation({json.dumps(cid)})")
         page.wait_for_selector(f'.opt-card[data-card="card1"]')
         assert page.locator('.opt-card[data-card="card1"] b').first.inner_text() == "org/repo"

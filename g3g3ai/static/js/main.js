@@ -34,6 +34,19 @@ async function init() {
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("/sw.js").catch(() => {});
 init();
 
+// Enlace profundo con la app ya abierta: llegar a «/#c=id» desde la misma página es una navegación
+// de mismo documento (no recarga, init no vuelve a correr y no hay otro lector del hash). El móvil
+// comparte así una conversación para abrirla en el PC con la interfaz ya delante.
+addEventListener("hashchange", () => {
+  const c = (location.hash.match(/c=([^&]+)/) || [])[1];
+  if (!c || c === S.convId) return;
+  const lc = convCache.find((x) => x.id === c);
+  if (!lc) return;                                 // no está en la lista cargada: no hay nada que abrir
+  if (convSpace(lc) !== space()) setView(convSpace(lc) === "code" ? "code" : "chat", true);
+  openConversation(c).catch(() => {});
+  history.replaceState(null, "", location.pathname + location.search);   // como init: el enlace se consume
+});
+
 // --- Paleta de comandos (Ctrl+K): conversaciones, acciones, secciones y ajustes en un solo buscador ---
 function openPalette() {
   if ($("#palette")) { $("#palette").remove(); return; }
