@@ -1346,6 +1346,9 @@ def test_hub_search_enriched(env, monkeypatch):
     assert local["downloaded"] is True and moe["downloaded"] is False  # org/repo ya está en la carpeta de modelos
     from g3g3ai.hub import quant_info
     assert quant_info("Q4_K_M")[1] == 3 and quant_info("Q8_0")[1] > quant_info("Q3_K_S")[1]
+    from g3g3ai.hardware import ram_total
+    if ram_total() < 5 * 1024 ** 3:  # la reserva fija del sistema (4 GB) deja el presupuesto a 0: no es del producto
+        pytest.skip(f"equipo con {ram_total() / 1024 ** 3:.1f} GB de RAM: recommend() siempre da budget 0 aquí")
     assert client.get("/api/hardware", headers=h).json()["recommendation"]["summary"]["budget_gb"] > 0
 
 

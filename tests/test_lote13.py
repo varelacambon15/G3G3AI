@@ -5,10 +5,11 @@ import json
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
-from test_app import auth, env, load_model, sse  # noqa: F401  (fixture y ayudantes compartidos)
+from test_app import auth, env, free_port, load_model, sse  # noqa: F401  (fixture y ayudantes compartidos)
 
 
 def _wait_until(fn, timeout: float = 10.0) -> bool:
@@ -59,13 +60,65 @@ def test_delete_conversation_cancels_its_run(env):
     assert db.get_conversation(cid) is None
 
 
-def test_stop_ends_in_done_without_generator_error(env):
-    """A2: parar nunca emite «aclose(): asynchronous generator is already running» ni error; queda done/stopped."""
-    client, cfg, *_ = env
+@pytest.fixture()
+def live_server(tmp_path, monkeypatch):
+    """Servidor uvicorn real con su propia app: el TestClient entrega el cuerpo del stream de golpe al
+    cerrarlo (todos los eventos llegan a la vez), así que el «stop» llega siempre tarde y el flujo de
+    cancelación no se puede reproducir contra él (daba ok:false aunque el producto cancele bien)."""
+    monkeypatch.setenv("G3G3AI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("G3G3AI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("G3G3AI_NO_UPDATE_CHECK", "1")
+    for m in [m for m in sys.modules if m.startswith("g3g3ai")]:
+        del sys.modules[m]
+    import uvicorn
+    from g3g3ai.config import Config
+    from g3g3ai.server import create_app
+
+    home = tmp_path / "home"
+    (home / "docs").mkdir(parents=True)
+    models = tmp_path / "models" / "org__repo"
+    models.mkdir(parents=True)
+    (models / "tiny-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\0" * 100)
+    script = Path(__file__).parent / "fake_llama_server.py"
+    if sys.platform == "win32":
+        fake = tmp_path / "llama-server.bat"
+        fake.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        fake = tmp_path / "llama-server"
+        fake.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n")
+        fake.chmod(0o755)
+
+    cfg = Config(tmp_path / "cfg" / "config.json")
+    cfg.data.update({"file_roots": [str(home)], "write_roots": [str(home)], "models_dir": str(tmp_path / "models"),
+                     "llama_server_path": str(fake), "llama_port": free_port(), "autoload_last_model": False,
+                     "localhost_without_token": False, "agent_profile": "standard"})
+    cfg.save()
+    port = free_port()
+    app = create_app(cfg)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.1)
+    import httpx
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
+        yield client, cfg, app
+    server.should_exit = True
+    t.join(timeout=10)
+
+
+def test_stop_ends_in_done_without_generator_error(live_server):
+    """A2: parar nunca emite «aclose(): asynchronous generator is already running» ni error; queda done/stopped.
+
+    Contra un servidor uvicorn real: con TestClient el cuerpo llega entero al final y el stop siempre
+    llega tarde (ok:false). Contra servidor real el primer content llega en décimas y el stop inmediato."""
+    client, cfg, app = live_server
     h = auth(cfg)
     load_model(client, h)
     cid = client.post("/api/conversations", headers=h, json={}).json()["id"]
-    db = client.app.state.db
+    db = app.state.db
     t, events, errors = _slow_chat(client, h, cid)
     assert _wait_until(lambda: any(e.get("type") == "content" for e in events)), events
 
