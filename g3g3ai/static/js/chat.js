@@ -2067,7 +2067,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
     const earlyFailure = !!errorMsg && !streamState.gotDone && !streamState.stopped && !streamState.lastId
       && !attach && !isContinue && (!!text || attachments.length > 0);
     if (earlyFailure) {
-      if (here && text && !input.value.trim()) { input.value = text; input.dispatchEvent(new Event("input")); }
+      if ((here || !live.conv) && text && !input.value.trim()) { input.value = text; input.dispatchEvent(new Event("input")); }  // P11: chat nuevo sin arrancar: el texto también vuelve al cuadro
       for (const p of attachments) if (!S.attachments.some((a) => a.path === p)) S.attachments.push({ path: p, name: baseName(p) });
       if (attachments.length) renderAttachments();
       if (thinkSent !== null) S.thinkOnce = thinkSent;   // tampoco llegó a salir: el botón vuelve a su estado
