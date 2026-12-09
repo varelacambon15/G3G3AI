@@ -679,6 +679,35 @@ const until = (iso) => {
   return dd >= 1 ? `en ${dd} d ${hh % 24} h` : hh >= 1 ? `en ${hh} h ${m % 60} min` : `en ${m} min`;
 };
 const money = (v) => v == null ? "—" : v < 0.01 && v > 0 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`;
+// Lo que queda (o lo gastado) de un proveedor, en corto y en una línea: lo usan el indicador, el panel y la lista de todos.
+function limitSummary(d) {
+  if (!d || !d.kind) return null;
+  const k = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n >= 1000 ? `${Math.round(n / 1000)} k` : String(n);
+  if (d.meters?.length) {
+    const top = d.meters.reduce((a, b) => (b.percent > a.percent ? b : a));
+    return { short: `${top.percent} %`, level: top.status === "rate-limited" || top.percent >= 90 ? "full" : top.percent >= 70 ? "high" : "ok",
+      title: d.meters.map((m) => `${m.name}: ${m.percent} % (se reinicia ${until(m.resets_at)})`).join("\n"),
+      line: `${top.percent} % usado (${top.name}) · se reinicia ${until(top.resets_at)}` };
+  }
+  if (d.credits) {
+    const c = d.credits;
+    const txt = c.remaining != null ? money(c.remaining) : money(c.used);
+    return { short: txt, level: c.remaining != null && c.remaining < 1 ? "high" : "ok",
+      title: c.remaining != null ? `Saldo que queda: ${money(c.remaining)}` : `Gastado: ${money(c.used)}`,
+      line: c.remaining != null ? `Saldo: ${money(c.remaining)}` : `Gastado: ${money(c.used)}` };
+  }
+  if (d.kind === "spend" && d.spend) {
+    const sp = d.spend, pct = sp.budget ? sp.remaining / sp.budget : null;
+    const gastado = `${money(sp.cost)}${sp.unpriced ? " + modelos sin precio" : ""}`;
+    const tokens = sp.input + sp.output;
+    return { short: sp.remaining != null ? money(sp.remaining) : sp.cost > 0 ? money(sp.cost) : tokens ? `${k(tokens)} tok` : "0 $",
+      level: pct != null && pct < 0.1 ? "full" : pct != null && pct < 0.3 ? "high" : "ok",
+      title: sp.remaining != null ? `Te quedan ${money(sp.remaining)} de tu límite de ${money(sp.budget)} este mes (gasto estimado por G3)`
+        : `Gastado este mes desde G3: ${gastado}. Este proveedor no informa de su saldo: pon un límite en el panel para ver cuánto te queda.`,
+      line: sp.remaining != null ? `Te quedan ${money(sp.remaining)} de ${money(sp.budget)} · gastado ${gastado}` : `Gastado este mes: ${gastado} (sin límite puesto)` };
+  }
+  return null;
+}
 async function refreshUsage(fresh = false) {
   const chip = $("#usage-chip"); if (!chip) return;
   const { provider } = currentModel();
@@ -688,19 +717,10 @@ async function refreshUsage(fresh = false) {
   try { d = await api(`/api/providers/${encodeURIComponent(provider)}/limits` + (fresh ? "?fresh=true" : "")); } catch { d = null; }
   if (t !== USAGE.ticket) return;
   USAGE.pid = provider; USAGE.data = d;
-  if (!d || !d.kind) { chip.classList.add("hidden"); return; }
+  const sm = limitSummary(d);
+  if (!sm) { chip.classList.add("hidden"); return; }
   chip.classList.remove("hidden");
-  if (d.meters?.length) {
-    const top = d.meters.reduce((a, b) => (b.percent > a.percent ? b : a));
-    chip.textContent = `${top.percent} %`;
-    chip.dataset.level = top.status === "rate-limited" || top.percent >= 90 ? "full" : top.percent >= 70 ? "high" : "ok";
-    chip.title = d.meters.map((m) => `${m.name}: ${m.percent} % (se reinicia ${until(m.resets_at)})`).join("\n");
-  } else if (d.credits) {
-    const c = d.credits;
-    chip.textContent = c.remaining != null ? money(c.remaining) : money(c.used);
-    chip.dataset.level = c.remaining != null && c.remaining < 1 ? "high" : "ok";
-    chip.title = c.remaining != null ? `Saldo que queda: ${money(c.remaining)}` : `Gastado: ${money(c.used)}`;
-  }
+  chip.textContent = sm.short; chip.dataset.level = sm.level; chip.title = sm.title;
 }
 function closeUsagePanel() { const p = document.querySelector(".usage-pop"); if (p) p.remove(); }
 async function openUsagePanel() {
@@ -718,6 +738,21 @@ async function openUsagePanel() {
   pop.append(h("div", { class: "dialog-head" }, h("b", {}, `Uso · ${pname}`),
     h("button", { class: "icon-btn", "aria-label": "Cerrar", onclick: closeUsagePanel }, ico("x"))));
   if (err) pop.append(h("p", { class: "warn-text" }, err));
+  if (lim?.error) pop.append(h("p", { class: "warn-text" }, lim.error));
+  if (lim?.kind === "spend" && lim.spend) {
+    const sp = lim.spend, sm = limitSummary(lim);
+    pop.append(h("div", { class: "meter" },
+      h("div", { class: "meter-head" }, h("span", {}, "Gastado este mes (estimado por G3)"), h("b", {}, money(sp.cost))),
+      sp.remaining != null ? h("div", { class: "meter-head" }, h("span", {}, "Te queda de tu límite"), h("b", {}, money(sp.remaining))) : null,
+      h("div", { class: "meter-head" }, h("span", {}, "Tokens"), h("span", {}, `${sp.input} entrada · ${sp.output} salida`)),
+      h("small", { class: "muted" }, "Este proveedor no informa de su saldo: G3 cuenta lo que gasta desde aquí. Pon un límite mensual para ver cuánto te queda.")));
+    const inp = h("input", { type: "number", min: "0", step: "1", placeholder: "USD al mes", value: sp.budget || "", "aria-label": "Límite mensual en dólares" });
+    pop.append(h("div", { class: "meter-head" }, h("span", {}, "Mi límite mensual"), inp,
+      h("button", { class: "ghost small", onclick: async () => {
+        try { await api(`/api/providers/${encodeURIComponent(provider)}/budget`, { method: "PUT", body: { usd: Number(inp.value) || 0 } }); toast("Límite guardado"); openUsagePanel(); }
+        catch (e) { toast(e.message, 5000); } } }, "Guardar")));
+    void sm;
+  }
   for (const m of lim?.meters || []) {
     const lvl = m.status === "rate-limited" || m.percent >= 90 ? "full" : m.percent >= 70 ? "high" : "ok";
     pop.append(h("div", { class: "meter" },
@@ -744,6 +779,20 @@ async function openUsagePanel() {
       ...rows.map(([k, v]) => h("div", { class: "meter-head" }, h("span", {}, k), h("span", {}, v)))));
   }
   if (month?.budget) pop.append(h("p", { class: "muted small" }, `Gasto total del mes: ${money(month.total.cost)} de tu límite de ${money(month.budget)}.`));
+  const all = h("div", { class: "usage-month" });
+  const btnAll = h("button", { class: "ghost small", onclick: async () => {
+    btnAll.disabled = true; btnAll.textContent = "Consultando todos…";
+    try {
+      const r = await api("/api/limits/all?fresh=true");
+      all.replaceChildren(h("b", {}, "Todos tus proveedores"), ...(r.providers || []).map((x) => {
+        const sm = limitSummary(x.limits);
+        return h("div", { class: "meter-head" }, h("span", {}, x.name),
+          h("span", { class: sm ? "" : "muted", title: x.limits?.error || "" }, sm ? sm.line : (x.limits?.error || "Sin datos")));
+      }));
+    } catch (e) { all.replaceChildren(h("p", { class: "warn-text" }, e.message)); }
+    btnAll.remove();
+  } }, "Ver todos los proveedores");
+  pop.append(all, btnAll);
   fitPicker(pop);
   refreshUsage();
 }

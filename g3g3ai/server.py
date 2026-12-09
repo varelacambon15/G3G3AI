@@ -2462,20 +2462,89 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     costs.KNOWN_PRICES[(pid, mid)] = (info["in"], info["out"])
         return out
 
+    def _is_local_url(u: str) -> bool:
+        return bool(re.match(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)", str(u or "").lower()))
+
+    async def _spend_limits(pid: str) -> dict:
+        """Proveedores sin consulta de saldo: lo gastado este mes según G3 y, si el usuario se puso un límite, lo que queda."""
+        month = await asyncio.to_thread(costs.summary, db, cfg)
+        pm = (month.get("providers") or {}).get(pid) or {}
+        toks_in = toks_out = 0
+        unpriced = False
+        for m in (month.get("models") or {}).values():
+            if m.get("provider") == pid:
+                toks_in += m.get("input", 0) or 0
+                toks_out += m.get("output", 0) or 0
+                unpriced = unpriced or bool(m.get("unpriced"))
+        try:
+            budget = float((cfg["provider_budgets"] or {}).get(pid) or 0) or None
+        except (TypeError, ValueError):
+            budget = None
+        cost = float(pm.get("cost") or 0)
+        return {"kind": "spend", "spend": {"cost": cost, "calls": pm.get("calls", 0), "input": toks_in, "output": toks_out,
+                                           "unpriced": unpriced, "budget": budget,
+                                           "remaining": (max(0.0, budget - cost) if budget else None), "currency": "USD"}}
+
+    async def _limits_of(pid: str, p: dict, fresh: bool = False) -> dict:
+        """Cuota real del proveedor si la publica; si no (o si falla), el gasto de G3. Nunca lanza."""
+        from .providers import provider_limits
+        err = None
+        try:
+            lim = await provider_limits(p, fresh)
+            if lim.get("kind"):
+                budget = (cfg["provider_budgets"] or {}).get(pid)
+                return {**lim, "budget": budget} if budget else lim
+        except ProviderError as e:
+            err = str(e)
+        except httpx.HTTPStatusError as e:
+            err = f"El proveedor respondió {e.response.status_code} al consultar el uso"
+        except httpx.HTTPError as e:
+            err = f"No se pudo consultar el uso: {e}"
+        out = await _spend_limits(pid)
+        if err:
+            out["error"] = err
+        return out
+
     @app.get("/api/providers/{pid}/limits")
     async def provider_limits_api(pid: str, fresh: bool = False):
-        from .providers import provider_limits
         p = provider_for(pid, allow_cloud=True) if pid != LOCAL_PROVIDER else None
         if not p:
             raise HTTPException(404, "Proveedor no configurado")
+        return await _limits_of(pid, p, fresh)
+
+    @app.get("/api/limits/all")
+    async def limits_all(fresh: bool = False):
+        """Uso y cuota de TODOS los proveedores de la nube conectados (menos el local), a la vez."""
+        provs = [p for p in (cfg["providers"] or []) if p.get("enabled", True) and p.get("id") and p.get("base_url")
+                 and p.get("id") not in (LOCAL_PROVIDER, LOCAL_HELPER, AUTO_PROVIDER) and not _is_local_url(p.get("base_url", ""))]
+
+        async def one(p: dict) -> dict:
+            try:
+                lim = await asyncio.wait_for(_limits_of(p["id"], p, fresh), 14)
+            except Exception as e:  # noqa: BLE001  (un proveedor lento no tumba la lista)
+                lim = {"kind": None, "error": str(e) or "No respondió a tiempo"}
+            return {"id": p["id"], "name": p.get("name") or p["id"], "limits": lim}
+
+        return {"providers": await asyncio.gather(*[one(p) for p in provs])}
+
+    @app.put("/api/providers/{pid}/budget")
+    async def provider_budget(pid: str, body: dict):
+        """Límite mensual propio (USD) para un proveedor sin consulta de saldo; vacío o 0 lo quita."""
+        if not cfg.provider(pid):
+            raise HTTPException(404, "Proveedor no configurado")
         try:
-            return await provider_limits(p, fresh)
-        except ProviderError as e:
-            raise HTTPException(400, str(e)) from e
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(502, f"El proveedor respondió {e.response.status_code} al consultar el uso") from e
-        except httpx.HTTPError as e:
-            raise HTTPException(502, f"No se pudo consultar el uso: {e}") from e
+            usd = float(body.get("usd") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "El límite debe ser un número")
+        if usd < 0 or usd > 1_000_000:
+            raise HTTPException(400, "Límite fuera de rango")
+        budgets = dict(cfg["provider_budgets"] or {})
+        if usd:
+            budgets[pid] = round(usd, 2)
+        else:
+            budgets.pop(pid, None)
+        cfg.set("provider_budgets", budgets)
+        return await _limits_of(pid, cfg.provider(pid), True)
 
     @app.get("/api/usage")
     async def usage(days: int = 0, month: str = ""):

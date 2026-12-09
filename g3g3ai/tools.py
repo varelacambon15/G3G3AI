@@ -114,6 +114,7 @@ PROTECTED_REASON = "toca rutas protegidas"
 # Igual con las acciones sensibles del navegador (enviar, comprar, pagar, borrar, publicar, confirmar…):
 # se pregunta SIEMPRE con aviso fuerte, también con «Control total».
 SENSITIVE_REASON = "acción sensible"
+DESTRUCTIVE_REASON = "borra carpetas de forma recursiva"   # = el aviso de sandbox.WARN; se pregunta SIEMPRE (también con «Control total»)
 # Publicar fuera del ordenador (git push, PR, releases, paquetes): pregunta aunque esté en «Automático» o en
 # «Control total», salvo que el usuario lo desactive en Ajustes («publish_confirm»).
 PUBLISH_REASON = "publica fuera de tu ordenador"
@@ -3639,9 +3640,9 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                     pass
             if must_ask and not strong and name in ctx.session_allow:
                 must_ask = False
-            if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON)) for w in strong):
+            if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON, DESTRUCTIVE_REASON)) for w in strong):
                 must_ask = True  # rutas protegidas o acciones sensibles del navegador: se pregunta SIEMPRE
-                # (anula auto, reglas y «permitir siempre»)
+                # (anula auto, «Control total», reglas y «permitir siempre»; borrar carpetas enteras tampoco se da por bueno)
             pub = publish_reason(name, args) if ctx.cfg["publish_confirm"] else None
             if pub and mode != "off":
                 must_ask = True  # publicar fuera (git push, PR…): pregunta aunque esté en Automático o Control total

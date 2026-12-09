@@ -438,7 +438,7 @@ El usuario quiere **un orquestador barato, sencillo y centralizado** que dirija 
 - **Negarse nunca implica destruir (petición del usuario, 09/12/2026).** Si el director o un miembro no quiere hacer una tarea (por política del modelo o por criterio propio), **lo dice y lo explica, y deja todo el trabajo intacto**. Nunca borra, vacía ni «deshace» un proyecto por su cuenta. Los borrados van siempre a la papelera, nombran lo que se borra y requieren confirmación; los proyectos con git solo se tocan en una rama. El usuario decide, no el modelo, y las modificaciones de juegos para uso propio (sin conexión, un jugador o juegos antiguos) no son motivo para tirar nada.
 
 
-## 37. Borrados siempre con confirmación, también con «Control total» (prioritario, 0.48.6)
+## 37. Borrados siempre con confirmación, también con «Control total» (HECHO en la 0.48.6; falta la papelera opcional)
 
 **Petición del usuario (09/12/2026).** Quiere un director que no tire por tierra un proyecto ni lo borre por una decisión propia (el caso: un modelo creyó que un trabajo vulneraba la protección anti-trampas de un juego de 2013 y borró el proyecto). Ningún modelo puede garantizarlo; lo tiene que garantizar G3.
 

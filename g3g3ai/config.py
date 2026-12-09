@@ -79,6 +79,7 @@ DEFAULTS: dict = {
     "model_prices": [],         # «modelo = entrada, salida» ($ por millón de tokens); sobrescribe los precios orientativos
     "monthly_budget_usd": 0,    # compatible: aviso cuando el gasto estimado del mes se acerca a esta cifra (0 = sin aviso)
     "budget_monthly": 0,        # tope de gasto mensual (misma moneda que los precios); 0 = sin tope
+    "provider_budgets": {},     # {id de proveedor: límite mensual en USD que se pone el usuario}
     "budget_hard_stop": False,  # al superar el tope, parar las peticiones a proveedores de pago
     "budget_notices": {},       # umbrales ya avisados: {"month": "2026-12", "done": [80, 100]}
     "budget_override_month": "",  # mes para el que el usuario decidió «seguir de todos modos»
