@@ -1,0 +1,43 @@
+test_android_direct.py	OK	4 passed in 4.92s	7
+test_app.py	OK	180 passed, 2 skipped, 21 warnings in 154.46s (0:02:34)	158
+test_browser.py	OK	8 passed in 4.77s	7
+test_desktop_extras.py	OK	10 passed in 1.89s	4
+test_desktop_unblock.py	OK	1 passed, 1 skipped in 0.12s	2
+test_export.py	OK	2 passed in 1.36s	4
+test_lote11.py	OK	7 passed in 6.10s	8
+test_lote13.py	OK	11 passed, 2 warnings in 17.25s	20
+test_lote14.py	OK	14 passed in 11.66s	14
+test_lote15.py	OK	25 passed in 11.61s (re-ejecutado tras fix _bump_mtime, commit b80be8f)	29
+test_lote16.py	OK	13 passed in 18.71s	21
+test_lote18.py	OK	7 passed, 2 warnings in 10.82s	13
+test_lote19.py	OK	6 passed in 4.64s	7
+test_lote2.py	OK	4 passed in 5.18s	8
+test_lote20.py	OK	8 passed in 18.65s	21
+test_lote20b.py	OK	14 passed in 6.52s	9
+test_lote20b_tarjetas.py	OK	22 passed, 2 warnings in 11.42s	14
+test_lote20c.py	OK	11 passed in 17.19s	20
+test_lote21.py	OK	13 passed in 9.61s	12
+test_lote21a.py	OK	10 passed in 2.91s	5
+test_lote22_a1_adjuntos.py	OK	11 passed in 13.11s	16
+test_lote22_a1_kv_contexto.py	OK	10 passed in 0.62s	3
+test_lote22_a2_modelos.py	OK	15 passed in 10.69s	13
+test_lote22_a2_selector.py	OK	6 passed, 2 warnings in 14.44s	17
+test_lote22_a3_busqueda.py	OK	18 passed in 4.30s	7
+test_lote22_a3_citas_tiempos.py	OK	9 passed in 3.60s	6
+test_lote22_a4_cache.py	OK	14 passed, 1 xfailed in 17.63s	20
+test_lote22_pensar.py	OK	8 passed in 9.00s	11
+test_lote23.py	OK	7 passed in 5.51s	8
+test_lote24.py	OK	10 passed in 6.54s	9
+test_lote25_mtp.py	OK	10 passed in 18.35s	21
+test_lote28_plantillas.py	OK	8 passed in 4.65s	7
+test_lote29_sync_plantillas.py	OK	6 passed in 0.49s	3
+test_lote30_failover.py	OK	4 passed in 7.19s	10
+test_lote31_multichat.py	OK	3 passed in 1.20s	4
+test_lote6.py	OK	4 passed in 0.16s	2
+test_lote9.py	OK	4 passed in 6.70s	9
+test_prerelease_fixes.py	OK	7 passed in 0.74s	3
+test_publish.py	OK	1 passed in 3.08s	6
+test_sync_settings.py	OK	9 passed in 3.90s	6
+test_tasks_reliability.py	OK	34 passed in 28.31s	31
+test_team.py	OK	11 passed in 13.44s	16
+test_web_auto.py	OK	25 passed in 3.26s	6

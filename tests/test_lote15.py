@@ -26,7 +26,7 @@ def _bump_mtime(folder: Path) -> None:
     llamada deja un mtime mayor que todas las anteriores, venga el reloj de donde venga."""
     global _ultimo_mtime
     st = folder.stat()
-    nuevo = max(st.st_mtime_ns, _ultimo_mtime + 1_000_000)
+    nuevo = max(st.st_mtime_ns, _ultimo_mtime) + 1_000_000
     os.utime(folder, ns=(st.st_atime_ns, nuevo))
     _ultimo_mtime = nuevo
 

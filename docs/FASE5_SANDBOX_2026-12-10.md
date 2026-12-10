@@ -31,3 +31,17 @@ Motivo: Sophos es política corporativa en el equipo Windows del usuario (no se 
 2. Decidir el hallazgo de a4 (herramientas estables por conversación o no).
 3. Opcional: variante con servidor real para el test del stop.
 4. Fase 6 (tag `v0.49.0-pre`, Actions, updater) y Fase 7 (`HANDOFF.md`, memoria, mini-plan), según el plan del relevo.
+
+## Actualización del RC (misma sesión, antes del tag)
+
+- El usuario decidió empujar y pasar a la Fase 6 (pendiente 1) y se hizo la variante con servidor real (pendiente 3).
+- `test_ui.py` (el runner excluía, pero CI sí corre): **12 passed** con Playwright + chromium real en el sandbox.
+- Re-ejecución de los 43 para el RC: 42 OK · 1 FALLO nuevo e intermitente (lote15, abajo) · 0 muertes.
+- **Ejecución estilo CI** (un solo proceso, `pytest tests`, como el job de Actions): aparecieron 3 fallos que por archivo no salían. Tres ajustes más (commits `2acdd0e`, `b80be8f` y `9161404`):
+  - **lote13**: el test del stop contra servidor uvicorn real (el TestClient entregaba el cuerpo de golpe y el stop llegaba siempre tarde; el producto cancela bien, verificado).
+  - **lote15**: `test_local_models_cache_and_partials` era intermitente por el reloj: la firma de la caché es el `mtime` del directorio y dos escrituras seguidas caen en el mismo tick (además la segunda escritura «resetea» el mtime). El helper `_bump_mtime` fuerza un mtime estrictamente creciente.
+  - **P12 (producto)**: el enlace profundo `#c=id` **no funcionaba con la app ya abierta** — la navegación por hash es de mismo documento, no recarga, `init()` no vuelve a correr y nadie leía el hash. Reproducido con un goto tras `replaceState`: 0 mensajes. Ahora `main.js` escucha `hashchange`, abre la conversación y consume el enlace. Era la causa real del fallo intermitente del test de los 600 mensajes (su segundo `goto` siempre es de mismo documento y dependía de ganarle la carrera al `replaceState` del arranque).
+  - El test de la tarjeta esperaba `#input` (HTML estático, antes de que `init()` acabe): el `newChat()` final del arranque borraba el render. Ahora espera `body:not(.booting)`.
+- `test_app::test_hub_search_enriched` se salta con menos de 5 GB de RAM (la reserva fija de 4 GB deja `budget 0`; los runner de CI tienen 16 GB). `test_lote22_a4_cache::test_pasos_de_herramientas_son_append_only` queda como xfail no estricto documentando el hallazgo de pc_apps.
+- La validación final estilo CI está en el HANDOFF de esta sesión.
+
