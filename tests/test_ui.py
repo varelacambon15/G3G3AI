@@ -541,6 +541,7 @@ def test_streaming_pins_favorites_and_project_teams(live):
         assert page.evaluate("window.__first && window.__first.isConnected"), "el primer párrafo se volvió a crear"
         page.wait_for_function("document.querySelector('#send-btn').dataset.state === 'idle'", timeout=15000)
         page.wait_for_selector(".msg.assistant .bubble >> text=del texto.")
+        page.wait_for_function("document.querySelectorAll('.msg.assistant .bubble.cursor').length === 0", timeout=10000)   # el cursor se retira al pintar el cierre: no asertar en carrera
         assert page.locator(".msg.assistant .bubble.cursor").count() == 0
         assert page.locator('.msg.assistant ol[start="3"]').count() == 1      # «3.» tras un hueco sigue siendo el 3
         assert page.locator(".msg.user").count() == 1 and page.locator('.msg[data-id="0"]').count() == 0

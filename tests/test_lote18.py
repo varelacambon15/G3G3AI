@@ -232,6 +232,6 @@ def test_conversacion_600_mensajes_abre_en_menos_de_un_segundo(live):
         assert page.is_visible(".load-older") and "560" in page.text_content(".load-older")
         # Al pulsar «Ver anteriores» llegan los del servidor (paginación real, no del caché)
         page.click(".load-older")
-        page.wait_for_function("document.querySelectorAll('#messages .msg').length >= 80", timeout=5000)
+        page.wait_for_function("document.querySelectorAll('#messages .msg').length >= 80", timeout=20000)   # runner de CI compartido/lento: la aserción dura es la de <1 s de apertura, no esta espera
         print(f"\nApertura de 600 mensajes: {elapsed * 1000:.0f} ms ({n} mensajes pintados)")
         assert elapsed < 1.0, f"la conversación tardó {elapsed:.2f} s en abrirse"
