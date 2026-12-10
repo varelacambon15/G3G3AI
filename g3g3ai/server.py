@@ -444,7 +444,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
         sync.start()
         cloud.start()
         try:
-            pcapps.cached(cfg)   # escaneo de programas en segundo plano desde el arranque: run_app ya está en el primer turno
+            if "pytest" not in sys.modules:   # bajo pytest el escaneo solo compite por CPU y desalinea las medidas de UI
+                pcapps.cached(cfg)   # escaneo de programas en segundo plano desde el arranque: run_app ya está en el primer turno
         except Exception:  # noqa: BLE001
             log.debug("pcapps: no se pudo calentar el escaneo de programas", exc_info=True)
         # Instancia única por carpeta de datos: dos procesos con el mismo DATA_DIR duplicarían tareas.

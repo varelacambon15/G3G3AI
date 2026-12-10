@@ -445,6 +445,10 @@ def test_settings_save_without_desktop_fields(live):
             page.dispatch_event("#settings-form [name=archive_after_days]", "change")
         assert resp.value.status == 200
         page.wait_for_selector("#save-state[data-state=saved]", timeout=5000)
+        for _ in range(50):   # el PUT ya respondió; dar un margen a que el cfg del fixture refleje el valor
+            if cfg["archive_after_days"] == 5:
+                break
+            time.sleep(0.1)
         assert cfg["archive_after_days"] == 5
         browser.close()
     assert errors == [], errors
