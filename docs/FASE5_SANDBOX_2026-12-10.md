@@ -27,10 +27,12 @@ Motivo: Sophos es política corporativa en el equipo Windows del usuario (no se 
 
 ## Pendiente
 
-1. Decidir si se empuja `g3/fase5-sandbox` (P6+P8+P9+P10+P11) a origin — validados por esta suite.
+1. ~~Decidir si se empuja `g3/fase5-sandbox`~~ — **hecho el 10-12**: empujada a `origin/g3/plantillas-a` (`abf7c0c`, 10 commits); el job `tests` del CI pasó en verde.
 2. Decidir el hallazgo de a4 (herramientas estables por conversación o no).
-3. Opcional: variante con servidor real para el test del stop.
-4. Fase 6 (tag `v0.49.0-pre`, Actions, updater) y Fase 7 (`HANDOFF.md`, memoria, mini-plan), según el plan del relevo.
+3. ~~Variante con servidor real para el test del stop~~ — **hecha** (commit `2acdd0e`).
+4. Fase 6 (tag `v0.49.0-pre`, Actions, updater) y Fase 7 (`HANDOFF.md`, memoria, mini-plan) — **en curso** el 10-12 (run 48496775146).
+5. **Selector de razonamiento en el chat** (petición del usuario, 10-12, aplazada a después de la 0.49.0-pre): en el menú «+» del compositor, junto a «Modo» (`index.html`, sección «Cómo trabaja»), un desplegable `Según Ajustes / Bajo / Medio / Alto / Sin freno`, enviado como `reasoning_effort` en el cuerpo de `/api/chat` y ganando al ajuste global. Hoy los 3 endpoints (`server.py:3069/3916/3991`) leen solo `cfg`. Patrones a clonar: `thinkBody()` en `chat.js` (el «Pensar» local) y su test `tests/test_lote22_pensar.py`; el proveedor ya respeta `opts["reasoning_effort"]` (`providers.py`, P6).
+6. Corregir `docs/HANDOFF.md`: afirma que `v0.49.0-pre` ya existe y que la suite está «en verde» (líneas 20, 51-52) — era falso; se corrige en el handoff de la Fase 7.
 
 ## Actualización del RC (misma sesión, antes del tag)
 
