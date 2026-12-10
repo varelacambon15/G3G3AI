@@ -14,6 +14,20 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-10 — Pulido Code: «permitir siempre» con aviso fuerte, selector de razonamiento, AGENTS automático y git de lectura
+
+Quién: Muse Ember 1.1 (director, OpenCode) por encargo del usuario («mayor autonomía, menor coste», revisión de bugs antes de publicar). Rama `g3/fusion-0491`, **sin publicar** y sin gastar cuota de ningún proveedor (solo análisis estático, tests con servidor falso y lecturas gratuitas de cuotas/modelos de la instancia instalada).
+
+- **Permisos**: «Permitir siempre aquí» ahora también cubre los avisos fuertes normales (`sudo`, abrir programas, editar fuera de las carpetas…): antes cualquier aviso fuerte lo bloqueaba y el usuario tenía que permitir constantemente. Siguen preguntando siempre: rutas protegidas, acciones sensibles, borrado recursivo y avisos de coste; y publicar fuera (`git push`, PRs…) pregunta aparte. Test actualizado (`test_blocked_command_never_runs_and_always_allow`).
+- **Razonamiento por mensaje**: selector en el menú «+» (Bajo/Medio/Alto/Sin freno/Según ajustes) como el botón «Pensar»: vale solo para el próximo envío, gana al ajuste global validado en servidor (`low|medium|high|auto`), y se restaura si el envío falla antes de salir.
+- **AGENTS.md/HANDOFF.md automáticos**: con carpeta de trabajo, `projects.notes_text` inyecta `AGENTS.md` (≤6000) y el principio de `HANDOFF.md` (≤3000) en el prompt del sistema, respetando carpetas permitidas y presupuesto. Antes había que adjuntarlos a mano.
+- **Git de solo lectura**: herramientas `git_status`, `git_diff`, `git_log`, `git_branch` con argv fijo (sin shell), salida acotada, solo con carpeta de trabajo; escribir en git sigue por `run_command` con sus permisos (primer paso seguro del Encargo 31). Cazado con test: con «path» de archivo el `-C` apuntaba al archivo; ahora a su carpeta.
+- **Tests** (`tests/test_team_delegation.py`, 5): `clean()` filtra auto-delegación/fantasmas/duplicados; `names()` solo ofrece `team_delegate` con runner; delegación anidada real Director→Subdirector→Obrero con fakes (el obrero, nivel 2, nace sin runner); notas acotadas; git en repo real.
+- **Pendiente**: suite completa (lanzada tras los commits), smoke local con Qwen (sin nube; Qwen4 35B A3B es el local potente/rápido a usar bajo demanda), tarjeta «Desarrollo G3 v2», y decisión de publicación 0.49.1.
+- **Cuotas medidas en la instancia instalada** (solo lectura, 10/12): Go mensual 100 % hasta el 21/12; Z.ai un medidor al 100 % hasta el 13/12; Command Code sano (1/26/13 %); OpenRouter con clave pero desactivado en G3. Director de trabajo: Muse Ember free (OpenCode Go) + obreros Command Code/locales.
+
+---
+
 ## 2026-12-10 — Fusión 0.49.1: la línea 0.48.4–0.48.6 entra en la 0.49.0 (encargos 32-37 recuperados)
 
 Quién: Muse Ember 1.1 (director), a petición del usuario tras el cierre de GLM («Fusionalos» quedó sin ejecutar por agotar la cuota). Rama de trabajo `g3/fusion-0491` (worktree `C:\Github\G3G3AI-fusion`), **sin publicar**: falta decisión del usuario para push/tag `v0.49.1-pre`.
