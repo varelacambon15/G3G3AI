@@ -73,6 +73,7 @@
     <header class="topbar">
       <button id="menu-btn" class="icon-btn" title="Mostrar barra lateral" aria-label="Mostrar barra lateral" data-icon="menu"></button>
       <span id="top-title" class="top-title"></span>
+      <button id="code-panel-btn" class="icon-btn hidden" title="Mostrar u ocultar el panel de Code (Ctrl+J)" aria-label="Mostrar u ocultar el panel de Code" aria-pressed="true" data-icon="panelRight"></button>
       <div class="menu-anchor">
         <button id="top-menu-btn" class="icon-btn" title="Más opciones de la conversación" aria-label="Más opciones" aria-haspopup="menu">⋯</button>
         <div id="top-menu" class="popover top-menu hidden" role="menu">
@@ -185,6 +186,7 @@
         </div>
         <!-- Panel de Code: proyecto, cambios, terminal y plan -->
         <aside id="code-panel" class="code-panel">
+          <div id="code-resizer" class="code-resizer" role="separator" aria-orientation="vertical" aria-label="Cambiar el ancho del panel (doble clic para restablecer)" tabindex="0"></div>
           <div class="code-proj">
             <label><span class="ico" data-icon="folder"></span> Proyecto <input id="code-dir" type="text" placeholder="Carpeta del proyecto (p. ej. C:\\Proyectos\\app)"></label>
             <button id="code-dir-pick" class="ghost small" title="Elegir la carpeta en el explorador">Elegir…</button>

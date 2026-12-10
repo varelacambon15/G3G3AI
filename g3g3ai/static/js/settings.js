@@ -303,19 +303,41 @@ async function renderLock() {
 }
 // Preajuste «Libertad amplia» (Permisos): valores normales y editables, no un modo aparte. Convive con el
 // checkbox «Control total», que sigue funcionando igual. «Volver a lo seguro» restaura los valores por defecto.
+function scrollableParent(el) {
+  for (let n = el?.parentElement; n; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if ((oy === "auto" || oy === "scroll") && n.scrollHeight > n.clientHeight) return n;
+  }
+  return document.scrollingElement;
+}
 async function aplicarPreset(nombre) {
+  const sc = scrollableParent($(".perms-presets")), y = sc ? sc.scrollTop : 0;   // al repintar no se vuelve arriba
+  clearTimeout(autosaveTimer);   // un guardado automático pendiente no debe pisar el preajuste con valores viejos
   try {
     S.settings = await api("/api/settings/preset", { method: "POST", body: { name: nombre } });
     toast(nombre === "seguro" ? "Valores de Permisos restaurados a los de siempre." :
       "Libertad amplia activada: la IA ve y edita toda tu carpeta de usuario, pidiendo confirmación en cada cambio.", 6000);
     await loadSettings();   // repinta los campos con los valores nuevos (se pueden ajustar a mano)
+    if (sc) sc.scrollTop = y;
+    document.querySelector(".perms-presets .preset-state")?.scrollIntoView({ block: "nearest" });
   } catch (e) { toast(e.message, 6000); }
+}
+// Estado a la vista junto a los botones: así se ve si el preajuste está aplicado sin buscar los campos.
+function presetStatus() {
+  const s = S.settings || {}, etq = { off: "desactivado", ask: "preguntar cada vez", auto: "automático" };
+  if (s.full_control) return { cls: "warn", text: "Ahora mismo: Control total activo. Mientras esté marcado, este preajuste no cambia nada." };
+  const fr = s.file_roots || [], wr = s.write_roots || [];
+  const ancha = fr.length === 1 && wr.length === 1 && fr[0] === wr[0] && s.ai_write === "ask" && s.ai_commands === "ask";
+  if (ancha) return { cls: "ok", text: `Ahora mismo: Libertad amplia ACTIVA ✓ — ver y editar ${fr[0]}, preguntando cada vez.` };
+  return { cls: "", text: `Ahora mismo: permisos a medida (escribir archivos: ${etq[s.ai_write] || s.ai_write}; comandos: ${etq[s.ai_commands] || s.ai_commands}). `
+    + "Pulsa «Activar libertad amplia» para aplicarla." };
 }
 function permsPreset() {
   return h("div", { class: "preset-card perms-presets", "data-stab": "perms" },
     h("b", {}, "Libertad amplia"),
     h("div", { class: "hint" }, "La IA puede ver y editar toda tu carpeta de usuario. Cada escritura y cada comando te piden confirmación, con «permitir en esta conversación» para no repetir el aviso. Siguen protegidos tus secretos: se añade a las rutas protegidas AppData, .ssh, los .env y la carpeta de datos de G3, y cada archivo editado se copia antes, para que puedas deshacer."),
     h("div", { class: "hint" }, "Qué cambia: «Carpetas visibles» y «Carpetas que la IA puede modificar» pasan a tu carpeta de usuario; «escribir/editar archivos» y «ejecutar comandos» pasan a «Preguntar cada vez». Para volver atrás usa «Volver a lo seguro» o edita los campos de esta pestaña."),
+    (() => { const st = presetStatus(); return h("div", { class: "hint preset-state " + st.cls, role: "status" }, h("b", {}, st.text)); })(),
     h("div", { class: "row" },
       h("button", { class: "primary small", onclick: () => aplicarPreset("libertad_amplia") }, "Activar libertad amplia"),
       h("button", { class: "ghost small", title: "Restaura los valores por defecto de Permisos", onclick: () => aplicarPreset("seguro") }, "Volver a lo seguro")));

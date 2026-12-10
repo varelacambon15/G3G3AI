@@ -202,7 +202,7 @@ main { flex: 1; min-height: 0; position: relative; display: flex; flex-direction
 .round-btn:hover, .round-btn.open { background: var(--hover); color: var(--text); }
 .round-btn.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .active-tools { display: flex; gap: 4px; flex-wrap: wrap; }
-.active-tools span { font-size: 12.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); border-radius: 99px; padding: 2px 9px; cursor: pointer; white-space: nowrap; }
+.active-tools > span { font-size: 12.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); border-radius: 99px; padding: 2px 9px; cursor: pointer; white-space: nowrap; }
 #model-select { border: 0; background: transparent; font-size: 13.5px; color: var(--muted); max-width: 230px; padding: 6px 4px; text-overflow: ellipsis; cursor: pointer; }
 #model-select:hover { color: var(--text); }
 #model-select:disabled { opacity: .45; cursor: default; }
@@ -465,8 +465,13 @@ pre.diff .dl.hunk { color: var(--accent); } pre.diff .dl.meta { color: var(--mut
 .msg details.tool.failed .tool-state { color: var(--danger); }
 
 /* --- Code ---------------------------------------------------------------- */
-.code-panel { display: none; width: 360px; flex-shrink: 0; border-left: 1px solid var(--border); background: var(--panel); flex-direction: column; min-height: 0; }
+.code-panel { display: none; position: relative; width: var(--code-w, 360px); flex-shrink: 0; border-left: 1px solid var(--border); background: var(--panel); flex-direction: column; min-height: 0; }
 body.code-mode .code-panel { display: flex; }
+body.code-mode.code-panel-hidden .code-panel { display: none; }
+/* Asa para cambiar el ancho: franja fina en el borde izquierdo */
+.code-resizer { position: absolute; left: -3px; top: 0; bottom: 0; width: 7px; cursor: col-resize; z-index: 5; }
+.code-resizer:hover, .code-resizer.drag, .code-resizer:focus-visible { background: color-mix(in srgb, var(--accent) 35%, transparent); outline: none; }
+body.code-resizing { user-select: none; cursor: col-resize; }
 .code-proj { display: flex; gap: 6px; align-items: end; padding: 10px; border-bottom: 1px solid var(--border); }
 .code-proj label { flex: 1; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
 .code-proj input { width: 100%; }
@@ -582,7 +587,7 @@ details.thinking > summary .ico { width: 15px; height: 15px; }
 
 .form-grid input[type=checkbox] { justify-self: start; width: 18px; height: 18px; accent-color: var(--accent); }
 #adv-toggle { margin-top: 14px; }
-.active-tools .chip, .active-tools span { font-size: 12.5px; }
+.active-tools .chip, .active-tools > span { font-size: 12.5px; }
 
 /* Catálogo de proveedores */
 #provider-dialog { width: min(820px, 96vw); }
@@ -786,9 +791,13 @@ mark { background: color-mix(in srgb, var(--accent) 22%, transparent); color: in
 
 /* Esperando la respuesta y errores que no desaparecen */
 .waiting { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13.5px; padding: 4px 0; font-variant-numeric: tabular-nums; }
-.dots { display: inline-flex; gap: 4px; }
-.dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); opacity: .3; animation: dot 1.2s infinite ease-in-out; }
-.dots i:nth-child(2) { animation-delay: .15s; } .dots i:nth-child(3) { animation-delay: .3s; }
+/* Un solo indicador de carga: el anillo (los tres puntos de «esperando» ahora también son el anillo) */
+.dots { display: inline-block; flex: none; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); border-right-color: var(--accent);
+  animation: g3-spin .8s linear infinite; }
+.dots i { display: none; }
+/* Si ya hay una fila de espera o la barra de lectura a la vista, el anillo del final de la burbuja sobra (se veían dos) */
+.msg:has(.waiting:not([style*="display:none"]), .read-progress) .bubble.cursor:empty::after { display: none; }
 @keyframes dot { 0%, 80%, 100% { opacity: .25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
 .chat-error { margin: 8px 0 16px; padding: 12px 14px; border: 1px solid color-mix(in srgb, #c0392b 45%, var(--border)); background: color-mix(in srgb, #c0392b 6%, var(--panel)); border-radius: 12px; display: flex; flex-direction: column; gap: 8px; }
 .ce-text { display: flex; flex-direction: column; gap: 2px; font-size: 14px; } .ce-text span { color: var(--muted); white-space: pre-wrap; }
@@ -1278,3 +1287,12 @@ body.dropping::after {
 /* Aviso de poca memoria con un modelo cargado (Configuración → Modelos) */
 .notice.warn { margin: 8px 0; padding: 8px 12px; border-radius: 8px; color: var(--warn); background: var(--warn-bg); font-size: 13px; }
 .notice.warn ul { margin: 6px 0 0 18px; padding: 0; } .notice.warn li { margin: 2px 0; }
+
+/* Estado del preajuste «Libertad amplia» (Permisos) */
+.preset-state { margin: 6px 0 8px; padding: 6px 10px; border-radius: 8px; background: var(--panel-2); }
+.preset-state.ok { background: color-mix(in srgb, #2e9e5b 14%, transparent); }
+.preset-state.ok b { color: #1f7a45; }
+.preset-state.warn { background: color-mix(in srgb, #d9822b 16%, transparent); }
+
+/* El porcentaje de uso del plan («43 %») no se parte en dos líneas cuando el cuadro de mensaje es estrecho */
+.usage-chip { white-space: nowrap; flex: none; }

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import logging
 import os
 import re
 import shlex
@@ -18,6 +19,8 @@ from pathlib import Path
 import httpx
 
 from .config import DATA_DIR
+
+log = logging.getLogger("g3g3ai.llama")
 
 EXE = "llama-server.exe" if sys.platform == "win32" else "llama-server"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -125,6 +128,45 @@ def find_llama_server(configured: str = "", prefer_gpu: bool = False) -> str | N
             break
     _binary_cache[key] = found
     return found
+
+
+def _parse_netstat_owner(text: str, port: int) -> int:
+    """PID que escucha en `port` según la salida de `netstat -ano` (válida en cualquier idioma de Windows: no usa el
+    texto del estado, que sale traducido; un socket que escucha tiene como dirección remota «…:0»)."""
+    for ln in text.splitlines():
+        parts = ln.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[1].rsplit(":", 1)[-1] == str(port)                 and parts[2].rsplit(":", 1)[-1] == "0":
+            try:
+                return int(parts[-1])
+            except ValueError:
+                continue
+    return 0
+
+
+def port_owner(port: int) -> tuple[int, str]:
+    """(PID, nombre del programa) que ocupa el puerto; (0, "") si no se sabe. Solo Windows."""
+    if sys.platform != "win32":
+        return 0, ""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10,
+                             creationflags=flags).stdout
+        pid = _parse_netstat_owner(out, port)
+        if not pid:
+            return 0, ""
+        t = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                           timeout=10, creationflags=flags).stdout
+        return pid, t.strip().split(",")[0].strip('"')
+    except (OSError, subprocess.SubprocessError):
+        return 0, ""
+
+
+def kill_pid(pid: int) -> None:
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))], capture_output=True, timeout=10,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
 
 
 def port_is_free(port: int, host: str = "127.0.0.1") -> bool:
@@ -589,14 +631,29 @@ class LlamaManager:
                     mtp_opts = None   # motor sin draft-mtp o GGUF sin capa nextn: se carga normal
             port = self.port
             free = False
-            for _ in range(5):  # el puerto tarda un instante en liberarse tras cerrar el motor anterior
+            for _ in range(60):  # hasta ~18 s: un motor grande tarda en soltar el puerto tras cerrarlo (sobre todo en Windows)
                 free = await asyncio.to_thread(port_is_free, port)
                 if free:
                     break
                 await asyncio.sleep(0.3)
+            who = ""
+            if not free:
+                pid, name = await asyncio.to_thread(port_owner, port)
+                if pid and name.lower().startswith("llama-server"):
+                    # Un llama-server que nadie controla (de un cierre anterior de G3): ocupa el puerto de este
+                    # motor, así que se cierra y se sigue.
+                    log.warning("El puerto %s lo ocupaba un llama-server huérfano (PID %s): se cierra", port, pid)
+                    await asyncio.to_thread(kill_pid, pid)
+                    for _ in range(20):
+                        free = await asyncio.to_thread(port_is_free, port)
+                        if free:
+                            break
+                        await asyncio.sleep(0.3)
+                elif pid:
+                    who = f" ({name or 'programa desconocido'}, PID {pid})"
             if not free:
                 self.state, self.error = "error", (
-                    f"El puerto {port} ya está ocupado por otro programa. Ciérralo o cambia el puerto "
+                    f"El puerto {port} ya está ocupado por otro programa{who}. Ciérralo o cambia el puerto "
                     "en Ajustes → llama.cpp.")
                 return self.status()
 

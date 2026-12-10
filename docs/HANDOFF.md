@@ -14,6 +14,19 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-10 — Fusión 0.49.1: la línea 0.48.4–0.48.6 entra en la 0.49.0 (encargos 32-37 recuperados)
+
+Quién: Muse Ember 1.1 (director), a petición del usuario tras el cierre de GLM («Fusionalos» quedó sin ejecutar por agotar la cuota). Rama de trabajo `g3/fusion-0491` (worktree `C:\Github\G3G3AI-fusion`), **sin publicar**: falta decisión del usuario para push/tag `v0.49.1-pre`.
+
+- **Diagnóstico confirmado**: la 0.49.0-pre salió de `g3/plantillas-a`, rama hermana de `feat/opencode-integration` (0.48.4→0.48.6, encargos 32-37 de Claude). Nada se perdió en git; faltaba fusionar.
+- **Merge** `origin/feat/opencode-integration` (22 commits) sobre `6ceabaa`: solo 2 conflictos reales — `g3g3ai/__init__.py` (versión → **0.49.1**) y `chat.js` (`stopActive`).
+- **Resolución de `stopActive`**: se conserva la arquitectura multichat de la 0.49 (`stopStream`) con la semántica de la 0.48.5 «Parar sin perder lo escrito» (no cortar hasta que el servidor guarda la respuesta parcial y cierra; 8 s de margen; segunda pulsación corta ya). `stoppedByUser` se mantiene.
+- **Verificado**: `py_compile` y `node --check` en todo; tests nuevos de la línea 0.48.x (lotes 26, 27, 28, 28b, 29-borrados, 29-uso) **18 passed, 1 skipped**; tests de la línea G3 sobre lo fusionado (29-sync-plantillas, 30-failover, 31-multichat, team, 15, 22-a4) **63 passed, 1 xpassed**. **Pendiente antes de publicar: suite completa** (~1 h; las dos tandas dirigidas no la sustituyen) y revisión visual del chip de nivel de acceso.
+- **Feature local aparcada**: los cambios sin commitear de la copia principal (equipo por conversación `team_id` + subdirectores) no entraron en la fusión; siguen en `C:\Github\G3G3AI` para rescatarlos después.
+- **Proveedores (revisión 10/12)**: catálogo de 22 en `g3g3ai/catalog.py`; endpoints vivos comprobados (Go/Zen/OpenRouter/HF/NVIDIA listan modelos en público; el resto 401 sin clave = correcto). En **esta** máquina la config de AppData no tiene ninguna clave (7 de fábrica desactivadas): cuotas/medidores solo consultables cuando exista clave en la config. Gemini devolvió 404 sin clave (a confirmar con clave).
+
+---
+
 ## 2026-12-10 — Cierre 0.49.0-pre: CI verde, tag y release publicadas (Fases 6-7)
 
 Quién: Z (agente del sandbox Linux, con autorización del usuario). Rama `g3/plantillas-a`,
@@ -1287,3 +1300,19 @@ Encargos de `docs/ENCARGOS_G3.md` (1-12) y `.delegaciones/encargo_0482_c.md` (13
 
 ## 2026-12-08 · Relevo del director
 La cuenta de Claude que dirigía el proyecto se quedó sin cuota. Todo lo pendiente y cómo seguir está en `docs/RELEVO_OPUS.md`. Publicadas 0.48.1, 0.48.2 y 0.48.3; encargos 22 a 32 en `docs/ENCARGOS_G3.md`.
+
+## 2026-12-08 · 0.48.4 (puerto del motor ocupado al recargar)
+- **Síntoma:** medir con borrador (que recarga el motor varias veces seguidas) daba «El puerto 8801 ya está ocupado por otro programa».
+- **Causa:** `LlamaManager.load` esperaba 1,5 s a que se liberase el puerto; un modelo grande en Windows tarda más en soltarlo.
+- **Arreglo:** espera hasta ~18 s; si sigue ocupado por un `llama-server` huérfano, lo cierra (`port_owner`, `kill_pid`); si lo ocupa otro programa, el aviso dice cuál (nombre y PID). `netstat` se interpreta sin depender del idioma de Windows. Prueba: `tests/test_lote26_puerto.py`.
+
+## 2026-12-08 · 0.48.5 (lo visto usando Code y el chat)
+- **Chat:** galería de fotos de `show_images` justo bajo su fila (antes al final del mensaje), con búsqueda de Wikipedia que desambigua («Eze, Costa Azul») y sin PDFs; «Parar» espera a que el servidor guarde la respuesta parcial (8 s como máximo) y no la hace desaparecer; un solo indicador de carga (anillo); etiquetas «Control total» y «Aceptar ediciones» sin píldoras anidadas; el porcentaje de uso del plan no se parte en dos líneas.
+- **Code:** el panel derecho se oculta (botón o Ctrl+J) y se redimensiona arrastrando su borde (se recuerda).
+- **Permisos:** «Libertad amplia» muestra su estado («ACTIVA ✓») y no vuelve arriba al aplicarse; lanzar un programa instalado en `AppData/Local/Programs` ya no cuenta como «toca rutas protegidas» (vuelve «Permitir siempre aquí» con Python).
+- **Plantillas de tareas (paso A, servidor):** `g3g3ai/task_templates.py`, `g3g3ai/automation_templates/` y rutas `/api/task-templates`. Lo hizo Qwen4 desde G3 (rama `g3/plantillas-a`) y el director lo revisó y corrigió (editar, valores por defecto, listas, el 0, id seguro, `archivar_correo` con las herramientas reales). **Falta la interfaz:** pasos B y C del encargo 33.
+- **Pendiente:** encargos 22 a 36 de `docs/ENCARGOS_G3.md`; ver `docs/RELEVO_OPUS.md`.
+
+## 2026-12-09 · 0.48.6 (indicador de uso para todos los proveedores y borrados con confirmación)
+- **Indicador de uso y cuota** (`models-ui.js`: `limitSummary`, `refreshUsage`, panel de uso; `server.py`: `_limits_of`, `_spend_limits`, `/api/limits/all`, `PUT /api/providers/{id}/budget`): sale con **todos** los proveedores de la nube, no solo los que publican su saldo. Si el proveedor no informa (Anthropic, OpenAI, Gemini, Groq…) o falla la consulta, muestra el gasto del mes calculado por G3 y, si el usuario se pone un límite mensual propio (`provider_budgets`), lo que queda. Moonshot (Kimi) consulta su saldo real. Los medidores genéricos de Z.ai («credit_limit») se nombran «5 horas», «Semana» o «Mes» por su reinicio. Botón «Ver todos los proveedores». Pruebas: `tests/test_lote29_uso.py`.
+- **Borrados** (encargo 37; `tools.py`: `DESTRUCTIVE_REASON`): `rm -r`, `Remove-Item -Recurse`, `rd /s`… preguntan **siempre**, también con «Control total» o en modo automático, y no ofrecen «Permitir siempre». Pruebas: `tests/test_lote29_borrados.py`. Falta lo opcional del encargo (papelera para la IA).

@@ -114,6 +114,7 @@ PROTECTED_REASON = "toca rutas protegidas"
 # Igual con las acciones sensibles del navegador (enviar, comprar, pagar, borrar, publicar, confirmar…):
 # se pregunta SIEMPRE con aviso fuerte, también con «Control total».
 SENSITIVE_REASON = "acción sensible"
+DESTRUCTIVE_REASON = "borra carpetas de forma recursiva"   # = el aviso de sandbox.WARN; se pregunta SIEMPRE (también con «Control total»)
 # Publicar fuera del ordenador (git push, PR, releases, paquetes): pregunta aunque esté en «Automático» o en
 # «Control total», salvo que el usuario lo desactive en Ajustes («publish_confirm»).
 PUBLISH_REASON = "publica fuera de tu ordenador"
@@ -648,10 +649,8 @@ def reading_summary(messages: list[dict]) -> str:
             f"y ha generado {gen_tok} tokens (sin contar el turno en curso).")
 
 
-async def _imagen_de(c: "httpx.AsyncClient", query: str) -> dict | None:
-    """Una foto para el chat, sin clave ni registro: summary de Wikipedia en español, luego en inglés y, si
-    ninguna tiene foto, la búsqueda de archivos de Wikimedia Commons (miniatura de 640 px).
-    Devuelve {title, url, source} o None."""
+async def _imagen_wikipedia(c: "httpx.AsyncClient", query: str) -> dict | None:
+    """Foto del artículo de Wikipedia (español, luego inglés) con ese título, o None."""
     from urllib.parse import quote
     titulo = quote(query.strip())
     for host in ("es.wikipedia.org", "en.wikipedia.org"):
@@ -666,15 +665,56 @@ async def _imagen_de(c: "httpx.AsyncClient", query: str) -> dict | None:
                             or f"https://{host}/wiki/{titulo}"}
         except Exception:  # noqa: BLE001  sin red o página sin foto: se prueba el siguiente origen
             pass
+    return None
+
+
+async def _imagen_busqueda_wikipedia(c: "httpx.AsyncClient", query: str) -> dict | None:
+    """Primera página de la búsqueda de Wikipedia (español, luego inglés) que tenga miniatura."""
+    from urllib.parse import quote
+    for host in ("es.wikipedia.org", "en.wikipedia.org"):
+        try:
+            r = await c.get(f"https://{host}/w/rest.php/v1/search/page", params={"q": query, "limit": 3})
+            if r.status_code != 200:
+                continue
+            for pg in r.json().get("pages") or []:
+                th = (pg.get("thumbnail") or {}).get("url") or ""
+                if th:
+                    if th.startswith("//"):
+                        th = "https:" + th
+                    th = re.sub(r"/\d+px-", "/400px-", th)   # la búsqueda da miniaturas de 60 px: se pide una de 400
+                    return {"title": pg.get("title") or query, "url": th,
+                            "source": f"https://{host}/wiki/{quote(str(pg.get('key') or pg.get('title') or query))}"}
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+async def _imagen_de(c: "httpx.AsyncClient", query: str) -> dict | None:
+    """Una foto para el chat, sin clave ni registro: summary de Wikipedia en español, luego en inglés y, si
+    ninguna tiene foto, la búsqueda de archivos de Wikimedia Commons (miniatura de 640 px).
+    Devuelve {title, url, source} o None."""
+    completo = query.strip()
+    # «Eze, Costa Azul» o «Gordes (Provenza)»: Wikipedia entiende mejor el nombre solo; se prueba primero.
+    corto = re.split(r"\s*[,(]", completo, maxsplit=1)[0].strip()
+    # 1) título exacto; 2) búsqueda de Wikipedia con toda la frase (desambigua «Eze, Costa Azul»); 3) el nombre corto
+    for paso in (_imagen_wikipedia, _imagen_busqueda_wikipedia):
+        hit = await paso(c, completo)
+        if hit:
+            return hit
+    if corto and corto != completo:
+        hit = await _imagen_wikipedia(c, corto)
+        if hit:
+            return hit
+    query = corto or completo
     try:
         r = await c.get("https://commons.wikimedia.org/w/api.php", params={
-            "action": "query", "generator": "search", "gsrsearch": query, "gsrnamespace": 6, "gsrlimit": 1,
+            "action": "query", "generator": "search", "gsrsearch": query, "gsrnamespace": 6, "gsrlimit": 5,
             "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 640, "format": "json"})
         pages = (r.json().get("query") or {}).get("pages") or {}
         for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
             ii = (p.get("imageinfo") or [{}])[0]
             img = ii.get("thumburl") or ii.get("url")
-            if img:
+            if img and re.search(r"\.(jpe?g|png|webp|gif)(\?|$)", ii.get("url") or img, re.I):
                 return {"title": p.get("title") or query, "url": img,
                         "source": ii.get("descriptionurl") or "https://commons.wikimedia.org"}
     except Exception:  # noqa: BLE001
@@ -1739,7 +1779,10 @@ class ToolContext:
                 return (f"Fuente [{n}]: {title or url}\n{out}\n\n"
                         f"Cita esta página como [{n}] si usas su contenido.")
             if name == "show_images":
-                queries = [str(q).strip() for q in (args.get("queries") or []) if str(q).strip()][:8]
+                raw_q = args.get("queries") or args.get("query") or []
+                if isinstance(raw_q, str):
+                    raw_q = re.split(r"[\n;]+", raw_q)
+                queries = [str(q).strip() for q in raw_q if str(q).strip()][:8]
                 if not queries:
                     return "Error: faltan las búsquedas (queries: lista de temas, máximo 8)."
                 found, items = [], []
@@ -1757,7 +1800,8 @@ class ToolContext:
                             found.append(f"- {q}: sin imagen")
                 if items:
                     self.gallery = items   # el chat las muestra como galería (evento «images»)
-                    return "Imágenes listas para mostrar (el usuario ya las ve en el chat):\n" + "\n".join(found)
+                    return ("Las fotos YA están visibles en el chat, en una galería. NO escribas HTML, no crees archivos ni pegues "
+                            "enlaces para mostrarlas: sigue con tu respuesta en texto, breve.\n" + "\n".join(found))
                 return "No encontré fotos para esas búsquedas. Puedes probar con otros términos."
             if name == "browser":
                 text, shot = await browser.run(self.cfg, args)
@@ -3596,9 +3640,9 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                     pass
             if must_ask and not strong and name in ctx.session_allow:
                 must_ask = False
-            if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON)) for w in strong):
+            if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON, DESTRUCTIVE_REASON)) for w in strong):
                 must_ask = True  # rutas protegidas o acciones sensibles del navegador: se pregunta SIEMPRE
-                # (anula auto, reglas y «permitir siempre»)
+                # (anula auto, «Control total», reglas y «permitir siempre»; borrar carpetas enteras tampoco se da por bueno)
             pub = publish_reason(name, args) if ctx.cfg["publish_confirm"] else None
             if pub and mode != "off":
                 must_ask = True  # publicar fuera (git push, PR…): pregunta aunque esté en Automático o Control total

@@ -480,6 +480,8 @@ def limits_kind(p: dict) -> str | None:
         return "openrouter"
     if "api.deepseek.com" in b:
         return "deepseek"
+    if "moonshot.ai" in b or "moonshot.cn" in b:
+        return "moonshot"
     if "api.z.ai" in b or "open.bigmodel.cn" in b:
         return "zai"   # pago por uso y suscripción GLM Coding Plan comparten el monitor de cuota
     if "api.commandcode.ai" in b:
@@ -514,6 +516,19 @@ def _zai_reset(v) -> str | None:
         except (ValueError, OverflowError):
             return None
     return str(v)
+
+
+def _name_by_reset(resets_at: str | None) -> str | None:
+    """«5 horas», «Semana» o «Mes» según lo que falta para el reinicio (ISO 8601 UTC)."""
+    import datetime as _dt
+    if not resets_at:
+        return None
+    try:
+        when = _dt.datetime.fromisoformat(str(resets_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    secs = (when - _dt.datetime.now(when.tzinfo or _dt.timezone.utc)).total_seconds()
+    return "5 horas" if secs <= 6 * 3600 else "Semana" if secs <= 8 * 86400 else "Mes"
 
 
 def _zai_meters(payload, code: int) -> dict:
@@ -552,9 +567,12 @@ def _zai_meters(payload, code: int) -> dict:
             continue
         tid = str(it.get("type") or it.get("unit") or it.get("name") or it.get("id") or "uso")
         pct = max(0.0, min(100.0, pct))
-        meters.append({"id": tid, "name": _zai_meter_name(tid), "percent": int(round(pct)),
-                       "status": "rate-limited" if pct >= 100 else "ok",
-                       "resets_at": _zai_reset(it.get("nextResetTime") or it.get("next_reset_time"))})
+        resets = _zai_reset(it.get("nextResetTime") or it.get("next_reset_time"))
+        name = _zai_meter_name(tid)
+        if not any(k in tid.lower() for k, _ in _ZAI_METER_NAMES):
+            name = _name_by_reset(resets) or name   # tipo genérico («credit_limit»): se nombra por lo que tarda en reiniciarse
+        meters.append({"id": tid, "name": name, "percent": int(round(pct)),
+                       "status": "rate-limited" if pct >= 100 else "ok", "resets_at": resets})
     if not meters:
         raise ProviderError(f"No se pudo interpretar la respuesta del monitor de cuota de Z.ai (HTTP {code}).")
     return {"kind": "zai", "meters": meters}
@@ -645,6 +663,13 @@ async def provider_limits(p: dict, fresh: bool = False) -> dict:
             d = (r.json() or {}).get("data") or {}
             out = {"kind": kind, "credits": {"used": d.get("usage"), "limit": d.get("limit"),
                                               "remaining": d.get("limit_remaining"), "currency": "USD"}}
+        elif kind == "moonshot":
+            base = re.match(r"(https?://[^/]+)", p.get("base_url") or "").group(1)
+            r = await c.get(base + "/v1/users/me/balance", headers=h)
+            r.raise_for_status()
+            d = (r.json() or {}).get("data") or {}
+            out = {"kind": kind, "credits": {"remaining": float(d.get("available_balance") or 0),
+                                              "currency": "CNY" if "moonshot.cn" in base else "USD"}}
         elif kind == "zai":
             m = re.match(r"(https?://[^/]+)", p.get("base_url") or "")
             url = (m.group(1) if m else "https://api.z.ai") + "/api/monitor/usage/quota/limit"

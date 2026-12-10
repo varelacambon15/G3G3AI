@@ -900,6 +900,7 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   const pendingCalls = {};   // por id de llamada: dos delegaciones a la vez no se pisan
   const callKey = (t) => t.id || t.name;
   const blocks = [];         // tarjetas, con la posición del texto en la que aparecieron
+  let galShown = false;      // la galería de show_images va junto a su fila, no al final del mensaje
   let lastAt = 0;
   const addBlock = (node, at) => {
     const v = typeof at === "number" ? at : lastAt;
@@ -928,7 +929,12 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
       if (DELEGATE_TOOLS.has(t.name)) {
         const { prog, usage } = progressFor(tools, t.id);
         addBlock(delegationCard(t.name, c?.args, t.result, prog, usage, "res:" + (t.id || t.name)), c?.at);
-      } else addBlock(toolRow(t.name, c?.args, t.result, t.shot, "res:" + (t.id || t.name)), c?.at);
+      } else {
+        addBlock(toolRow(t.name, c?.args, t.result, t.shot, "res:" + (t.id || t.name)), c?.at);
+        if (t.name === "show_images" && !galShown && (extra.gallery || []).length) {
+          galShown = true; addBlock(galeriaFotos(extra.gallery), c?.at);
+        }
+      }
     }
   }
   if (streaming) for (const c of Object.values(pendingCalls)) {  // en curso
@@ -948,7 +954,7 @@ function assistantInner(content, reasoning, tools, streaming, extra = {}) {
   // Lo generado llega por el mismo canal: imágenes en miniatura; música y vídeo con su reproductor.
   const gen = extra.images || [];
   const gal = extra.gallery || [];
-  if (gal.length) frag.append(galeriaFotos(gal));
+  if (gal.length && !galShown) frag.append(galeriaFotos(gal));
   const mediaKind = (p) => /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/i.test(p) ? "audio" : /\.(mp4|webm|mov|mkv)$/i.test(p) ? "video" : "";
   const imgs = gen.filter((p) => !mediaKind(p));
   if (imgs.length) frag.append(h("div", { class: "gen-images" }, imgs.map((p) =>
@@ -1188,7 +1194,17 @@ function stopStream(ctrl) {
   if (!ctrl) return;
   ctrl.stoppedByUser = true;
   const cid = ctrl.cid || ctrl.live?.conv;
-  if (cid && ctrl.cid !== "__attach") api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" }).catch(() => {});
+  if (cid && ctrl.cid !== "__attach" && !ctrl.stopping) {
+    // Se espera el cierre del servidor (guarda lo escrito y cierra con «done: stopped») en vez de cortar ya:
+    // cortar enseguida rehacía la pantalla antes de guardar la respuesta parcial y se veía desaparecer.
+    // Segunda pulsación, o 8 s sin cierre, y se corta. (Fusión 0.49.1: semántica de la 0.48.5.)
+    ctrl.stopping = true;
+    ctrl.stopTimer = setTimeout(() => ctrl.abort(), 8000);
+    api(`/api/chat/${encodeURIComponent(cid)}/stop`, { method: "POST" })
+      .then((r) => { if (!r || !r.ok) ctrl.abort(); }).catch(() => ctrl.abort());
+    return;
+  }
+  clearTimeout(ctrl.stopTimer);
   ctrl.abort();
 }
 function refreshSending() {

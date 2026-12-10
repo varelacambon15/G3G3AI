@@ -194,7 +194,7 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 
 **Hecho cuando.** En el registro y en «Comprobar todo» se separa el tiempo de lectura de disco del tiempo de copia a la gráfica, a partir de las líneas de tiempo de `llama-server.log`.
 
-## 27. Tarea de archivado semanal de correo
+## 27. Tarea de archivado semanal de correo (pasa a ser la primera plantilla del encargo 33)
 
 **Hecho cuando.** Hay una plantilla en `docs/plantillas/archivado_correo.md` con el encargo de la tarea programada, usando `mail_save_attachments` con `unzip`, `skip_if_in` y `routes`. Los valores van marcados entre < >.
 
@@ -210,6 +210,7 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
   - la imagen principal (`og:image`) de las páginas leídas con `fetch_url`;
   - las imágenes de Bing, cuando Wikipedia no tiene foto.
 - Brave y Tavily siguen siendo opcionales, con clave.
+- **Google Imágenes queda descartado** (pregunta del usuario, 08/12/2026): no tiene API gratuita y su HTML exige JavaScript, consentimiento de cookies y bloquea a los programas; saltarse un captcha no está permitido. Bing Imágenes (campo `murl` del HTML) y DuckDuckGo Imágenes dan resultados parecidos sin clave.
 - Pruebas con respuestas HTML simuladas de cada buscador.
 
 ## 29. MTP para Qwen4 en llama.cpp (prioritario)
@@ -302,6 +303,153 @@ Pensados para que **G3 los haga con un modelo local** (Qwen4 o Inkling) o con GL
 - **Presupuesto visible:** uso y cuota por proveedor, con avisos antes de agotarlos. Respetar las reglas del usuario: gratuitos primero, de pago al final, modelos prohibidos fuera, un solo encargo grande a la vez en GLM.
 - **Decisiones difíciles de deshacer** (estructura de guardado, API pública, publicar): solo las toma un modelo del nivel «Potente», con confirmación del usuario.
 
+- **Miembros que editan (pendiente, 08/12/2026).** Hoy los miembros del equipo solo leen (`tools`: `none`, `read` o `mail` en `team.py`). Para que un modelo potente dirija a uno local que **programa**, hace falta un nivel `edit`: respeta las carpetas modificables y la confirmación del usuario, trabaja en una rama de git (encargo 31) y devuelve un resumen de lo cambiado. El miembro tampoco ve la conversación del director: cada encargo debe ir completo.
+
 **Reutilizar, no duplicar:** `g3g3ai/team.py`, `router.py`, `costs.py` y `subagent.py`, y las herramientas `team_delegate` y `suggest_team`. Revisarlos antes de diseñar.
 
 **Orden de trabajo:** primero el 31 (git y programar), luego este 32, y encima el 30 (Claude como un proveedor más).
+
+
+## 33. Plantillas de automatización (galería en «Automatizar»)
+
+**Decisión del usuario (08/12/2026).** La tarea de archivar correo no es un documento suelto: es **una plantilla a escoger** dentro de «Automatizar», junto con muchas otras que se irán creando (sincronizar dos carpetas y otras funciones rutinarias programables). El usuario elige una, rellena unos pocos datos y queda programada.
+
+**Cómo encaja con lo que ya hay.** Las tareas programadas existen (`g3g3ai/tasks.py`, rutas `/api/tasks` de `server.py`). Una tarea tiene nombre, encargo (`prompt`), programación, modelo, carpeta de trabajo, `mode` («plan» solo lee, «edits» puede editar), `write_roots`, `timeout_min` y `keep_runs`. Los encargos aceptan variables en tiempo de ejecución como `{fecha}`, `{semana}` y `{mes}` (`render_prompt`). **Una plantilla es una tarea a medio rellenar**: no hace falta otro motor de ejecución.
+
+**Hecho cuando.**
+- **Formato de plantilla:** un archivo por plantilla en `g3g3ai/automation_templates/<id>.json` (las incluidas con G3) y en la carpeta de datos del usuario (las suyas). Campos:
+  - `id`, `name`, `description`, `category` (Correo, Archivos, Copias, Resúmenes…), `icon`;
+  - `fields`: lista de `{key, label, type, default, help, required}`. Tipos: `text`, `folder` (con «Elegir…»), `list` (uno por línea), `number` y `select`;
+  - `prompt`, con los campos como `{{clave}}` (distintos de `{fecha}`, que se resuelve al ejecutar);
+  - `schedule` por defecto, `mode` y `needs` (por ejemplo, `mail_enabled`, carpetas que deben estar entre las modificables);
+  - `min_model`: nivel mínimo recomendado, para avisar de que LFM no vale.
+- **Interfaz:** en «Automatizar», un botón «Desde plantilla» que abre la galería con tarjetas agrupadas por categoría y buscador. Al elegir una:
+  1. se genera el formulario a partir de `fields`;
+  2. G3 comprueba los requisitos (correo activado, carpetas con permiso) y ofrece arreglarlos con un clic, reutilizando `request_folder_access`;
+  3. muestra el encargo final para revisarlo y, si el usuario quiere, editarlo;
+  4. tiene dos botones, **«Probar sin cambiar nada»** (se ejecuta una vez con `mode` «plan»: la IA cuenta qué haría) y **«Programar»**.
+- **Guardar como plantilla:** cualquier tarea existente se puede convertir en plantilla propia, marcando qué partes son campos.
+- **Seguridad de las plantillas que tocan archivos:**
+  - nunca borran: mueven o copian, y lo que se sustituye se guarda aparte (se aprovecha «Deshacer cambios»);
+  - cada ejecución termina con un resumen de lo hecho, que queda en el historial de la tarea.
+- **Plantillas iniciales (las dos que pidió el usuario):**
+  1. **Archivar adjuntos del correo.** Usa `mail_save_attachments` con `unzip`, `skip_if_in` y `routes` (reparto por nombre: «oficiales», «complementos»…). Campos: carpeta raíz del archivo, remitentes, reglas de reparto, días hacia atrás.
+  2. **Sincronizar dos carpetas.** Campos: carpeta A, carpeta B, sentido (de A a B, o en los dos sentidos), frecuencia. **Decisión de diseño pendiente:** esta plantilla debería ser una acción de código (`kind: "builtin"`), no un encargo a un modelo. Es más rápida, no gasta modelo y no se equivoca. Reutiliza la lógica de `compare_dirs`. Para el resto de plantillas, el modelo decide.
+- **Ideas para después** (cada una es un archivo `.json` nuevo, sin tocar código):
+  - resumen diario de los correos importantes;
+  - limpiar Descargas moviendo por tipo;
+  - copia de seguridad con fecha de una carpeta a otra;
+  - avisar cuando aparezcan archivos nuevos en una carpeta;
+  - resumen de noticias de un tema cada mañana;
+  - informe semanal de uso y gasto de G3;
+  - renombrar archivos por un patrón.
+- **Pruebas** en `tests/`: carga y validación de las plantillas incluidas, sustitución de `{{clave}}` (con un campo que falta), creación de la tarea desde una plantilla y que «Probar» ejecute con `mode` «plan».
+
+**Orden.** Primero el formato y las dos plantillas iniciales; después la galería; las demás, de una en una.
+
+**Dónde está hoy (referencias para quien lo haga).** La pantalla «Tareas programadas» ya tiene cuatro ejemplos fijos en `g3g3ai/static/js/panels.js`: la constante `TASK_TEMPLATES`, `renderTaskTemplates(tasks)` (solo se muestran cuando aún no hay tareas) y `applyTaskTemplate(tpl)`, que rellena el formulario `#task-form` (`name`, `prompt`, `kind`, `when`, `days`, `what`, `write_roots`). Los valores de `what` son `read`, `create`, `edit` y `editcmd`. La lista de plantillas debe verse **siempre** en esa pantalla, no solo con cero tareas, y esos cuatro ejemplos pasan a ser plantillas incluidas.
+
+**Reparto en pasos pequeños** (decisión del 08/12/2026; cada paso se revisa antes del siguiente):
+- **Paso A, servidor:** módulo `g3g3ai/task_templates.py`, carpeta `g3g3ai/automation_templates/` con las plantillas incluidas, rutas `GET/POST /api/task-templates`, `DELETE /api/task-templates/{id}` y `POST /api/task-templates/{id}/fill`, y pruebas. Sin tocar la interfaz.
+- **Paso B, lista en la pantalla:** sustituir `TASK_TEMPLATES` por la lista del servidor, siempre visible, con «Usar» (pide los campos y rellena el formulario).
+- **Paso C, crear y editar:** «Guardar como plantilla» desde el formulario y «Editar» o «Eliminar» en las plantillas propias.
+
+
+## 34. Nivel de acceso en el chat: Seguro, Amplio y Total en un solo selector
+
+**Petición del usuario (08/12/2026).** «Libertad amplia» y «Control total» están en Configuración → Permisos, entre muchísimas opciones, y para cambiar de uno a otro hay que ir allí. Quiere tenerlas dentro del chat, como el resto de opciones del desplegable, agrupadas y sin tantas casillas.
+
+**Hecho cuando.**
+- **Un selector «Acceso» en el menú «+» del cuadro de mensaje** (donde ya están «Modo» y «Permisos»), con tres opciones y una frase cada una:
+  - **Seguro:** los valores de siempre (carpetas de trabajo; la IA pregunta).
+  - **Amplio:** el preajuste «Libertad amplia» (ver y editar la carpeta del usuario, preguntando cada vez).
+  - **Total:** el «Control total» (sin preguntas, con lo destructivo bloqueado).
+- **El chip actual** «Control total» (`stateChip` en `g3g3ai/static/js/models-ui.js`, línea ~587) pasa a mostrar el nivel activo, y al pulsarlo abre este mismo selector. Con «Seguro» no se muestra nada.
+- **Una sola fuente de verdad:** el selector llama a `POST /api/settings/preset` (`libertad_amplia`, `seguro`) y a `full_control`; el estado se calcula con la misma función que usa la pestaña de Permisos (`presetStatus` en `settings.js`).
+- **Permisos de Configuración,** simplificados: arriba, el mismo selector con su estado; las casillas y campos sueltos quedan bajo «Avanzado», plegados.
+- **Se aplica a la siguiente respuesta,** sin reiniciar nada ni volver arriba la página.
+- **Pruebas** con Playwright, como `tests/test_lote28_preajuste_ui.py`.
+
+
+## 35. Hoja de ruta de «Code» (programar con G3)
+
+**Petición del usuario (08/12/2026).** «Hay que trabajar mucho la parte de Code.» El objetivo: que programar con G3, con un modelo local o en la nube, sea tan cómodo como hacerlo con Claude Code, y que G3 pueda relevar a Claude cuando a este se le acabe la cuota.
+
+**Qué se vio usándolo (problemas reales, no teóricos):**
+- Cada comando pedía permiso, y con «Libertad amplia» los de Python saltaban como peligrosos y no ofrecían «Permitir siempre aquí» (arreglado en la 0.48.5).
+- El panel de la derecha era fijo (arreglado en la 0.48.5: se oculta y se redimensiona).
+- «Parar» hacía desaparecer lo escrito hasta ese momento (arreglado en la 0.48.5).
+- El panel «Cambios» decía «Aún no hay cambios» aunque la IA hubiera editado: no hay git (encargo 31).
+- Sin carpeta de proyecto, G3 intentó «leer» el repositorio desde su URL de GitHub.
+- Qwen4 no podía ejecutar las pruebas: faltaba el entorno de Python en el clon.
+- El primer mensaje en Code tarda mucho con un modelo local (muchas instrucciones y herramientas).
+
+**Lote 1 — Fricción (lo que más se nota)**
+1. Selector de acceso Seguro/Amplio/Total en el chat (encargo 34).
+2. Aprobaciones por lotes: «Permitir estos N comandos» y avisos que se agrupan en vez de uno a uno.
+3. «Abrir proyecto»: elegir carpeta, o pegar una URL de GitHub y que G3 ofrezca clonarla (con confirmación) y la use como proyecto.
+4. Detección del entorno del proyecto: lenguaje, gestor de paquetes y comando de pruebas (de `AGENTS.md`, `package.json`, `pyproject.toml`…), con un botón «Preparar entorno» que pide permiso antes de instalar nada.
+
+**Lote 2 — Git y revisión (el encargo 31, ampliado)**
+5. Herramientas y panel de git: estado, diff, rama automática `g3/<tarea>`, commit con mensaje propuesto y «Volver atrás».
+6. Revisión de cambios por trozos: aceptar o rechazar cada cambio del diff, no solo «deshacer todo».
+7. Bucle de pruebas: tras editar, ejecutar las pruebas del proyecto y mostrar el resultado con sinceridad antes de proponer el commit.
+8. Registro del proyecto: al abrir, leer `AGENTS.md` y `HANDOFF.md`; al terminar, anotar qué cambió y qué queda.
+
+**Lote 3 — Calidad con modelos locales**
+9. Mapa del repositorio: un índice corto de archivos y funciones para que el modelo no tenga que leer todo (ya existe `project_index.py`: revisarlo).
+10. Edición más robusta: que `edit_file` tolere diferencias de espacios y saltos de línea, con un mensaje claro cuando el texto no coincide, y lectura por trozos de archivos grandes.
+11. Instrucciones de Code más cortas para modelos locales (encargo 22) y un primer mensaje pre-leído al abrir la sesión.
+12. Equipo con miembros que editan (encargo 32): un modelo potente dirige y uno local o barato ejecuta, en una rama.
+
+**Lote 4 — Terminal y plan**
+13. Pestaña Terminal con historial y salida en vivo de los comandos de la IA.
+14. Pestaña Plan enlazada con la lista de tareas de la IA, con casillas que se marcan solas.
+
+**Orden recomendado:** 1, 3 y 4 (se notan desde el primer día), después el lote 2 (es lo que hace seguro el relevo) y después el 3. Cada punto se reparte en encargos pequeños para GLM Flash o Qwen4, con revisión del director.
+
+
+## 36. Varios chats trabajando a la vez en la misma ventana
+
+**Petición del usuario (08/12/2026).** Poder escribir en varios chats a la vez.
+
+**Cómo está hoy.** El servidor ya admite varias respuestas a la vez, una por conversación (`RUNS` en `server.py`). La interfaz solo controla una: `S.streaming` es único (`chat.js`). Si cambias de conversación, la respuesta sigue en el servidor y avisa al terminar, pero para enviar otro mensaje mientras trabaja se encola en la misma conversación. El motor local atiende una petición a la vez (`-np 1`), así que dos chats locales siempre irían por turnos.
+
+**Hecho cuando.**
+- `S.streaming` y `S.live` pasan a ser un mapa por conversación. Se puede enviar en otra conversación mientras la primera responde, con modelos de la nube en paralelo.
+- La barra lateral marca las conversaciones que están trabajando (anillo) y las que terminaron sin que las vieras (punto).
+- **Caso principal pedido por el usuario: uno en la nube y otro local a la vez.** Corren de verdad en paralelo, porque usan motores distintos y no se esperan entre sí.
+- Con el modelo local, el segundo chat muestra «En cola: el modelo local está atendiendo otra conversación» y arranca cuando queda libre; no se pierde ni se mezcla ningún mensaje.
+- Parar solo para la respuesta de la conversación abierta.
+- Límite de respuestas simultáneas configurable (por defecto 3) para no agotar la cuota de un proveedor.
+- Pruebas con Playwright: dos conversaciones con modelo de la nube a la vez, y una local en cola.
+
+**Aviso.** Es un cambio grande en `chat.js` (muchos sitios usan `S.streaming`). Se reparte en encargos pequeños y se revisa cada uno.
+
+
+### Principio de diseño del director (aclarado por el usuario el 09/12/2026, aplica a los encargos 30, 31, 32, 34 y 35)
+
+El usuario quiere **un orquestador barato, sencillo y centralizado** que dirija al resto, con la mayor autonomía posible y sin trabas innecesarias. Traducción a diseño:
+- **Un solo sitio:** el chat de G3 es el centro. El director (cualquier modelo del nivel elegido) planifica, reparte con `team_delegate`, revisa y decide; no hace falta salir a otras herramientas.
+- **[Matizado el 09/12/2026: el usuario prefiere un director MUY potente y de pago; no un director gratuito. Los modelos gratuitos y económicos quedan para trabajadores y para tareas rutinarias de bajo riesgo. Ver «Opción director potente de pago» más abajo.]** Planteamiento original, ya no por defecto — barato por defecto, potente solo si se atasca: el director de diario es un modelo económico o gratuito de buen manejo de herramientas (candidatos: GLM 5.3 Flash, DeepSeek Flash, Nemotron 3 Ultra por el acceso gratuito de NVIDIA). Sube de nivel tras dos fallos seguidos o ante una decisión difícil de deshacer.
+- **Autonomía con red de seguridad, no con prohibiciones:** en vez de preguntar por todo, G3 trabaja en una rama de git, con presupuesto y tiempo máximo, con un registro de lo hecho y con deshacer. Los niveles Seguro, Amplio y Total (encargo 34) deciden cuánto pregunta; lo irreversible y los secretos siguen protegidos.
+- **Supervisor incluido:** un miembro «Revisor» comprueba lo importante antes de darlo por bueno; el director no se corrige solo.
+
+- **Negarse nunca implica destruir (petición del usuario, 09/12/2026).** Si el director o un miembro no quiere hacer una tarea (por política del modelo o por criterio propio), **lo dice y lo explica, y deja todo el trabajo intacto**. Nunca borra, vacía ni «deshace» un proyecto por su cuenta. Los borrados van siempre a la papelera, nombran lo que se borra y requieren confirmación; los proyectos con git solo se tocan en una rama. El usuario decide, no el modelo, y las modificaciones de juegos para uso propio (sin conexión, un jugador o juegos antiguos) no son motivo para tirar nada.
+
+
+## 37. Borrados siempre con confirmación, también con «Control total» (HECHO en la 0.48.6; falta la papelera opcional)
+
+**Petición del usuario (09/12/2026).** Quiere un director que no tire por tierra un proyecto ni lo borre por una decisión propia (el caso: un modelo creyó que un trabajo vulneraba la protección anti-trampas de un juego de 2013 y borró el proyecto). Ningún modelo puede garantizarlo; lo tiene que garantizar G3.
+
+**Hueco encontrado.** En `g3g3ai/sandbox.py`, `borra carpetas de forma recursiva` (`rm -r`, `Remove-Item -Recurse`, `rd /s`, `del /s`) es un aviso de la lista `WARN`. En «Automático» y en «Control total», `chat_turn`/`tool_events` (`tools.py`, bloque `must_ask`) **ignora** los avisos fuertes, así que esos comandos se ejecutan **sin preguntar**.
+
+**Hecho cuando.**
+- Una constante `DESTRUCTIVE_REASON = "borra carpetas de forma recursiva"` se añade a la lista que **fuerza la confirmación pase lo que pase**, junto a `PROTECTED_REASON` y `SENSITIVE_REASON` (la línea `if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON)) ...: must_ask = True`). Anula «Automático», «Control total», las reglas «permitir este comando siempre» y «Permitir siempre aquí».
+- El aviso nombra **qué se borra** (las rutas del comando) y dice que no se puede deshacer, salvo que la carpeta esté en git.
+- Mismo tratamiento para `del`, `rm` y `Remove-Item` sobre una carpeta de proyecto (una ruta con `.git`, o una carpeta modificable de nivel superior).
+- Opcional, después: una herramienta `trash` que mueve a `G3G3AI-papelera` (ya existe para la interfaz) y que la IA usa en lugar de borrar.
+- **Regla en las instrucciones del director:** si un modelo se niega a una tarea, lo dice y explica por qué, y no hace ninguna acción destructiva como consecuencia. G3 muestra la negativa y deja decidir al usuario si la reintenta con otro modelo.
+- **Pruebas** en `tests/`: con `full_control` activo, `Remove-Item -Recurse X`, `rm -rf X` y `rd /s /q X` piden confirmación y no ofrecen «siempre»; los comandos normales (`python`, `git status`) siguen sin preguntar.
+
+- **Opción «director potente de pago» (09/12/2026).** El usuario también quiere poder poner un director muy potente y no le importa pagar. Debe poder elegirse como director por defecto en lugar del económico (Claude Opus o Fable por la API de Anthropic, GPT-5.5, Gemini Pro o GLM 5.4). Con él, el reparto sigue igual: director potente solo para planificar y revisar (salidas cortas), trabajadores baratos o locales para el volumen. G3 debe mostrar el gasto del mes (ya existe el indicador) y permitir un **límite mensual** que avise antes de agotarse. Como revisor conviene una familia de modelos distinta de la del director, para que no repitan los mismos errores.

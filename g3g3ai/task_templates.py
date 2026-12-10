@@ -110,37 +110,42 @@ def get(id: str) -> dict | None:
     """Obtiene una plantilla por su id."""
     # Buscar en incluidas
     for tpl in list_included():
-        if tpl["id"] == id:
+        if tpl.get("id") == id:
             return tpl
-    
+
     # Buscar en usuario
     for tpl in list_user():
-        if tpl["id"] == id:
+        if tpl.get("id") == id:
             return tpl
-    
+
     return None
 
 
+_ID_RE = re.compile(r"^[a-z0-9_]+$")
+
+
 def save(tpl: dict) -> dict:
-    """Guarda una plantilla del usuario. Si el id es de una incluida, crea una copia."""
+    """Guarda una plantilla del usuario.
+
+    - Con el id de una plantilla DEL USUARIO que ya existe: la actualiza.
+    - Con el id de una incluida (o sin id): crea una nueva, con el id sacado del nombre y sin pisar ninguna.
+    El id del cuerpo solo se usa para elegir «actualizar»; nunca para construir rutas sin comprobarlo."""
     _validate_template(tpl)
-    
-    # Generar id: siempre a partir del nombre, nunca usar el id del body (seguridad)
-    id = _slugify(tpl["name"])
-    # Asegurar que no exista ya
-    base_id = id
-    counter = 1
-    while (USER_DIR / f"{id}.json").exists():
-        id = f"{base_id}_{counter}"
-        counter += 1
-    
-    tpl["id"] = id
-    
-    # Guardar
     USER_DIR.mkdir(parents=True, exist_ok=True)
-    path = USER_DIR / f"{id}.json"
-    path.write_text(json.dumps(tpl, ensure_ascii=False, indent=2), encoding="utf-8")
-    
+
+    wanted = str(tpl.get("id") or "")
+    if wanted and _ID_RE.match(wanted) and (USER_DIR / f"{wanted}.json").is_file():
+        id = wanted                                   # edición de una plantilla propia
+    else:
+        id = _slugify(tpl["name"])
+        base_id, counter = id, 1
+        while (USER_DIR / f"{id}.json").exists() or any(t.get("id") == id for t in list_included()):
+            id = f"{base_id}_{counter}"
+            counter += 1
+
+    tpl = {**tpl, "id": id}
+    tpl.pop("included", None)
+    (USER_DIR / f"{id}.json").write_text(json.dumps(tpl, ensure_ascii=False, indent=2), encoding="utf-8")
     return tpl
 
 
@@ -169,8 +174,10 @@ def _record_tombstone(id: str, when: float) -> None:
 
 def delete(id: str) -> bool:
     """Borra una plantilla del usuario. Las incluidas no se pueden borrar."""
+    if not _ID_RE.match(str(id)):
+        return False                                  # nada de rutas: un id solo lleva minúsculas, números y _
     # Verificar que no sea incluida
-    included_ids = {t["id"] for t in list_included()}
+    included_ids = {t.get("id") for t in list_included()}
     if id in included_ids:
         raise TemplateError("Las plantillas incluidas no se pueden borrar")
     
@@ -183,28 +190,51 @@ def delete(id: str) -> bool:
     return True
 
 
+def _vacio(v: Any) -> bool:
+    """Un valor falta si es None, texto en blanco o lista vacía. El número 0 SÍ es un valor."""
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return not v.strip()
+    if isinstance(v, (list, tuple)):
+        return not [x for x in v if str(x).strip()]
+    return False
+
+
+def _texto(v: Any, sep: str) -> str:
+    if isinstance(v, (list, tuple)):
+        return sep.join(str(x).strip() for x in v if str(x).strip())
+    if isinstance(v, str) and "\n" in v.strip():
+        return sep.join(x.strip() for x in v.splitlines() if x.strip())   # una por línea (campo de texto)
+    return str(v)
+
+
 def fill(id: str, values: dict[str, Any]) -> dict:
-    """Rellena una plantilla sustituyendo {{clave}} por los valores."""
+    """Rellena una plantilla sustituyendo {{clave}} por los valores.
+
+    Un campo sin valor usa su `default`; si es obligatorio y sigue vacío, error que dice cuál. Las listas se
+    escriben separadas por comas en el encargo y una por línea en las carpetas (`write_roots`). No queda
+    ninguna {{clave}} sin sustituir."""
     tpl = get(id)
     if not tpl:
         raise TemplateError(f"Plantilla no encontrada: {id}")
-    
-    # Verificar campos obligatorios
-    fields = tpl.get("fields", [])
-    for field in fields:
-        if field.get("required", False):
-            key = field["key"]
-            if key not in values or not values[key]:
-                raise TemplateError(f"Falta el campo obligatorio: {field.get('label', key)}")
-    
-    # Sustituir {{clave}} en prompt y write_roots
+    values = dict(values or {})
+
+    for field in tpl.get("fields", []):
+        key = field["key"]
+        if _vacio(values.get(key)):
+            values[key] = field.get("default", "")
+        if field.get("required", False) and _vacio(values.get(key)):
+            raise TemplateError(f"Falta el campo obligatorio: {field.get('label', key)}")
+
     prompt = tpl["prompt"]
     write_roots = tpl.get("write_roots", "")
-    
-    for key, value in values.items():
-        prompt = prompt.replace(f"{{{{{key}}}}}", str(value))
-        write_roots = write_roots.replace(f"{{{{{key}}}}}", str(value))
-    
+    for field in tpl.get("fields", []):
+        key = field["key"]
+        v = values.get(key, "")
+        prompt = prompt.replace("{{" + key + "}}", "" if _vacio(v) and v != 0 else _texto(v, ", "))
+        write_roots = write_roots.replace("{{" + key + "}}", "" if _vacio(v) and v != 0 else _texto(v, "\n"))
+
     return {
         "name": tpl["name"],
         "prompt": prompt,
