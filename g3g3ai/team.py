@@ -7,6 +7,9 @@ Ajuste «team»: {"enabled": bool, "show_claude": bool, "members": [{id, name, r
 - timeout_min: minutos máximos que puede tardar el miembro (1-30, 5 por defecto).
 - fallback: cadena de respaldo opcional, lista de «proveedor::modelo»; si su modelo falla por cuota o no
   existe, se prueba cada uno en orden (nunca se salta al director por cuota).
+- can_delegate: el miembro puede encargar trabajo a sus `delegates` (un subdirector). Sólo hay dos niveles:
+  el director (el modelo del chat) → el miembro que delega → sus subordinados. Un subordinado no delega.
+- delegates: nombres de los miembros en los que puede delegar. Si queda vacío, no delega.
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import uuid
 
 MAX_MEMBERS = 8
 TOOLS = ("none", "read", "mail")
+MAX_DEPTH = 2          # director (0) → miembro que delega (1) → subordinado (2); el subordinado ya no delega
 DEFAULT = {"enabled": False, "show_claude": True, "members": []}
 DEFAULT_TIMEOUT = 5
 MAX_TIMEOUT = 30
@@ -58,11 +62,25 @@ def clean(team) -> dict:
         if name.lower() in seen:
             raise ValueError(f"Hay dos miembros llamados «{name}»")
         seen.add(name.lower())
+        raw_del = m.get("delegates") or []
+        if isinstance(raw_del, str):
+            raw_del = raw_del.split(",")
         out["members"].append({"id": str(m.get("id") or uuid.uuid4().hex[:8])[:16], "name": name,
                                "role": str(m.get("role") or "").strip()[:600], "model": model,
                                "tools": m.get("tools") if m.get("tools") in TOOLS else "none",
                                "timeout_min": _timeout(m.get("timeout_min")),
-                               "fallback": _fallback(m.get("fallback"))})
+                               "fallback": _fallback(m.get("fallback")),
+                               "can_delegate": bool(m.get("can_delegate")),
+                               "delegates": [str(x).strip()[:40] for x in raw_del if str(x).strip()][:MAX_MEMBERS]})
+    # Los subordinados tienen que existir, no pueden ser uno mismo y no se repiten.
+    names = {x["name"].lower() for x in out["members"]}
+    for m in out["members"]:
+        seen_d = set()
+        m["delegates"] = [d for d in m["delegates"]
+                          if d.lower() in names and d.lower() != m["name"].lower()
+                          and not (d.lower() in seen_d or seen_d.add(d.lower()))]
+        if not m["delegates"]:
+            m["can_delegate"] = False
     return out
 
 
@@ -189,7 +207,10 @@ def find(team: dict, who: str) -> dict | None:
 def roster(team: dict) -> str:
     label = {"read": " [puede leer archivos, web y correo]", "mail": " [puede leer archivos, web y el correo]"}.get
     return "\n".join(f"- {m['name']} ({m['model'].split('::', 1)[-1]}): {m['role'] or 'sin papel definido'}"
-                     + label(m["tools"], "") for m in team.get("members", []))
+                     + label(m["tools"], "")
+                     + (" [coordina y delega en " + ", ".join(m["delegates"]) + "]"
+                        if m.get("can_delegate") and m.get("delegates") else "")
+                     for m in team.get("members", []))
 
 
 def member_prompt(m: dict) -> str:
@@ -197,8 +218,16 @@ def member_prompt(m: dict) -> str:
                       "(no modificas nada)."),
              "mail": ("Puedes buscar y leer el correo del usuario sin pedir permiso, además de leer archivos y la web. "
                       "Sólo lectura: nunca envías, borras ni modificas correos.")}.get(m.get("tools") or "none", "")
+    coord = ""
+    if m.get("can_delegate") and m.get("delegates"):
+        coord = ("Coordinas a otros miembros: " + ", ".join(f"«{d}»" for d in m["delegates"])
+                 + ". Reparte el trabajo con team_delegate (puedes encargar varias tareas a la vez), revisa lo que te "
+                 "devuelven y consolídalo. No hagas tú su trabajo. No puedes delegar en nadie más ni en el director. "
+                 "Devuelve el informe en este formato exacto:\n"
+                 "HECHO:\nPENDIENTE:\nRIESGOS:\nARCHIVOS:\nPRUEBAS:\nSIGUIENTE:\n")
     return (f"Eres «{m['name']}», miembro del equipo de G3. Tu papel: {m['role'] or 'ayudar en lo que se te pida'}.\n"
             + (tools + "\n" if tools else "")
+            + (coord + "\n" if coord else "")
             + "El director del equipo te encarga una tarea concreta. Hazla bien y devuélvele un informe claro, breve y "
             "verificable (datos concretos, rutas, fuentes). Si algo no lo sabes o no lo pudiste comprobar, dilo. "
             "Escribe TODO tu texto en el idioma del usuario (el de la tarea), también las frases que acompañan a las "

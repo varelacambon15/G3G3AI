@@ -691,6 +691,26 @@ function drawTeamEditor() {
       ["read", "Leer archivos, web y correo (sin modificar nada)"],
       ["mail", "Correo privado: leer correo, archivos y web (nunca enviar)"]]);
       t2.onchange = (e) => { m.tools = e.target.value; TEAM.dirty = true; }; return t2; })()),
+    // Subdirector: coordina a otros miembros en vez de hacerlo todo él. Los subordinados usan SU propio modelo
+    // y SU propia cuota; el director sólo paga su turno y el informe consolidado.
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!m.can_delegate,
+      onchange: (e) => { m.can_delegate = e.target.checked; if (!e.target.checked) m.delegates = []; TEAM.dirty = true; drawTeamSoon(); } }),
+      " Coordina y delega en otros miembros (subdirector)"),
+    m.can_delegate ? h("label", {}, "En quién puede delegar", (() => {
+      const box = h("div", { class: "team-subs" });
+      const others = t.members.filter((x) => x !== m);
+      if (!others.length) box.append(h("span", { class: "muted small" }, "Añade más miembros para poder repartir el trabajo."));
+      for (const o of others) {
+        const on = (m.delegates || []).some((d) => d.toLowerCase() === o.name.toLowerCase());
+        box.append(h("label", { class: "check" }, h("input", { type: "checkbox", checked: on,
+          onchange: (e) => {
+            const cur = (m.delegates || []).filter((d) => d.toLowerCase() !== o.name.toLowerCase());
+            m.delegates = e.target.checked ? [...cur, o.name] : cur;
+            TEAM.dirty = true;
+          } }), " " + o.name));
+      }
+      return box;
+    })()) : null,
     h("label", {}, "Tiempo máximo (minutos)", (() => {
       // Select (y no un campo numérico): el editor tiene un único input, el del nombre.
       const t3 = selectEl("", String(m.timeout_min || 5), Array.from({ length: 30 }, (_, i) => [String(i + 1), String(i + 1)]));
@@ -701,6 +721,45 @@ function drawTeamEditor() {
 }
 let teamTimer = 0;
 function drawTeamSoon() { clearTimeout(teamTimer); teamTimer = setTimeout(() => drawTeam(false), 200); }  // sólo el esquema: el editor conserva el foco
+
+// --- Equipo de ESTA conversación (menú «+» del chat) -------------------------------------------
+// Un chat puede usar un equipo guardado distinto del de su proyecto. Se guarda en la conversación
+// (columna team_id) y el servidor lo aplica en cada turno. En un chat nuevo se manda al crear.
+function syncConvTeam(teamId) {
+  const sel = $("#conv-team-select");
+  if (!sel) return;
+  S.convTeam = teamId || "";
+  sel.value = S.convTeam;
+  const hint = $("#conv-team-hint");
+  if (hint) {
+    const t = (TEAM.all?.saved || []).find((x) => x.id === S.convTeam);
+    hint.textContent = t ? `${t.name} · ${t.members.length} miembro(s)` : "El del proyecto o el general";
+  }
+}
+async function fillConvTeamSelect() {
+  const sel = $("#conv-team-select");
+  if (!sel) return;
+  let all = TEAM.all;
+  if (!all) { try { all = TEAM.all = await api("/api/teams"); } catch { return; } }
+  sel.replaceChildren(
+    h("option", { value: "" }, "El del proyecto o el general"),
+    h("option", { value: "none" }, "Sin equipo"),
+    all.saved.length ? h("optgroup", { label: "Equipos guardados" },
+      all.saved.map((t) => h("option", { value: t.id }, `${t.name} · ${t.members.length} miembro(s)`))) : null);
+  syncConvTeam(S.conv?.team_id || "");
+}
+$("#conv-team-select")?.addEventListener("change", async (e) => {
+  const v = e.target.value;
+  S.convTeam = v;
+  if (!S.convId) { syncConvTeam(v); toast(v ? "El equipo se aplicará al enviar el primer mensaje" : "Este chat usará el equipo de su proyecto", 4000); return; }
+  try {
+    S.conv = await api(`/api/conversations/${S.convId}`, { method: "PATCH", body: { team_id: v || null } });
+    syncConvTeam(S.conv.team_id || "");
+    toast(v ? "Equipo de este chat cambiado" : "Este chat vuelve al equipo de su proyecto", 3000);
+  } catch (err) { toast(err.message, 6000); syncConvTeam(S.conv?.team_id || ""); }
+});
+$("#plus-btn")?.addEventListener("click", () => { fillConvTeamSelect(); });
+
 $("#team-enabled").addEventListener("change", (e) => { if (TEAM.data) { TEAM.data.enabled = e.target.checked; TEAM.dirty = true; drawTeam(); } });
 $("#team-save").addEventListener("click", async () => {
   const bad = TEAM.data.members.filter((m) => teamProblem(m.model));

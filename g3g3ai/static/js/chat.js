@@ -534,6 +534,7 @@ async function openConversation(id, focusMsg, q) {
     if ([...$("#model-select").options].some((o) => o.value === v)) { $("#model-select").value = v; updateFavButton(); }
   }
   if (typeof syncProfileSelect === "function") syncProfileSelect(S.conv.profile);
+  if (typeof syncConvTeam === "function") syncConvTeam(S.conv.team_id || "");
   S.workdir = undefined;
   S.projectId = S.conv.project_id || null;
   renderTempBanner();
@@ -563,6 +564,7 @@ function newChat() {
   S.convId = null; S.conv = null; S.system = undefined; S.projectId = null; store.set(convKey(), null); renderProjectChip();
   loadDraft(null);
   if (typeof syncProfileSelect === "function") syncProfileSelect(null);
+  if (typeof syncConvTeam === "function") syncConvTeam("");
   renderMessages(); refreshChanges(); loadConversations(); closeSide(); $("#top-title").textContent = ""; loadQueue();
   renderTempBanner();
   S.prewarmKey = null; schedulePrewarm();               // modelo local: lee ya instrucciones y herramientas
@@ -2045,6 +2047,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
     if (S.workdir !== undefined) body.workdir = S.workdir;
     if (S.system !== undefined) body.system = S.system;
     if (!S.convId && S.projectId) body.project_id = S.projectId;
+    if (!S.convId && S.convTeam) body.team_id = S.convTeam;
     if (!S.convId) body.kind = space();
     if (!S.convId && S.temp) body.temporary = true;
     if (!S.convId && S.prewarmKey) body.prewarm_key = S.prewarmKey;

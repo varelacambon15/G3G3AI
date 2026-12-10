@@ -20,6 +20,7 @@ MIGRATIONS = (
     ("conversations", "pinned REAL"), ("conversations", "favorite INTEGER"),
     ("conversations", "marked REAL"), ("conversations", "kind TEXT"),
     ("conversations", "profile TEXT"), ("conversations", "tags TEXT"), ("conversations", "archived REAL"),
+    ("conversations", "team_id TEXT"),
 )
 
 SCHEMA = """
@@ -303,13 +304,14 @@ class DB:
         return sorted(out.values(), key=lambda o: -o["updated"])[:limit]
 
     def create_conversation(self, title="Nueva conversación", provider=None, model=None, system=None,
-                            project_id=None, kind: str | None = None) -> dict:
+                            project_id=None, kind: str | None = None, team_id: str | None = None) -> dict:
         cid = uuid.uuid4().hex[:12]
         now = time.time()
         self._q(
-            "INSERT INTO conversations (id, title, provider, model, system, created, updated, project_id, kind) VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO conversations (id, title, provider, model, system, created, updated, project_id, kind, team_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (cid, title, provider, model, system, now, now, project_id,
-             kind if kind in ("code", "temp") else None),
+             kind if kind in ("code", "temp") else None, team_id),
         )
         return self.get_conversation(cid)
 
@@ -442,7 +444,8 @@ class DB:
         return cur.rowcount or 0
 
     def update_conversation(self, cid: str, **fields) -> None:
-        keys = [k for k in ("title", "provider", "model", "system", "workdir", "project_id", "profile") if k in fields]
+        keys = [k for k in ("title", "provider", "model", "system", "workdir", "project_id", "profile", "team_id")
+                if k in fields]
         if not keys:
             return
         sets = ", ".join(f"{k}=?" for k in keys)

@@ -414,6 +414,7 @@ if (window.visualViewport) {
 const S = {
   view: "chat", convId: null, conv: null, providers: [], models: {}, attachments: [],
   streaming: null, status: null, settings: null, filesPath: "", pickerPath: "", system: undefined,
+  convTeam: "",   // equipo elegido para esta conversación ("" = el de su proyecto o el general)
   hubRepoOpen: null,
 };
 

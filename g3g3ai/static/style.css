@@ -648,6 +648,7 @@ dialog:focus, dialog:focus-visible { outline: none; }
 
 /* Equipo */
 .team-page { max-width: 1100px; }
+.team-subs { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 2px 0 4px; }
 .team-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
 .team-templates { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 14px; }
 .team-templates button { display: inline-flex; align-items: center; gap: 4px; }

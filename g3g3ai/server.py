@@ -1401,7 +1401,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
     async def new_conversation(body: dict | None = None):
         body = body or {}
         c = db.create_conversation(title=body.get("title") or "Nueva conversación", provider=body.get("provider"),
-                                   model=body.get("model"), system=body.get("system"), kind=body.get("kind"))
+                                   model=body.get("model"), system=body.get("system"), kind=body.get("kind"),
+                                   team_id=body.get("team_id") or None)
         # Puente «Continuar en Code»: carpeta de proyecto y un primer mensaje de contexto (sin generar respuesta).
         if body.get("workdir"):
             db.update_conversation(c["id"], workdir=body["workdir"])
@@ -3097,7 +3098,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             if not conv:
                 proj_id = body.get("project_id") if body.get("project_id") and db.get_project(body["project_id"]) else None
                 conv = db.create_conversation(provider=pid, model=model, system=body.get("system"), project_id=proj_id,
-                                              kind=("temp" if body.get("temporary") else body.get("kind")))
+                                              kind=("temp" if body.get("temporary") else body.get("kind")),
+                                              team_id=body.get("team_id") or None)
                 cid = conv["id"]
             if explicit_profile:
                 db.update_conversation(cid, profile=explicit_profile["id"])
@@ -3294,14 +3296,25 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 if saved and saved.get("members"):
                     team_cfg = {"enabled": True, "name": saved.get("name"), "members": saved["members"],
                                 "show_claude": bool(saved.get("show_claude", True))}
+            # Equipo elegido en esta conversación: manda sobre el del proyecto y el general.
+            if (conv or {}).get("team_id"):
+                tid_conv = conv["team_id"]
+                if tid_conv == "none":
+                    team_cfg = None
+                else:
+                    saved_conv = next((x for x in _saved_teams() if x.get("id") == tid_conv), None)
+                    if saved_conv and saved_conv.get("members"):
+                        team_cfg = {"enabled": True, "name": saved_conv.get("name"), "members": saved_conv["members"],
+                                    "show_claude": bool(saved_conv.get("show_claude", True))}
             if team_cfg:
                 tc.team = team_cfg
 
-                async def run_member(m: dict, task: str) -> str:
+                async def run_member(m: dict, task: str, *, depth: int = 1, chain: tuple = ()) -> str:
                     name = m["name"]
                     mpid, mmodel = m["model"].split("::", 1)
                     minutes = int(m.get("timeout_min") or team.DEFAULT_TIMEOUT)
                     started = time.time()
+                    seen_names = tuple(chain) + (name.lower(),)
 
                     def progress(text: str, **extra) -> None:
                         emit_progress({"type": "member_progress", "name": name, "text": text,
@@ -3330,7 +3343,7 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
 
                     async def call(pid: str, model: str) -> tuple[str, dict]:
                         sub = None
-                        if m["tools"] in ("read", "mail"):
+                        if m["tools"] in ("read", "mail") or (m.get("can_delegate") and m.get("delegates")):
                             # Sólo lectura y con las mismas carpetas que el director ve en esta conversación.
                             sub = ToolContext(ReadOnlyFiles(cfg, [str(r) for r in tc.files.roots]), cfg, None, agent=True,
                                               memory=None, source=None, state={}, perm_mode="plan",
@@ -3340,6 +3353,19 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                             sub.unattended = True
                             sub.profile = profile_for(pid, model, pid == LOCAL_PROVIDER, cfg["agent_profile"] or "auto")
                             sub.compact_specs = pid == LOCAL_PROVIDER
+                            if m.get("can_delegate") and m.get("delegates") and depth < team.MAX_DEPTH:
+                                # Subdirector: puede encargar trabajo a SUS subordinados, que usan SU propio modelo
+                                # y SU propia cuota (nunca se factura al director). Sin escritura: sólo coordina.
+                                mine = [x for x in team_cfg["members"]
+                                        if str(x.get("name", "")).lower() in {d.lower() for d in m["delegates"]}]
+                                sub.team = {"enabled": True, "name": team_cfg.get("name"), "members": mine,
+                                            "show_claude": False}
+
+                                async def sub_runner(sm: dict, stask: str) -> str:
+                                    if str(sm.get("name", "")).lower() in seen_names:
+                                        return f"Error: {sm.get('name')} ya está trabajando en esta misma cadena."
+                                    return await run_member(sm, stask, depth=depth + 1, chain=seen_names)
+                                sub.team_runner = sub_runner
                         system = team.member_prompt(m) + ("\n\n" + sub.system_hint() if sub else "")
                         mopts = dict(opts)
                         if pid == LOCAL_PROVIDER:
