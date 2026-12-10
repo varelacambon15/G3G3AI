@@ -143,6 +143,23 @@ def test_draft_flags_only_when_present_in_help(monkeypatch):
     assert "-md" not in L.build_cmd("bin", "m.gguf", 1, 2048, 4, 0, "", None, draft_path="d.gguf", draft_opts={})
 
 
+def test_draft_flags_ignores_removed_args(monkeypatch):
+    """llama.cpp nuevo: --draft-max solo aparece en la línea «has been removed»; manda --spec-draft-n-max."""
+    from g3g3ai import llama as L
+    help_new = ("--model-draft FNAME\n"
+                "--spec-draft-n-max N  tokens to draft\n"
+                "--draft, --draft-n, --draft-max N  the argument has been removed. use --spec-draft-n-max or\n"
+                "--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N\n"
+                "--spec-type TYPE\n")
+    monkeypatch.setattr(L, "llama_help_text", lambda b: help_new)
+    out = L.draft_flags("x")
+    assert out["max"] == "--spec-draft-n-max" and out["ngl"] == "--gpu-layers-draft", out
+    cmd = L.build_cmd("bin", "m.gguf", 1, 2048, 4, 0, "", None, draft_path="d.gguf", draft_opts=out)
+    assert "--draft-max" not in cmd and "--spec-draft-n-max" in cmd
+    monkeypatch.setattr(L, "llama_help_text", lambda b: help_new + "\ndraft-mtp stuff\n")
+    assert L.mtp_flags("x")["max"] == "--spec-draft-n-max"
+
+
 def test_draft_not_enabled_without_improvement(env, monkeypatch):
     client, cfg, home, tmp = env
     h = auth(cfg)

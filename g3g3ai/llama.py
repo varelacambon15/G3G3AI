@@ -234,24 +234,36 @@ def flash_attn_value(binary: str) -> str:
     return "on" if re.search(r"--flash-attn\s+\[on", text) else ""
 
 
+def _help_has(text: str, flag: str) -> bool:
+    """¿El --help lista esta opción como vigente? Debe abrir una línea o un grupo separado por comas
+    (formato de llama.cpp) y la línea no puede marcarla como retirada/deprecada: las versiones nuevas
+    aún mencionan `--draft-max` (y similares) en la línea «the argument has been removed», y elegirla
+    hace salir al servidor con código 1 al cargar con borrador."""
+    rx = re.compile(r"(^|,)\s*" + re.escape(flag) + r"(?![\w-])")
+    for line in text.splitlines():
+        low = line.lower()
+        if "removed" in low or "deprecated" in low:
+            continue
+        if rx.search(line):
+            return True
+    return False
+
+
 def draft_flags(binary: str) -> dict:
     """Opciones de borrador especulativo que el motor realmente tiene (según su --help).
 
     Devuelve {"model", "max", "ngl"} con el nombre real de cada opción; vacío si no admite borrador."""
     text = llama_help_text(binary)
 
-    def has(flag: str) -> bool:
-        return re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", text) is not None
-
     def pick(*names: str) -> str:
-        return next((n for n in names if has(n)), "")
+        return next((n for n in names if _help_has(text, n)), "")
 
     model = pick("--model-draft", "-md")
     if not model:
         return {}
-    out = {"model": model, "max": pick("--draft-max", "--draft-n", "--draft"),
+    out = {"model": model, "max": pick("--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"),
            "ngl": pick("--gpu-layers-draft", "--n-gpu-layers-draft", "-ngld")}
-    if has("--spec-type"):
+    if _help_has(text, "--spec-type"):
         out["spec_type"] = "--spec-type"   # borradores especiales (DSpark): ver build_cmd
     return out
 
@@ -266,12 +278,9 @@ def mtp_flags(binary: str) -> dict:
     if "draft-mtp" not in text:
         return {}
 
-    def has(flag: str) -> bool:
-        return re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", text) is not None
-
-    if not has("--spec-type"):
+    if not _help_has(text, "--spec-type"):
         return {}
-    max_flag = next((n for n in ("--draft-max", "--draft-n", "--draft") if has(n)), "")
+    max_flag = next((n for n in ("--spec-draft-n-max", "--draft-max", "--draft-n", "--draft") if _help_has(text, n)), "")
     return {"spec_type": "--spec-type", "max": max_flag}
 
 
