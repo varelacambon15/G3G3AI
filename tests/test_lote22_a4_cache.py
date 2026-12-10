@@ -82,11 +82,9 @@ def test_dos_turnos_con_adjunto_son_append_only(env, monkeypatch):
 
 # (ii) Un turno con varios pasos de herramientas ---------------------------------------------------------------
 
-@pytest.mark.xfail(strict=False, reason="Hallazgo real pendiente de decisión: el escaneo de programas del PC (pc_apps) "
-                          "termina en segundo plano y entonces run_app y su sección del system prompt entran a mitad "
-                          "de la conversación (el turno siguiente ya no empieza por el anterior y se rompe la caché "
-                          "de prefijo). Congelar el juego de herramientas por conversación o asumir el coste: lo "
-                          "decide el usuario (docs/FASE5_SANDBOX_2026-12-10.md).")
+# Hallazgo a4 RESUELTO (decisión del usuario: opción C): en conversaciones LOCALES el juego de herramientas
+# se congela en el primer turno (server.make_ctx) y pc_apps se calienta al arrancar, así que las peticiones
+# son append-only y la caché de prefijo no se rompe. En la nube sigue siendo dinámico. Este test es la guarda.
 def test_pasos_de_herramientas_son_append_only(env, monkeypatch):
     client, cfg, home, tmp = env
     h = auth(cfg)

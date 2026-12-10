@@ -14,6 +14,18 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-10 — Autonomía Code: a4 resuelto (opción C), obreros que escriben en copia y git_stage/git_commit
+
+Quién: Muse Ember 1.1 (director, OpenCode), por decisión del usuario tras la auditoría («la C, sin perder agilidad ni capacidades»; «sobre el resto, tienes mi ok»). Rama `g3/fusion-0491`, sin publicar hasta suite completa verde. Coste de cuota en todo el trabajo: cero (fakes + lecturas de cuota).
+
+- **Hallazgo a4 resuelto (opción C híbrida)**: en conversaciones con modelo local el juego de herramientas se congela al terminar de construir el contexto (`make_ctx`, ya con subagent/diagnostics/equipo asignados — una foto antes de tiempo dejaba fuera `delegate*`/`diagnose`) y `pcapps` se calienta al arrancar para que `run_app` nazca en el primer turno. En la nube no se congela. Cambiar Agente/Web a mitad vuelve a fijar el juego. El test `test_pasos_de_herramientas_son_append_only` pasa ya sin `xfail` (queda como guarda).
+- **Obreros que escriben (`write_mode=diff`)**: el miembro trabaja en la copia aislada de `subagent` con SU modelo/proveedor (nunca el del Director) y devuelve una propuesta de diff; el Director la aplica con `apply_patch` (conflictos + permiso + deshacer). Quien delega (`can_delegate`) queda fijado a solo-lectura. Verificado de punta a punta con fakes: escribe en la copia → propuesta → aplicar → archivo real, sin tocar el repo antes de aplicar. Limitación conocida: si el modelo del obrero falla por cuota dentro de la copia, el fallo viene como texto (la cadena de respaldo no reintenta la escritura).
+- **Git de escritura local**: `git_stage`/`git_commit` con argv fijo, rutas dentro del repo y mensaje obligatorio, bajo el permiso de comandos («siempre aquí» incluido). El push sigue por `run_command` con su confirmación de publicación. Cazado con test real: la identidad git se toma del repo (config local), no se inventa.
+- **Progreso anidado**: los eventos `member_progress` de un subordinado se reenvían a la UI (rescatado de la sesión posterior de la copia principal, que se detuvo con el anidamiento local×local en bucle; en la tarjeta recomendada el Subdirector va por nube y el timeout de miembro es la red de seguridad — `-np 1` de llama.cpp se mantiene a propósito: partir el contexto entre ranuras costaría agilidad).
+- **Pendiente**: suite completa sobre esta ronda → publicación 0.49.1 (push + tag) → tarjeta «Desarrollo G3 v2» en la versión instalada → siguientes piezas (verificación post-edición, panel git, libro de misión, perfil solo-código, carril rápido de tests, extracción del monolito).
+
+---
+
 ## 2026-12-10 — Pulido Code: «permitir siempre» con aviso fuerte, selector de razonamiento, AGENTS automático y git de lectura
 
 Quién: Muse Ember 1.1 (director, OpenCode) por encargo del usuario («mayor autonomía, menor coste», revisión de bugs antes de publicar). Rama `g3/fusion-0491`, **sin publicar** y sin gastar cuota de ningún proveedor (solo análisis estático, tests con servidor falso y lecturas gratuitas de cuotas/modelos de la instancia instalada).
