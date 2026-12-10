@@ -14,6 +14,27 @@ el hilo sin leer la transcripción.
 
 ---
 
+## 2026-12-10 — Cierre 0.49.0-pre: CI verde, tag y release publicadas (Fases 6-7)
+
+Quién: Z (agente del sandbox Linux, con autorización del usuario). Rama `g3/plantillas-a`,
+remoto en `abf7c0c`. Detalle completo: `docs/RELEVO_FASE6-7_2026-12-10.md`.
+
+- **Se empujaron al remoto los 10 commits del sandbox** (P6, P8, P9, P10, P11, P12, 3 ajustes del
+  RC y cierre de la Fase 5 con `tests_fase5.tsv` en 43/43 OK) más 1 de docs.
+- **P10 (`65eca9f`) era la corrección del rojo del CI**: `6ac533c` leía `ctx.state.get("todos")`
+  sin comprobar `state` (rutas OpenAI y Anthropic de `providers.py`); los fakes sin `state`
+  reventaban. Con el push, el job `tests` pasó de failure (runs 183-185) a **success**.
+- **CI verde completo**: run de rama `48496775146` (5 jobs) y run del tag `48505242817`
+  (6 jobs, incluido `release`).
+- **Tag `v0.49.0-pre`** → `abf7c0c` y **release «G3 0.49.0»** publicada (2026-12-10T09:15:47Z,
+  `prerelease: true`, 5 assets: Setup Windows 154 MB, portable Windows 838 MB, Linux 271 MB,
+  macOS 182 MB, APK 0,1 MB). El updater no la ofrece (correcto: `releases/latest` sigue en 0.45.0).
+- **Pendiente vivo**: selector de razonamiento en el chat (petición del usuario), decisión de
+  diseño del hallazgo a4 (append-only/pc_apps, xfail), datos del usuario (MTP, DSpark, correo),
+  encargos 22-26/28 y 31, y el `git pull` del usuario en Windows (su copia quedó en `91b1111`).
+
+---
+
 ## 2026-12-09 — Plantillas B/C, failover por cuota, cuota de Command Code, panel «Equipo» y varios chats a la vez (pre-release 0.49.0)
 
 Quién: Muse Ember 1.1 (director) con el equipo «Desarrollo G3» (obreros Flash de Command Code;
