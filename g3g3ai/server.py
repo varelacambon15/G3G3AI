@@ -3135,9 +3135,12 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             run_files = Files(cfg, write_override=pcfg["folders"])
         project = db.get_project(conv["project_id"]) if conv.get("project_id") else None
         profile_temp = pcfg.get("temperature") if pcfg else None
+        # Razonamiento por mensaje: el selector del chat («+» → Razonamiento) gana al ajuste global solo en este envío.
+        _effort = str(body.get("reasoning_effort") or "").lower()
         opts = {"temperature": body.get("temperature", profile_temp if profile_temp is not None else cfg["temperature"]),
                 "max_tokens": body.get("max_tokens", cfg["max_tokens"]),
-                "reasoning_effort": cfg.get("reasoning_effort", "low")}
+                "reasoning_effort": _effort if _effort in ("low", "medium", "high", "auto")
+                else cfg.get("reasoning_effort", "low")}
         denied_log: list[dict] = []   # acciones que la tarea sin supervisión denegó por falta de permiso
 
         def memory_for(chosen_pid: str) -> bool:
@@ -3469,11 +3472,16 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                     return ctx, fz["text"]
             mem_text = memory.prompt() if memory_for(cpid) else ""
             proj_text = ""
-            if project:
+            if project or conv.get("workdir"):
                 # Presupuesto: ~30 % del contexto en los modelos locales; 80 000 caracteres en las APIs
                 n_ctx = int((llama.params or {}).get("ctx") or 8192)
                 budget = int(n_ctx * 0.3 * 3) if cpid == LOCAL_PROVIDER else 80_000
-                proj_text = await asyncio.to_thread(projects.context, project, files, budget)
+                if project:
+                    proj_text = await asyncio.to_thread(projects.context, project, files, budget)
+                # AGENTS.md / HANDOFF.md de la carpeta de trabajo: lo primero que hay que saber del proyecto
+                notes = await asyncio.to_thread(projects.notes_text, conv.get("workdir"), files, budget)
+                if notes:
+                    proj_text = (proj_text + "\n" + notes) if proj_text else notes
             skills_text = ""
             if ctx and "skill" in ctx.names():
                 sk = plugins.skills()

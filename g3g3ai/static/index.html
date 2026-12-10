@@ -164,6 +164,16 @@
                         <span><b>Equipo</b><small id="conv-team-hint">Miembros en los que delega este chat</small></span>
                         <select id="conv-team-select" title="Equipo del chat" aria-label="Equipo del chat"></select>
                       </div>
+                      <div class="switch-row">
+                        <span><b>Razonamiento</b><small>Sólo para el próximo mensaje; gana al ajuste general</small></span>
+                        <select id="reasoning-select" title="Esfuerzo de razonamiento para el próximo mensaje" aria-label="Esfuerzo de razonamiento">
+                          <option value="">Según ajustes</option>
+                          <option value="low">Bajo (consume menos)</option>
+                          <option value="medium">Medio</option>
+                          <option value="high">Alto (más lento, más caro)</option>
+                          <option value="auto">Sin freno</option>
+                        </select>
+                      </div>
                       <button id="temp-btn"><span class="ico" data-icon="lock"></span> Chat temporal</button>
                       <button id="system-btn"><span class="ico" data-icon="doc"></span> Instrucciones y carpeta del proyecto</button>
                     </div>

@@ -281,6 +281,18 @@ ALL_SPECS = {
                             "ignore_case": {"type": "boolean"},
                             "context": {"type": "integer", "description": "Líneas de contexto alrededor (0-5)"},
                             "max_results": {"type": "integer", "description": "Por defecto 100, máximo 500"}}, ["pattern"])),
+    "git_status": ("Estado del repositorio git de la carpeta de trabajo (rama y archivos modificados/sin seguir). "
+                   "Solo lectura. Úsala antes de editar o commitear para saber qué hay pendiente.",
+                    _schema({"path": {"type": "string", "description": "Carpeta del repo (opcional; por defecto la de trabajo)"}})),
+    "git_diff": ("Diff git (solo lectura): por defecto el resumen (--stat) de los cambios frente a HEAD; "
+                 "con «staged»: true, lo preparado para commit; con «path», el parche completo de ese archivo o carpeta.",
+                    _schema({"path": {"type": "string", "description": "Archivo o carpeta dentro del repo (opcional)"},
+                             "staged": {"type": "boolean", "description": "Mirar lo del índice (preparado) en vez de todo HEAD" }})),
+    "git_log": ("Últimos commits del repo (una línea por commit, con las ramas/tags). Solo lectura.",
+                 _schema({"n": {"type": "integer", "description": "Cuántos commits (por defecto 20, máximo 100)"},
+                          "path": {"type": "string", "description": "Carpeta del repo (opcional)"}})),
+    "git_branch": ("Ramas del repositorio git (locales y remotas; la actual marcada). Solo lectura.",
+                    _schema({"path": {"type": "string", "description": "Carpeta del repo (opcional)"}})),
     "project_search": ("Busca dentro de los documentos del proyecto de esta conversación (PDF, Word, Excel, texto…). "
                        "Devuelve los fragmentos más relevantes con su archivo y su página. Úsala cuando los documentos "
                        "sean grandes y no quepan enteros en el contexto; cita el resultado como «(archivo, pág. N)».",
@@ -1047,6 +1059,8 @@ class ToolContext:
         plan = self.perm_mode == "plan"  # modo Plan: sólo lectura
         if self.agent:
             out += ["list_dir", "read_file", "read_table", "search_files", "grep_files", "compare_dirs", "todo_write", "system_info", "attach_file"]
+            if self.workdir():
+                out += ["git_status", "git_diff", "git_log", "git_branch"]   # repo git: solo lectura, sin shell
             if getattr(self, "project_search", None):
                 out.append("project_search")
             if not plan and self.mode("write_file") != "off" and self.files.write_roots:
@@ -1957,6 +1971,8 @@ class ToolContext:
             else:
                 out += [f"{m['path']}:{m['line']}: {m['text'].strip()[:240]}" for m in r["results"]]
             return "\n".join(out)
+        if name in ("git_status", "git_diff", "git_log", "git_branch"):
+            return self._git(name, a)
         if name == "open_file":
             p = self.files.resolve(a["path"])   # sólo carpetas visibles
             if not p.is_file():
@@ -3116,6 +3132,65 @@ class ToolContext:
                     f"{', '.join(skipped)}. Revísalos y aplica a mano lo necesario o vuelve a lanzar el ayudante.")
         return out
 
+    def _git(self, kind: str, a: dict) -> str:
+        """Git de solo lectura con argv fijo (sin shell): status, diff, log y branch del repo de la carpeta.
+
+        Escribir en git (add/commit/push) sigue yendo por run_command, con sus permisos y confirmaciones;
+        aquí no hay nada que pueda modificar el repositorio ni sacar datos a la red.
+        """
+        import shutil
+        git = shutil.which("git")
+        if not git:
+            return "Error: git no está instalado en este equipo."
+        try:
+            _p = self.files.resolve(a.get("path")) if a.get("path") else self.workdir()
+        except FileAccessError as e:
+            return f"Error: {e}"
+        cwd = _p if _p.is_dir() else _p.parent   # «path» puede ser un archivo (p. ej. el del diff)
+
+        def run(args: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
+            return subprocess.run([git, "-C", str(cwd), *args], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout)
+
+        try:
+            chk = run(["rev-parse", "--is-inside-work-tree"])
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"Error al ejecutar git: {e}"
+        if chk.returncode != 0 or chk.stdout.strip() != "true":
+            return f"«{cwd}» no es un repositorio git (o no se pudo comprobar)."
+        if kind == "git_status":
+            args = ["status", "--porcelain=v1", "-b"]
+        elif kind == "git_branch":
+            args = ["branch", "-a"]
+        elif kind == "git_log":
+            n = max(1, min(int(a.get("n") or 20), 100))
+            args = ["log", f"-{n}", "--oneline", "--decorate"]
+        else:  # git_diff
+            base = "--cached" if a.get("staged") else "HEAD"
+            args = ["diff", base]
+            if a.get("path"):
+                try:
+                    root = Path(run(["rev-parse", "--show-toplevel"]).stdout.strip())
+                    rel = self.files.resolve(a["path"]).relative_to(root)
+                except (OSError, subprocess.TimeoutExpired, ValueError, FileAccessError) as e:
+                    return f"Error: la ruta del diff debe estar dentro del repositorio ({e})."
+                args += ["--", str(rel)]
+            else:
+                args.append("--stat")
+        try:
+            r = run(args)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"Error al ejecutar git: {e}"
+        if r.returncode != 0:
+            return f"Error git ({kind}): {(r.stderr or r.stdout).strip()[:600]}"
+        out = (r.stdout or "").strip()
+        if not out:
+            return "(sin salida: nada que mostrar)" if kind != "git_status" else "Repositorio limpio (sin cambios)."
+        if len(out) > 8000:
+            out = out[-8000:]
+            return "[… diff recortado: usa git_diff con «path» para un archivo concreto …]\n" + out
+        return out
+
     @staticmethod
     def _open_default(p: Path) -> None:
         """Abre un archivo con el programa predeterminado del sistema (os.startfile en Windows)."""
@@ -3638,9 +3713,15 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                     must_ask = ctx._doc_path(args.get("path")).exists()
                 except FileAccessError:
                     pass
-            if must_ask and not strong and name in ctx.session_allow:
+            # «Permitir siempre aquí» (por herramienta y conversación) también cubre los avisos fuertes
+            # normales (sudo, abrir un programa, editar fuera de las carpetas…): el usuario lo eligió a
+            # sabiendas en este chat. No cubre lo protegido/sensible/destructivo (abajo se vuelve a preguntar)
+            # ni los avisos de coste, que se confirman uno a uno.
+            hard = any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON, DESTRUCTIVE_REASON)) for w in strong)
+            costly = any("costar dinero" in str(w) for w in strong)
+            if must_ask and not costly and name in ctx.session_allow:
                 must_ask = False
-            if any(str(w).startswith((PROTECTED_REASON, SENSITIVE_REASON, DESTRUCTIVE_REASON)) for w in strong):
+            if hard:
                 must_ask = True  # rutas protegidas o acciones sensibles del navegador: se pregunta SIEMPRE
                 # (anula auto, «Control total», reglas y «permitir siempre»; borrar carpetas enteras tampoco se da por bueno)
             pub = publish_reason(name, args) if ctx.cfg["publish_confirm"] else None
@@ -3664,7 +3745,8 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 APPROVAL_INFO[aid] = {"id": aid, "name": name, "args": args, "cid": getattr(ctx, "source", None),
                                       "ts": time.time()}
                 yield {"type": "approval", "id": aid, "name": name, "args": args, "diff": ctx.preview(name, args),
-                       "warnings": strong + soft, "dangerous": bool(strong), "can_always": not strong,
+                       "warnings": strong + soft, "dangerous": bool(strong),
+                       "can_always": not hard and not costly,
                        "can_rule": name == "run_command" and not strong,
                        "can_trust": not ctx.cfg["commands_trusted"] and not strong and name in (WRITE_TOOLS | COMMAND_TOOLS),
                        "sandboxed": ctx.sandboxed if name == "run_command" else None,
@@ -3676,7 +3758,7 @@ async def tool_events(ctx: ToolContext, name: str, raw_args, sink: list[str]) ->
                 finally:
                     PENDING.pop(aid, None)
                     APPROVAL_INFO.pop(aid, None)
-                if answer == "always" and not strong:
+                if answer == "always" and not hard and not costly:
                     ctx.session_allow.add(name)
                     if ctx.on_allow:                      # se guarda en la conversación (sobrevive a un reinicio)
                         ctx.on_allow(name)

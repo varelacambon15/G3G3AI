@@ -760,6 +760,15 @@ $("#conv-team-select")?.addEventListener("change", async (e) => {
 });
 $("#plus-btn")?.addEventListener("click", () => { fillConvTeamSelect(); });
 
+// --- Razonamiento solo para el próximo mensaje (menú «+») --------------------------------------------
+// Como «Pensar»: vale para un envío y vuelve a «Según ajustes» al enviar (si el envío falla antes de
+// salir, chat.js lo restaura). El servidor lo valida (low/medium/high/auto) y gana al ajuste global.
+function syncReasoningSelect() {
+  const sel = $("#reasoning-select");
+  if (sel) sel.value = S.reasoningOnce || "";
+}
+$("#reasoning-select")?.addEventListener("change", (e) => { S.reasoningOnce = e.target.value || ""; });
+
 $("#team-enabled").addEventListener("change", (e) => { if (TEAM.data) { TEAM.data.enabled = e.target.checked; TEAM.dirty = true; drawTeam(); } });
 $("#team-save").addEventListener("click", async () => {
   const bad = TEAM.data.members.filter((m) => teamProblem(m.model));

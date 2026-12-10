@@ -30,6 +30,39 @@ def doc_text(files, path: str) -> str:
     return _cache[key]
 
 
+def notes_text(workdir: str | None, files, budget_chars: int) -> str:
+    """AGENTS.md (entero, acotado) y el principio de HANDOFF.md de la carpeta de trabajo, si existen.
+
+    Es lo primero que un agente de código debe saber de un proyecto (convenciones, trampas, estado):
+    se inyecta solo, sin que el usuario tenga que adjuntar los archivos a mano. Respeta las carpetas
+    permitidas (files.resolve) y el presupuesto; un archivo ilegible no impide el turno.
+    """
+    if not workdir:
+        return ""
+    parts: list[str] = []
+    left = max(0, budget_chars)
+    for name, cap in (("AGENTS.md", 6000), ("HANDOFF.md", 3000)):
+        if left <= 200:
+            break
+        try:
+            p = files.resolve(str(Path(workdir) / name))
+            if not p.is_file():
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001  (fuera de las carpetas permitidas o ilegible: se omite en silencio)
+            continue
+        text = text.strip()
+        if not text:
+            continue
+        take = min(len(text), cap, left)
+        cuts = "\n…(recortado: usa read_file para el resto)" if len(text) > take else ""
+        parts.append(f"### {name}\n```\n{text[:take]}{cuts}\n```")
+        left -= take + 200
+    if not parts:
+        return ""
+    return "\n## Notas del proyecto (AGENTS.md / HANDOFF.md)\n" + "\n".join(parts)
+
+
 def context(project: dict, files, budget_chars: int) -> str:
     out = [f"# Proyecto: {project['name']}",
            "Esta conversación pertenece a este proyecto. Ten en cuenta sus instrucciones y documentos en todas tus respuestas."]

@@ -415,6 +415,7 @@ const S = {
   view: "chat", convId: null, conv: null, providers: [], models: {}, attachments: [],
   streaming: null, status: null, settings: null, filesPath: "", pickerPath: "", system: undefined,
   convTeam: "",   // equipo elegido para esta conversación ("" = el de su proyecto o el general)
+  reasoningOnce: "",   // esfuerzo de razonamiento solo para el próximo mensaje ("" = el ajuste general)
   hubRepoOpen: null,
 };
 

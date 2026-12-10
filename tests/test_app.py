@@ -341,7 +341,13 @@ def test_blocked_command_never_runs_and_always_allow(env):
         assert any(e["type"] == "approval" for e in evs) and "uno" in res
         evs, res = await run("echo dos")  # ya no pregunta
         assert not any(e["type"] == "approval" for e in evs) and "dos" in res
-        evs, res = await run("sudo echo tres", "always")  # peligroso: pregunta siempre, sin «siempre»
+        ctx.session_allow.clear()  # el «siempre» de echo cubría también sudo: se parte de cero para este caso
+        evs, res = await run("sudo echo tres", "always")  # aviso fuerte normal: «siempre aquí» sí se puede conceder
+        ap = next(e for e in evs if e["type"] == "approval")
+        assert ap["dangerous"] and ap["can_always"]
+        evs, res = await run("sudo echo cuatro")  # ya concedido en este chat: no vuelve a preguntar
+        assert not any(e["type"] == "approval" for e in evs)  # (en Windows sudo ni siquiera llega a correr)
+        evs, res = await run("rm -rf ./carpeta_prueba", "no")  # destructivo: pregunta siempre, sin «siempre»
         ap = next(e for e in evs if e["type"] == "approval")
         assert ap["dangerous"] and not ap["can_always"]
     asyncio.run(main())

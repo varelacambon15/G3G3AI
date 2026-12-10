@@ -535,6 +535,7 @@ async function openConversation(id, focusMsg, q) {
   }
   if (typeof syncProfileSelect === "function") syncProfileSelect(S.conv.profile);
   if (typeof syncConvTeam === "function") syncConvTeam(S.conv.team_id || "");
+  S.reasoningOnce = ""; if (typeof syncReasoningSelect === "function") syncReasoningSelect();
   S.workdir = undefined;
   S.projectId = S.conv.project_id || null;
   renderTempBanner();
@@ -565,6 +566,7 @@ function newChat() {
   loadDraft(null);
   if (typeof syncProfileSelect === "function") syncProfileSelect(null);
   if (typeof syncConvTeam === "function") syncConvTeam("");
+  S.reasoningOnce = ""; if (typeof syncReasoningSelect === "function") syncReasoningSelect();
   renderMessages(); refreshChanges(); loadConversations(); closeSide(); $("#top-title").textContent = ""; loadQueue();
   renderTempBanner();
   S.prewarmKey = null; schedulePrewarm();               // modelo local: lee ya instrucciones y herramientas
@@ -2037,12 +2039,16 @@ async function send(text, attachments, isContinue = false, attach = null) {
     },
   };
   const thinkSent = S.thinkOnce;   // para devolvérselo al botón si el envío falla antes de empezar
+  const reasoningSent = S.reasoningOnce || "";
   try {
     const body = { conversation_id: S.convId, message: text, attachments, provider, model,
       use_tools: $("#tools-toggle").checked, continue: isContinue,
       mode: $("#mode-select").value, ...thinkBody() };
     S.thinkOnce = null;   // «Pensar» era sólo para este mensaje: se apaga al enviarlo
     syncThinkBtn();
+    if (S.reasoningOnce) body.reasoning_effort = S.reasoningOnce;
+    S.reasoningOnce = "";   // el esfuerzo elegido era sólo para este mensaje: vuelve a «Según ajustes»
+    if (typeof syncReasoningSelect === "function") syncReasoningSelect();
     body.profile = typeof profileValue === "function" ? profileValue() : null;
     if (S.workdir !== undefined) body.workdir = S.workdir;
     if (S.system !== undefined) body.system = S.system;
@@ -2091,6 +2097,7 @@ async function send(text, attachments, isContinue = false, attach = null) {
       if (attachments.length) renderAttachments();
       if (thinkSent !== null) S.thinkOnce = thinkSent;   // tampoco llegó a salir: el botón vuelve a su estado
       syncThinkBtn();
+      if (reasoningSent) { S.reasoningOnce = reasoningSent; if (typeof syncReasoningSelect === "function") syncReasoningSelect(); }
       syncSendButton();
     }
     if (!here && live.temp && live.conv) discardTemp(live.conv);   // temporal que terminó fuera de la vista: se borra
