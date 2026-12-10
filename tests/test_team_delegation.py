@@ -15,12 +15,14 @@ from test_team import _put_team, _chat, _results  # noqa: F401
 def test_clean_filters_delegates():
     """delegates se normaliza: sin uno mismo, sin nombres que no son miembros y sin duplicados."""
     t = team.clean({"enabled": True, "members": [
-        {"name": "Sub", "model": "x::y", "can_delegate": True,
+        {"name": "Sub", "model": "x::y", "can_delegate": True, "write_mode": "diff",
          "delegates": ["Obrero", "Sub", "Fantasma", "obrero"]},
-        {"name": "Obrero", "model": "x::z", "can_delegate": True, "delegates": ["Fantasma"]}]})
+        {"name": "Obrero", "model": "x::z", "can_delegate": True, "write_mode": "diff", "delegates": ["Fantasma"]}]})
     sub, obr = t["members"]
     assert sub["can_delegate"] is True and sub["delegates"] == ["Obrero"]
     assert obr["can_delegate"] is False and obr["delegates"] == []  # sin subordinados válidos no delega
+    assert sub["write_mode"] == "none"   # quien delega coordina: no escribe ni en copia
+    assert obr["write_mode"] == "diff"
     assert team.MAX_DEPTH == 2
 
 
@@ -118,6 +120,8 @@ def test_git_tools_solo_lectura(env, tmp_path):
     repo = home / "repo"   # dentro de las carpetas del fixture (si no, workdir() se redirige a la raíz permitida)
     repo.mkdir()
     _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")   # identidad local del repo (sin esto, git_commit no puede commitear)
+    _git(repo, "config", "user.name", "t")
     (repo / "a.txt").write_text("hola\n", encoding="utf-8")
     _git(repo, "add", "a.txt")
     _git(repo, "commit", "-qm", "inicial")
@@ -131,11 +135,72 @@ def test_git_tools_solo_lectura(env, tmp_path):
         lg = await ctx.run("git_log", {})
         br = await ctx.run("git_branch", {})
         fuera = await ctx.run("git_status", {"path": str(tmp_path)})
-        return st, df, lg, br, fuera
+        staged = await ctx.run("git_stage", {"paths": [str(repo / "a.txt")]})
+        st2 = await ctx.run("git_status", {})
+        cm = await ctx.run("git_commit", {"message": "segundo cambio"})
+        cm_vacio = await ctx.run("git_commit", {"message": "  "})
+        lg2 = await ctx.run("git_log", {})
+        st3 = await ctx.run("git_status", {})
+        mal = await ctx.run("git_stage", {"paths": [str(tmp_path / "x.txt")]})
+        return st, df, lg, br, fuera, staged, st2, cm, cm_vacio, lg2, st3, mal
 
-    st, df, lg, br, fuera = asyncio.run(main())
+    st, df, lg, br, fuera, staged, st2, cm, cm_vacio, lg2, st3, mal = asyncio.run(main())
     assert "a.txt" in st and "Error" not in st, st
     assert "hola2" in df and "+hola2" in df, df
     assert "inicial" in lg, lg
     assert br.strip(), br
     assert "no es un repositorio" in fuera or "Acceso denegado" in fuera, fuera  # fuera de roots: ni se intenta
+    assert "a.txt" in staged and "a.txt" in st2, (staged, st2)      # preparado: el índice lo marca
+    assert "segundo cambio" in cm and "segundo cambio" in lg2, (cm, lg2)
+    assert cm_vacio.startswith("Error"), cm_vacio                    # sin mensaje no hay commit
+    assert "a.txt" not in st3, st3                                   # árbol limpio tras commitear
+    assert "fuera del repositorio" in mal, mal                       # nada de fuera del repo
+
+
+def test_obrero_escribe_en_copia_y_queda_propuesta(env, monkeypatch):
+    """Un obrero con write_mode=diff escribe en la copia aislada con SU modelo; el repo real no se toca
+    hasta que el Director aplica la propuesta con apply_patch (que comprueba conflictos)."""
+    import re
+    client, cfg, home, tmp = env
+    h = auth(cfg)
+    _put_team(client, h, [
+        {"name": "Programador", "role": "Coordina", "model": "local::sub", "tools": "read",
+         "can_delegate": True, "delegates": ["Obrero"]},
+        {"name": "Obrero", "role": "Programa", "model": "local::obr", "tools": "none", "write_mode": "diff"}])
+    load_model(client, h)
+    from g3g3ai import server as S
+    from g3g3ai.tools import tool_events
+    orig = S.chat_stream
+
+    def fake(provider, name, msgs, opts, ctx=None):
+        if name == "sub":
+            async def gen():
+                sink: list[str] = []
+                async for _ in tool_events(ctx, "team_delegate", {"member": "Obrero", "task": "crea nuevo.txt"}, sink):
+                    pass
+                yield {"type": "content", "text": sink[-1] if sink else "SIN RESULTADO"}
+            return gen()
+        if name == "obr":
+            async def gen():
+                sink: list[str] = []
+                path = str(ctx.workdir() / "nuevo.txt")
+                async for _ in tool_events(ctx, "write_file", {"path": path, "content": "hola obrero"}, sink):
+                    pass
+                yield {"type": "content", "text": f"escribí en la copia: {sink[-1] if sink else 'SIN RESULTADO'}"}
+            return gen()
+        return orig(provider, name, msgs, opts, ctx)
+
+    monkeypatch.setattr(S, "chat_stream", fake)
+    evs = _chat(client, h, "pregunta al programador")
+    res = _results(evs, "team_delegate")
+    assert res, res
+    m = re.search(r"Propuesta ([A-Za-z0-9_-]+)", res[0])
+    assert m and "nuevo.txt" in res[0], res[0]                 # propuesta con diff, no cambio aplicado
+    assert not (home / "nuevo.txt").exists()                   # el repo real sigue intacto
+    pid = m.group(1)
+    cid = next(e["conversation_id"] for e in evs if e["type"] == "start")   # la propuesta vive en la conversación
+    client.app.state.db.add_conv_allow(cid, "apply_patch")   # «siempre aquí» para aplicar (si no, pide permiso y bloquea el SSE del test)
+    client.app.state.session_allow.setdefault(cid, set()).add("apply_patch")   # y en memoria (el turno 1 ya cargó el conjunto vacío)
+    sse(client.post("/api/chat", headers=h, json={
+        "message": f"aplica la propuesta {pid}", "conversation_id": cid, "use_tools": True}))
+    assert (home / "nuevo.txt").read_text(encoding="utf-8") == "hola obrero"

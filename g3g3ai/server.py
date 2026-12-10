@@ -443,6 +443,10 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                 pass   # modelo dividido sin todas sus partes: arranca sin él (la lista de modelos lo explica)
         sync.start()
         cloud.start()
+        try:
+            pcapps.cached(cfg)   # escaneo de programas en segundo plano desde el arranque: run_app ya está en el primer turno
+        except Exception:  # noqa: BLE001
+            log.debug("pcapps: no se pudo calentar el escaneo de programas", exc_info=True)
         # Instancia única por carpeta de datos: dos procesos con el mismo DATA_DIR duplicarían tareas.
         if tasks_mod.acquire_instance_lock():
             scheduler.start()
@@ -3345,6 +3349,13 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                         return None
 
                     async def call(pid: str, model: str) -> tuple[str, dict]:
+                        if m.get("write_mode") == "diff" and getattr(tc, "subagent", None):
+                            # Obrero que escribe: copia aislada con SU modelo (run_subagent parametrizado por pid/modelo
+                            # del miembro); el resultado es una propuesta de diff para el Director, nunca un cambio directo.
+                            # Ojo: run_subagent no lanza por cuota (lo devuelve como texto), así que si este modelo se queda
+                            # sin cuota, la cadena de respaldo no reintenta el trabajo de escritura (sí el de solo lectura).
+                            report = await run_subagent(task, True, _pid=pid, _model=model, _tc=tc)
+                            return report, {"in": 0, "out": 0, "cost": 0.0, "reported": True}
                         sub = None
                         if m["tools"] in ("read", "mail") or (m.get("can_delegate") and m.get("delegates")):
                             # Sólo lectura y con las mismas carpetas que el director ve en esta conversación.
@@ -3391,6 +3402,8 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
                                     usage["reported"] = True
                             elif ev["type"] == "tool_call":
                                 progress(team.tool_phrase(ev.get("name", ""), ev.get("args")), tool=ev.get("name"))
+                            elif ev["type"] == "member_progress":
+                                emit_progress(dict(ev))   # progreso de un subordinado (Subdirector delegando): se reenvía tal cual a la UI
                         return text, usage
 
                     async def once(pid: str, model: str) -> tuple[str, dict]:
@@ -3450,6 +3463,19 @@ def create_app(cfg: Config | None = None, data_dir: Path | None = None, port: in
             if chosen_pid == LOCAL_PROVIDER:  # ~1/4 del contexto (en tokens ≈ 4 caracteres) como máximo por resultado
                 n_ctx = int((llama.params or {}).get("ctx") or 8192)
                 tc.result_limit = max(3000, n_ctx)
+            # Conversación LOCAL: el juego de herramientas se fija al crear el contexto (ya completo, con
+            # subagent/diagnostics/equipo asignados) y no crece después: una detección tardía —pc_apps en
+            # segundo plano— rompía la caché de prefijo y obligaba a releer todo el historial (con el escaneo
+            # calentado al arrancar, run_app ya nace en el primer turno). En la nube NO se congela: manda la
+            # capacidad inmediata. Cambiar Agente/Web a mitad vuelve a fijar el juego (la releectura la paga
+            # la acción del usuario, no un proceso en segundo plano).
+            if cid and chosen_pid == LOCAL_PROVIDER and not prewarm:
+                _flags = [bool(agent), bool(tc.web)]
+                _snap = tc.state.get("frozen_tools")
+                if not _snap or _snap.get("flags") != _flags:
+                    _snap = {"names": list(tc.names()), "flags": _flags}
+                    tc.state["frozen_tools"] = _snap
+                tc.frozen_names = list(_snap["names"])
             return tc
 
         async def turn_system(cpid: str, cmodel: str, shown: str):

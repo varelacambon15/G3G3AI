@@ -105,7 +105,7 @@ def _zip_members(zname: str, data: bytes, max_total: int = 500_000_000) -> list[
         return [(zname, data)]
     return out
 PARALLEL_TOOLS = {"team_delegate", "delegate", "delegate_edit", "list_dir", "read_file", "read_table", "search_files", "grep_files", "web_search", "fetch_url"}
-COMMAND_TOOLS = {"run_command", "run_app", "build_exe"}
+COMMAND_TOOLS = {"run_command", "run_app", "build_exe", "git_stage", "git_commit"}
 WEB_TOOLS = {"web_search", "fetch_url"}
 MEMORY_TOOLS = {"memory_save", "memory_delete"}
 # Un aviso fuerte que empieza por esto obliga a preguntar SIEMPRE: tocar rutas protegidas (claves, contraseñas,
@@ -293,6 +293,14 @@ ALL_SPECS = {
                           "path": {"type": "string", "description": "Carpeta del repo (opcional)"}})),
     "git_branch": ("Ramas del repositorio git (locales y remotas; la actual marcada). Solo lectura.",
                     _schema({"path": {"type": "string", "description": "Carpeta del repo (opcional)"}})),
+    "git_stage": ("Prepara archivos para el próximo commit (git add de rutas concretas dentro del repo). "
+                  "Sigue el permiso de comandos (Preguntar/Automático) y no publica nada fuera. "
+                  "Pide antes git_status para saber qué hay pendiente y usa rutas explícitas.",
+                   _schema({"paths": {"type": "array", "items": {"type": "string"},
+                                       "description": "Archivos o carpetas del repo a preparar (explícitos, no vacío)"}}, ["paths"])),
+    "git_commit": ("Crea un commit local con lo preparado (git_stage antes). No publica fuera: el push sigue "
+                   "yendo por run_command, con su confirmación de publicación. Sigue el permiso de comandos.",
+                    _schema({"message": {"type": "string", "description": "Mensaje del commit (obligatorio, breve y claro)"}}, ["message"])),
     "project_search": ("Busca dentro de los documentos del proyecto de esta conversación (PDF, Word, Excel, texto…). "
                        "Devuelve los fragmentos más relevantes con su archivo y su página. Úsala cuando los documentos "
                        "sean grandes y no quepan enteros en el contexto; cita el resultado como «(archivo, pág. N)».",
@@ -763,6 +771,7 @@ class ToolContext:
         self.vision = False             # ¿el modelo de este chat ve imágenes? (lo fija el servidor)
         # Herramientas que el usuario permitió «siempre» en esta conversación
         self.session_allow = session_allow if session_allow is not None else set()
+        self.frozen_names: list[str] | None = None   # techo fijado por conversación (locales: ver server.make_ctx)
         # El servidor lo usa para persistir ese «permitir siempre aquí» en la conversación (sobrevive reinicios)
         self.on_allow = on_allow
         # Estado de la conversación: archivos leídos (para exigir leer antes de editar) y plan de la tarea
@@ -1073,6 +1082,8 @@ class ToolContext:
                 out.append("show_images")   # fotos en el chat (Wikipedia/Wikimedia); sólo con Agente
             if not plan and self.mode("run_command") != "off" and (not self.auto_all or self.sandboxed):
                 out.append("run_command")
+                if self.workdir():
+                    out += ["git_stage", "git_commit"]   # git local con permiso de comandos (el push sigue por run_command)
                 from .devtools import devenv_python
                 if devenv_python(self.cfg):
                     out.append("build_exe")
@@ -1130,6 +1141,9 @@ class ToolContext:
             out = self._relevant(out)
         if self.profile == "small":  # modelos pequeños: pocas herramientas, para que acierten al elegir
             out = [n for n in out if n in profiles.SMALL_TOOLS or n.startswith("mcp__")]
+        if self.frozen_names is not None:   # conversación local congelada: nunca aparecen herramientas nuevas a mitad
+            _keep = set(self.frozen_names)
+            out = [n for n in out if n in _keep]
         return out
 
     def _spec(self, n: str) -> tuple[str, dict]:
@@ -1973,6 +1987,8 @@ class ToolContext:
             return "\n".join(out)
         if name in ("git_status", "git_diff", "git_log", "git_branch"):
             return self._git(name, a)
+        if name in ("git_stage", "git_commit"):
+            return self._git_write(name, a)
         if name == "open_file":
             p = self.files.resolve(a["path"])   # sólo carpetas visibles
             if not p.is_file():
@@ -3190,6 +3206,59 @@ class ToolContext:
             out = out[-8000:]
             return "[… diff recortado: usa git_diff con «path» para un archivo concreto …]\n" + out
         return out
+
+    def _git_write(self, kind: str, a: dict) -> str:
+        """git_stage/git_commit locales con argv fijo (sin shell). Nada sale a la red: el push sigue
+        por run_command, donde la confirmación de publicación ya existe (publish_reason)."""
+        import shutil
+        git = shutil.which("git")
+        if not git:
+            return "Error: git no está instalado en este equipo."
+        cwd = self.workdir()
+
+        def run(args: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
+            return subprocess.run([git, "-C", str(cwd), *args], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout)
+
+        try:
+            chk = run(["rev-parse", "--is-inside-work-tree"])
+            root = Path(run(["rev-parse", "--show-toplevel"]).stdout.strip()).resolve() if chk.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"Error al ejecutar git: {e}"
+        if chk.returncode != 0 or chk.stdout.strip() != "true" or root is None:
+            return f"«{cwd}» no es un repositorio git (o no se pudo comprobar)."
+        if kind == "git_stage":
+            paths = a.get("paths") or []
+            if not isinstance(paths, list) or not paths or len(paths) > 50:
+                return "Error: indica una lista de rutas concretas a preparar (1-50)."
+            rels = []
+            for p in paths:
+                try:
+                    rels.append(str(self.files.resolve(str(p)).relative_to(root)))
+                except (FileAccessError, ValueError):
+                    return f"Error: «{p}» está fuera del repositorio; solo se prepara lo que está dentro."
+            try:
+                r = run(["add", "--", *rels])
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return f"Error al ejecutar git: {e}"
+            if r.returncode != 0:
+                return f"Error git (add): {(r.stderr or r.stdout).strip()[:600]}"
+            st = run(["status", "--porcelain=v1", "-b"])
+            out = (st.stdout or "").strip()
+            return ("Preparado para commit.\n" + out[:4000]) if out else "Preparado para commit (sin cambios pendientes)."
+        msg = " ".join(str(a.get("message") or "").split())
+        if not msg:
+            return "Error: el commit necesita un mensaje (parámetro «message»)."
+        if len(msg) > 500:
+            msg = msg[:500]
+        try:
+            r = run(["commit", "-m", msg])
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"Error al ejecutar git: {e}"
+        if r.returncode != 0:
+            return f"Error git (commit): {(r.stderr or r.stdout).strip()[:600]}"
+        head = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else "Commit creado."
+        return f"{head}\n(Commit local creado; para publicar fuera usa run_command con git push, que pide confirmación.)"
 
     @staticmethod
     def _open_default(p: Path) -> None:

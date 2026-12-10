@@ -691,6 +691,9 @@ function drawTeamEditor() {
       ["read", "Leer archivos, web y correo (sin modificar nada)"],
       ["mail", "Correo privado: leer correo, archivos y web (nunca enviar)"]]);
       t2.onchange = (e) => { m.tools = e.target.value; TEAM.dirty = true; }; return t2; })()),
+    h("label", {}, "Escritura", (() => { const t4 = selectEl("", m.write_mode === "diff" ? "diff" : "none",
+      [["none", "Solo lectura (informes)"], ["diff", "Escribe en copia aislada (propuesta de diff)"]]);
+      t4.onchange = (e) => { m.write_mode = e.target.value; TEAM.dirty = true; }; return t4; })()),
     // Subdirector: coordina a otros miembros en vez de hacerlo todo él. Los subordinados usan SU propio modelo
     // y SU propia cuota; el director sólo paga su turno y el informe consolidado.
     h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!m.can_delegate,

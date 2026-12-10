@@ -71,7 +71,8 @@ def clean(team) -> dict:
                                "timeout_min": _timeout(m.get("timeout_min")),
                                "fallback": _fallback(m.get("fallback")),
                                "can_delegate": bool(m.get("can_delegate")),
-                               "delegates": [str(x).strip()[:40] for x in raw_del if str(x).strip()][:MAX_MEMBERS]})
+                               "delegates": [str(x).strip()[:40] for x in raw_del if str(x).strip()][:MAX_MEMBERS],
+                               "write_mode": "diff" if m.get("write_mode") == "diff" else "none"})
     # Los subordinados tienen que existir, no pueden ser uno mismo y no se repiten.
     names = {x["name"].lower() for x in out["members"]}
     for m in out["members"]:
@@ -81,6 +82,8 @@ def clean(team) -> dict:
                           and not (d.lower() in seen_d or seen_d.add(d.lower()))]
         if not m["delegates"]:
             m["can_delegate"] = False
+        if m["can_delegate"]:
+            m["write_mode"] = "none"   # el que coordina y delega no escribe: reparte y consolida
     return out
 
 
@@ -225,8 +228,14 @@ def member_prompt(m: dict) -> str:
                  "devuelven y consolídalo. No hagas tú su trabajo. No puedes delegar en nadie más ni en el director. "
                  "Devuelve el informe en este formato exacto:\n"
                  "HECHO:\nPENDIENTE:\nRIESGOS:\nARCHIVOS:\nPRUEBAS:\nSIGUIENTE:\n")
+    write_note = ""
+    if m.get("write_mode") == "diff":
+        write_note = ("Trabajas sobre una copia aislada del proyecto: crea y edita archivos ahí con tus herramientas. "
+                      "Tus cambios NO se aplican solos: quedan como propuesta de diff que revisará el Director, "
+                      "que decide si la aplica. No hagas commits ni pushes.\n")
     return (f"Eres «{m['name']}», miembro del equipo de G3. Tu papel: {m['role'] or 'ayudar en lo que se te pida'}.\n"
             + (tools + "\n" if tools else "")
+            + (write_note if write_note else "")
             + (coord + "\n" if coord else "")
             + "El director del equipo te encarga una tarea concreta. Hazla bien y devuélvele un informe claro, breve y "
             "verificable (datos concretos, rutas, fuentes). Si algo no lo sabes o no lo pudiste comprobar, dilo. "

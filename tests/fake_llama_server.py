@@ -210,6 +210,11 @@ class H(BaseHTTPRequestHandler):
             self.chunk({"choices": [{"delta": {"content": "INFORME EQUIPO: dato-42"}, "finish_reason": "stop"}],
                         "timings": {"predicted_n": 7, "prompt_n": 30}})
             self.wfile.write(b"data: [DONE]\n\n"); return
+        if "apply_patch" in names and last["role"] == "user" and "aplica la propuesta" in str(last["content"]):
+            pid_ = str(last["content"]).rsplit(None, 1)[-1].strip()
+            self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a1", "function": {
+                "name": "apply_patch", "arguments": json.dumps({"id": pid_})}}]}, "finish_reason": "tool_calls"}]})
+            self.wfile.write(b"data: [DONE]\n\n"); return
         if "team_delegate" in names and last["role"] == "user" and "pregunta al programador" in str(last["content"]):
             self.chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t2", "function": {
                 "name": "team_delegate", "arguments": json.dumps({"member": "Programador", "task": "busca el dato"})}}]},
